@@ -3,8 +3,8 @@ namespace plasma.web
 // The DOM host, Wasm half. Wasm cannot touch the DOM, so what an update
 // does to it is written as a frame: op words, and the text they name in a
 // byte arena beside them. At the end of each call into Wasm the frame goes
-// to JS in one import call (`web_apply`, two slices of Wasm memory, no
-// copy), and `web/js/plasma-web.js` applies it. Nodes are named by slots:
+// to JS in one import call (`plasma.web.flush`, in web/host: two slices of
+// Wasm memory, no copy), and `web/js/plasma-web.js` applies it. Nodes are named by slots:
 // indices into JS's node array. Slot 0 is the mount root.
 //
 // A template is HTML parsed once in JS; `stamp` clones it, and its holes
@@ -17,11 +17,6 @@ namespace plasma.web
 // keys, only the templates' shapes. The server wrote the text and
 // attributes, so writes and inserts are dropped until `hydrated`; handlers
 // still go on.
-
-/// The import that applies a frame.
-pub extern service WebHost {
-    fn apply(ops: [u32], text: [u8]) = "web_apply"
-}
 
 pub const NONE: u32 = 4294967295
 
@@ -39,6 +34,7 @@ priv const OP_HANDLER: u32 = 10
 priv const OP_EVENT: u32 = 11
 priv const OP_RELEASE: u32 = 12
 priv const OP_CLAIM: u32 = 13
+priv const OP_HTML: u32 = 14
 
 /// A template: its number, and how many slots a stamp of it takes (its
 /// root and one per hole).
@@ -49,8 +45,9 @@ pub struct Tpl {
 }
 
 pub struct Dom {
-    ops: Vec<u32>
-    text: std.text.Builder
+    /// The frame: its op words, and the text they name.
+    pub ops: Vec<u32>
+    pub text: std.text.Builder
     /// The next slot never used.
     next_slot: u32
     /// Freed slot blocks, by size: reused only once the frame that freed
@@ -207,6 +204,26 @@ pub fn Dom.remove_attr(mut d: Dom, slot: u32, name: str) {
     d.put(name)
 }
 
+/// Write an element's content as HTML (`innerHTML`), for a view with
+/// nothing reactive in it: begin, write to the answer, end. The HTML goes
+/// straight into the frame's text, with no copy.
+pub fn Dom.html_begin(mut d: Dom) -> plasma.web.Html {
+    plasma.web.Html { out: std.mem.take(mut d.text) }
+}
+
+pub fn Dom.html_end(mut d: Dom, slot: u32, at: u64, move h: plasma.web.Html) {
+    let plasma.web.Html { out } = move h
+    d.text = move out
+    if d.claiming { return }
+    d.ops.push(OP_HTML)
+    d.ops.push(slot)
+    d.ops.push(at.to_u32())
+    d.ops.push((d.text.len() - at).to_u32())
+}
+
+/// Where `html_begin`'s HTML starts.
+pub fn Dom.text_len(d: Dom) -> u64 { d.text.len() }
+
 /// Insert `nodes`, in order, before `before` (or at the end: `NONE`).
 pub fn Dom.insert(mut d: Dom, parent: u32, before: u32, nodes: [u32]) {
     if nodes.len() == 0 || d.claiming { return }
@@ -255,7 +272,7 @@ pub fn Dom.handler(mut d: Dom, slot: u32, event: u32, handler: u32, data: u32) {
 
 /// End the frame: what it freed is dropped last, after every op that may
 /// still name it.
-priv fn Dom.close(mut d: Dom) {
+pub fn Dom.close(mut d: Dom) {
     let n = d.dead.len()
     let k: u64 = 0
     while k < n {
@@ -266,8 +283,8 @@ priv fn Dom.close(mut d: Dom) {
     }
 }
 
-/// The frame's slots are reusable from here on.
-priv fn Dom.reset(mut d: Dom) {
+/// The frame was applied: its slots are reusable from here on.
+pub fn Dom.reset(mut d: Dom) {
     let n = d.dead.len()
     let k: u64 = 0
     while k < n {
@@ -279,13 +296,6 @@ priv fn Dom.reset(mut d: Dom) {
     d.dead.clear()
     d.ops.clear()
     d.text.clear()
-}
-
-/// Hand the frame to JS and start the next.
-pub fn Dom.flush(mut d: Dom) needs { plasma.web.WebHost } {
-    d.close()
-    if d.ops.len() != 0 { plasma.web.WebHost.apply(d.ops, d.text.view_of()) }
-    d.reset()
 }
 
 /// The frame as it stands, for tests: its op words and its text.

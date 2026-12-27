@@ -11,7 +11,7 @@
 // is applied.
 
 const TEMPLATE = 1, STAMP = 2, TEXT = 3, CLASS = 4, ATTR = 5, DEL_ATTR = 6, INSERTS = 7, REMOVE = 8, CLEAR = 9;
-const HANDLER = 10, EVENT = 11, RELEASE = 12, CLAIM = 13;
+const HANDLER = 10, EVENT = 11, RELEASE = 12, CLAIM = 13, HTML = 14;
 const NONE = 0xffffffff;
 
 export function createHost(root) {
@@ -138,6 +138,10 @@ export function createHost(root) {
         case CLEAR:
           nodes[ops[i + 1]].textContent = "";
           i += 2;
+          break;
+        case HTML:
+          nodes[ops[i + 1]].innerHTML = str(ops[i + 2], ops[i + 3]);
+          i += 4;
           break;
         case HANDLER: {
           const [key, dataKey] = events[ops[i + 2]];

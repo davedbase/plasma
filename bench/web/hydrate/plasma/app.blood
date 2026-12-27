@@ -112,7 +112,7 @@ pub fn app_hydrate(count: u32, selected: u32) -> u64 {
     rt.state.list = plasma.web.List.new(mut rt)
     rt.render_effect(Kind.Rows)
     rt.state.dom.hydrated()
-    provide { plasma.web.WebHost } { rt.state.dom.flush() }
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
     std.hot.box_new<App>(App { rt })
 }
 
@@ -122,7 +122,7 @@ pub fn app_select(handle: u64, id: u32) {
     let s = app.rt.state.selected
     app.rt.set(s, .Num(id.to_u64()))
     app.rt.flush()
-    provide { plasma.web.WebHost } { app.rt.state.dom.flush() }
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
     std.hot.box_put<App>(handle, move app)
 }
 

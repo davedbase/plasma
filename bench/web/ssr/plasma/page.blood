@@ -55,8 +55,8 @@ pub fn ssr_render(handle: u64, n: u32) -> u32 {
     for _ in 0..n.to_u64() {
         let h = plasma.web.Html.new(p.size)
         page(mut h, p.rows, 5)
-        p.size = std.text.len(h.out)
-        p.html = move h.out
+        p.size = h.len()
+        p.html = h.finish()
     }
     let len = p.size.to_u32()
     std.hot.box_put<Probe>(handle, move p)

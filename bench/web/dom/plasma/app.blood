@@ -280,7 +280,7 @@ pub fn app_start() -> u64 {
     }
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
     start(mut rt)
-    provide { plasma.web.WebHost } { rt.state.dom.flush() }
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
     std.hot.box_new<App>(App { rt })
 }
 
@@ -290,7 +290,7 @@ pub fn app_event(handle: u64, handler: u32, data: u32) {
     let app = std.hot.box_take<App>(handle)
     on_event(mut app.rt, handler, data)
     app.rt.flush()
-    provide { plasma.web.WebHost } { app.rt.state.dom.flush() }
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
     std.hot.box_put<App>(handle, move app)
 }
 

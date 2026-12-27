@@ -5,5 +5,4 @@ Package {
     name: "plasma-web"
     src: "."
     deps: [Dep { name: "plasma", source: .Path { path: "../plasma" } }]
-    ffi: Ffi { symbols: ["web_apply"], common: Link { ld_flags: ["--allow-undefined"] } }
 }

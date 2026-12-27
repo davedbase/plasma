@@ -4,7 +4,10 @@ Package {
     name: "bench-hydrate"
     src: "."
     entry: "bench.hydrate.root"
-    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../../web" }, allow_ffi: true }]
+    deps: [
+        Dep { name: "plasma-web", source: .Path { path: "../../../../web" } },
+        Dep { name: "plasma-web-host", source: .Path { path: "../../../../web/host" }, allow_ffi: true },
+    ]
     caps: []
     test_caps: []
     ffi: Ffi { symbols: ["app_*"] }
