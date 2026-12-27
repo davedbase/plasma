@@ -29,7 +29,7 @@ if (impl === "solid") {
   const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
   const x = instance.exports;
   if (x.__wasm_call_ctors) x.__wasm_call_ctors();
-  if (index >= x.bench_count()) throw new Error("workload lists differ");
+  if (index >= x.bench_count() || (x.bench_has && !x.bench_has(index))) throw new Error(`Plasma has no workload ${index}`);
   // A handle to the workload's state, which Plasma keeps between calls.
   const handle = x.bench_setup(index);
   // The loop runs inside Wasm: one call per batch, as app code runs there.

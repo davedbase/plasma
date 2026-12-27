@@ -20,6 +20,8 @@ const rows = [];
 for (let i = 0; i < count; i++) {
   const name = workloads[i][0];
   if (!name.includes(filter)) continue;
+  // Workloads Plasma does not have yet.
+  if (instance.exports.bench_has && !instance.exports.bench_has(i)) continue;
   const vs = runOne("solid", i, ["verify"]).checksum;
   const vp = runOne("plasma", i, ["verify"]).checksum;
   // Alternate which runtime goes first to spread thermal and frequency drift.

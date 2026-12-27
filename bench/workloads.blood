@@ -1,8 +1,10 @@
 namespace bench.plasma
 
-// The 18 P0 reactivity workloads, one for one with bench/js/workloads.mjs on
-// @solidjs/signals: same names, same order, same graph shapes, same operation
-// per run, same checksums. Each closure there is a variant of `Calc` here.
+// The workloads, one for one with bench/js/workloads.mjs on @solidjs/signals:
+// same names, same indexes, same graph shapes, same operation per run, same
+// checksums. Each closure there is a variant of `Calc` here (or of a
+// workload's own computation type). The first 18 are the P0 reactivity
+// workloads; past them, `bench_has` says which ones Plasma has so far.
 
 const COUNT: i64 = 10000
 const UPDATE_COUNT: i64 = 2000
@@ -120,6 +122,71 @@ pub enum MuxCalc {
     Count(plasma.Id)
 }
 
+// ----- async:transition (index 21) --------------------------------------------
+
+const VIEWS: u64 = 1000
+
+pub struct AsyncState {
+    /// The data memo's last question, and what it will be answered with.
+    ticket: plasma.Ticket
+    answer: i64
+    effects: i64
+}
+
+@derive(Copy)
+pub enum AsyncCalc {
+    /// An async memo over `page`: it asks, and the answer is `page`.
+    Data(plasma.Id)
+    /// A render effect over `page() + data()`, counting its applies.
+    View { page: plasma.Id, data: plasma.Id }
+}
+
+impl plasma.App<i64, AsyncState> for AsyncCalc {
+    fn run(k: Self, mut rt: plasma.Runtime<AsyncCalc, i64, AsyncState>) -> i64 {
+        match k {
+            .Data(page) => {
+                let v = rt.get(page)
+                rt.state.ticket = rt.ask()
+                rt.state.answer = v
+                v
+            }
+            .View { page, data } => rt.get(page) + rt.get(data),
+        }
+    }
+    fn apply(_k: Self, mut rt: plasma.Runtime<AsyncCalc, i64, AsyncState>, _value: i64) { rt.state.effects += 1 }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<AsyncCalc, i64, AsyncState>) {}
+}
+
+pub struct Transition {
+    rt: plasma.Runtime<AsyncCalc, i64, AsyncState>
+    page: plasma.Id
+    at: i64
+}
+
+priv fn build_transition() -> Transition {
+    let rt = plasma.Runtime.new<AsyncCalc, i64, AsyncState>(AsyncState { ticket: plasma.Ticket { index: std.u32.MAX }, answer: 0, effects: 0 })
+    let page = NONE
+    rt.root { rt, move _owner =>
+        page = rt.signal(0)
+        let data = rt.async_memo(.Data(page))
+        for _ in 0..VIEWS { rt.render_effect(.View { page, data }) }
+    }
+    rt.flush()
+    // The first answer lands (Solid's `open()` then the `prime` settle).
+    rt.answer(rt.state.ticket, rt.state.answer)
+    rt.flush()
+    Transition { rt, page, at: 0 }
+}
+
+/// A page change: the views hold until the data for it answers, then land.
+priv fn run_transition(mut w: Transition) {
+    w.at += 1
+    w.rt.set(w.page, w.at)
+    w.rt.flush()
+    w.rt.answer(w.rt.state.ticket, w.rt.state.answer)
+    w.rt.flush()
+}
+
 pub struct MuxState {
     heads: Vec<plasma.Id>
     effects: i64
@@ -177,6 +244,7 @@ pub struct Mux {
 pub enum Bench {
     Plain(Plain)
     Mux(Mux)
+    Transition(Transition)
 }
 
 priv fn fresh() -> plasma.Runtime<Calc, i64, State> { plasma.Runtime.new<Calc, i64, State>(State { lists: [], effects: 0 }) }
@@ -190,6 +258,7 @@ priv fn plain(id: u64, move rt: plasma.Runtime<Calc, i64, State>) -> Plain {
 /// Build workload `id` (an index into NAMES).
 pub fn build(id: u64) -> Bench {
     if id == 14 { return .Mux(build_mux()) }
+    if id == 21 { return .Transition(build_transition()) }
     let rt = fresh()
     let w = plain(id, move rt)
     match id {
@@ -328,26 +397,39 @@ priv fn build_mux() -> Mux {
 }
 
 /// One operation of the workload.
-pub fn Bench.run(move b: Bench) -> Bench {
+pub fn Bench.run(move b: Bench) -> Bench { Bench.run_n(move b, 1) }
+
+/// `n` operations of the workload. The workload is unpacked once per batch:
+/// moved through a `match` per operation, its runtime's buffers could be
+/// shared for the operation, and its first write copied each whole table.
+pub fn Bench.run_n(move b: Bench, n: u64) -> Bench {
     match move b {
         .Plain(w) => {
-            run_plain(mut w)
+            for _ in 0..n { run_plain(mut w) }
             .Plain(move w)
         }
         .Mux(m) => {
-            m.tick += 1
-            for i in 0..10u64 {
-                let h = m.rt.state.heads[i]
-                m.rt.set(h, .N(i.to_i64()))
-                m.rt.flush()
-            }
-            for i in 0..10u64 {
-                let h = m.rt.state.heads[i]
-                m.rt.set(h, .N(i.to_i64() * 2))
-                m.rt.flush()
-            }
+            for _ in 0..n { run_mux(mut m) }
             .Mux(move m)
         }
+        .Transition(w) => {
+            for _ in 0..n { run_transition(mut w) }
+            .Transition(move w)
+        }
+    }
+}
+
+priv fn run_mux(mut m: Mux) {
+    m.tick += 1
+    for i in 0..10u64 {
+        let h = m.rt.state.heads[i]
+        m.rt.set(h, .N(i.to_i64()))
+        m.rt.flush()
+    }
+    for i in 0..10u64 {
+        let h = m.rt.state.heads[i]
+        m.rt.set(h, .N(i.to_i64() * 2))
+        m.rt.flush()
     }
 }
 
@@ -439,13 +521,19 @@ pub fn Bench.checksum(move b: Bench) -> (f64, Bench) {
             (c, .Plain(move w))
         }
         .Mux(m) => (m.rt.state.effects.to_f64(), .Mux(move m)),
+        .Transition(w) => (w.rt.state.effects.to_f64(), .Transition(move w)),
     }
 }
 
 // ----- Wasm exports -----------------------------------------------------------
 
+/// One past the highest workload index Plasma has.
 @export("bench_count")
-pub fn bench_count() -> u32 { 18 }
+pub fn bench_count() -> u32 { 22 }
+
+/// Whether Plasma has workload `index` yet (1) or not (0).
+@export("bench_has")
+pub fn bench_has(index: u32) -> u32 { if index < 18 || index == 21 { 1 } else { 0 } }
 
 /// Build workload `index`; answers the handle the other exports take.
 @export("bench_setup")
@@ -457,7 +545,7 @@ pub fn bench_setup(index: u32) -> u64 {
 @export("bench_run")
 pub fn bench_run(handle: u64, n: u32) {
     let b = std.hot.box_take<Bench>(handle)
-    for _ in 0..n.to_u64() { b = Bench.run(move b) }
+    b = Bench.run_n(move b, n.to_u64())
     std.hot.box_put<Bench>(handle, move b)
 }
 
