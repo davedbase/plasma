@@ -20,6 +20,7 @@ priv enum Opt {
 }
 
 impl plasma.App<i64, Log> for Opt {
+    fn uses_async() -> bool { true }
     fn run(k: Self, mut rt: plasma.Runtime<Opt, i64, Log>) -> i64 {
         match k {
             .Of(s) => rt.get(s),

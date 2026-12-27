@@ -45,6 +45,7 @@ priv fn eval(k: Calc, mut rt: plasma.Runtime<Calc, i64, State>) -> i64 {
 }
 
 impl plasma.App<i64, State> for Calc {
+    fn uses_async() -> bool { true }
     fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, State>) -> i64 {
         let v = eval(k, mut rt)
         if k.kind == ASYNC && rt.ready() {

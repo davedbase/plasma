@@ -136,6 +136,24 @@ pub trait plasma.App<V, S> {
     fn run(k: Self, mut rt: plasma.Runtime<Self, V, S>) -> V;
     fn apply(k: Self, mut rt: plasma.Runtime<Self, V, S>, value: V);
     fn clean(k: Self, mut rt: plasma.Runtime<Self, V, S>);
+    /// Whether the app uses the async layer (async memos, transitions,
+    /// optimistic writes, actions, boundaries, thrown errors). An app that
+    /// answers `false` never reaches it, and its build leaves it out: every
+    /// check for it folds away.
+    fn uses_async() -> bool;
+}
+
+/// The async layer is in use: the app has it, and something made it live.
+@inline(always)
+priv fn plasma.Runtime.async_on<K: plasma.App<V, S>, V, S>(rt: plasma.Runtime<K, V, S>) -> bool {
+    plasma.App.uses_async<K>() && rt.async_live != 0
+}
+
+/// Making something of the async layer: the app must say it uses it.
+@inline(always)
+priv fn plasma.Runtime.want_async<K: plasma.App<V, S>, V, S>(mut rt: plasma.Runtime<K, V, S>) {
+    assert plasma.App.uses_async<K>()
+    rt.async_live += 1
 }
 
 @derive(Copy, Default)
@@ -350,6 +368,53 @@ pub fn plasma.Runtime.root<K, V: std.Eq + std.Clone + std.Default, S, R>(mut rt:
     result
 }
 
+/// Run `f` under `owner`, untracked (Solid's `runWithOwner`): what it
+/// makes belongs to `owner`, not to the running computation, so it outlives
+/// that computation's next run. A disposed owner runs `f` with no owner.
+pub fn plasma.Runtime.with_owner<K, V, S, R>(mut rt: plasma.Runtime<K, V, S>, owner: Id, f: (mut plasma.Runtime<K, V, S>) -> R) -> R {
+    let prev_owner = rt.owner
+    let prev_observer = rt.observer
+    rt.owner = rt.index(owner)
+    rt.observer = NIL
+    let result = f(mut rt)
+    rt.owner = prev_owner
+    rt.observer = prev_observer
+    result
+}
+
+/// Where `enter_root` came from, for `leave`.
+@derive(Copy)
+pub struct Scope {
+    pub root: Id
+    owner: u32
+    observer: u32
+}
+
+/// Make a root owner under `parent` and run under it, untracked, until
+/// `leave`: `with_owner` and `root` in one, without a closure (a list
+/// making its rows).
+pub fn plasma.Runtime.enter_root<K, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runtime<K, V, S>, parent: Id) -> Scope {
+    let owner = rt.owner
+    let observer = rt.observer
+    rt.owner = rt.index(parent)
+    let i = rt.alloc(ROOT, .None, std.Default.default<V>())
+    rt.owner = i
+    rt.observer = NIL
+    Scope { root: rt.id_of(i), owner, observer }
+}
+
+pub fn plasma.Runtime.leave<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: Scope) {
+    rt.owner = s.owner
+    rt.observer = s.observer
+}
+
+/// Dispose everything `owner` holds and run its cleanups, keeping `owner`
+/// itself (Solid's `owner.dispose(false)`).
+pub fn plasma.Runtime.dispose_owned<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, owner: Id) {
+    let i = rt.index(owner)
+    if i != NIL { rt.reset_owner(i) }
+}
+
 /// Run `f` reading without tracking.
 pub fn plasma.Runtime.untrack<K, V, S, R>(mut rt: plasma.Runtime<K, V, S>, f: (mut plasma.Runtime<K, V, S>) -> R) -> R {
     let prev = rt.observer
@@ -408,14 +473,14 @@ priv fn plasma.Runtime.prepare_read<K: plasma.App<V, S> + std.Storable, V: std.E
 /// The node's value, tracked by the running computation.
 pub fn plasma.Runtime.get<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> V {
     let i = rt.prepare_read(id)
-    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD | ERRORED) != 0 { return rt.read_slow(i) }
+    if rt.async_on() && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD | ERRORED) != 0 { return rt.read_slow(i) }
     rt.values[i.to_u64()].clone()
 }
 
 /// Apply `f` to the node's value where it lies, tracked.
 pub fn plasma.Runtime.with<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S, R>(mut rt: plasma.Runtime<K, V, S>, id: Id, f: (view V) -> R) -> R {
     let i = rt.prepare_read(id)
-    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD | ERRORED) != 0 {
+    if rt.async_on() && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD | ERRORED) != 0 {
         let v = rt.read_slow(i)
         return f(v)
     }
@@ -601,7 +666,7 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
     }
     rt.kinds[x] = .Some(move kind)
     rt.nodes[x].flags &= ~RECOMPUTING
-    if rt.async_live != 0 {
+    if rt.async_on() {
         // The async path decides when the unread tail goes, and what the
         // run's value does.
         rt.settle_run(i, move value, node.track == 0)
@@ -798,7 +863,7 @@ priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.E
         rt.render_queue.truncate(rt.render_queue.len() - 1)
     }
     rt.nodes[x].flags &= ~QUEUED
-    if rt.async_live != 0 { rt.trim_tail(e) }
+    if rt.async_on() { rt.trim_tail(e) }
     let generation = rt.nodes[x].generation
     let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
     let value = rt.values[x].clone()
@@ -814,7 +879,7 @@ priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.E
     if rt.nodes[x].generation == generation && after & (DISPOSED | FREE) == 0 {
         rt.kinds[x] = .Some(move kind)
         // Only `throw_error` sets it.
-        if after & THROWN != 0 { rt.apply_threw(e) }
+        if plasma.App.uses_async<K>() && after & THROWN != 0 { rt.apply_threw(e) }
     }
 }
 
@@ -854,7 +919,7 @@ pub fn plasma.Runtime.flush<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
     if rt.flushing { return }
     // Once there is async, flushes take the async loop (`flush_async`); the
     // plain loop stays as it was.
-    if rt.async_live != 0 {
+    if rt.async_on() {
         rt.flush_async()
         return
     }
@@ -903,9 +968,9 @@ priv fn plasma.Runtime.run_cleanups<K: plasma.App<V, S> + std.Storable, V: std.E
     }
 }
 
-priv fn plasma.Runtime.free_row<K, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runtime<K, V, S>, c: u32) {
+priv fn plasma.Runtime.free_row<K: plasma.App<V, S>, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runtime<K, V, S>, c: u32) {
     let x = c.to_u64()
-    if rt.async_live != 0 && rt.nodes[x].flags & (ASYNC | STAGED | HELD) != 0 { rt.forget_async(c) }
+    if rt.async_on() && rt.nodes[x].flags & (ASYNC | STAGED | HELD) != 0 { rt.forget_async(c) }
     rt.nodes[x].generation = if rt.nodes[x].generation == std.u32.MAX { 0 } else { rt.nodes[x].generation + 1 }
     rt.nodes[x].flags = FREE
     rt.nodes[x].first_child = rt.free_node
@@ -1025,7 +1090,7 @@ priv struct Tx {
 /// An async memo: `kind`'s run asks with `rt.ask()`, and the memo is not
 /// ready until `rt.answer` gives the value. Readers see the last answer.
 pub fn plasma.Runtime.async_memo<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) -> Id {
-    rt.async_live += 1
+    rt.want_async()
     let flags = if rt.owner == NIL { COMPUTED | ASYNC | UNINIT | AUTO_DISPOSE } else { COMPUTED | ASYNC | UNINIT }
     let i = rt.alloc(flags, .Some(move kind), std.Default.default<V>())
     let id = rt.id_of(i)
@@ -1588,7 +1653,7 @@ pub struct Action {
 /// A memo an action can override with `rt.action_set` (Solid's
 /// `createOptimistic` over a computation).
 pub fn plasma.Runtime.optimistic<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) -> Id {
-    rt.async_live += 1
+    rt.want_async()
     let id = rt.memo(move kind)
     let i = id.index
     rt.grow_async(i)
@@ -1597,8 +1662,8 @@ pub fn plasma.Runtime.optimistic<K: plasma.App<V, S> + std.Storable, V: std.Eq +
 }
 
 /// Open an action: its writes land together when it is done.
-pub fn plasma.Runtime.action<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> Action {
-    rt.async_live += 1
+pub fn plasma.Runtime.action<K: plasma.App<V, S>, V, S>(mut rt: plasma.Runtime<K, V, S>) -> Action {
+    rt.want_async()
     let t = rt.new_tx()
     rt.txs[t.to_u64()].open += 1
     if !rt.free_action.is_empty() {
@@ -2439,7 +2504,7 @@ pub fn plasma.Runtime.loading_boundary<K: plasma.App<V, S> + std.Storable, V: st
 }
 
 priv fn plasma.Runtime.boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, loading: bool, move content: K, move fallback: K) -> Boundary {
-    rt.async_live += 1
+    rt.want_async()
     let b = rt.bounds.len().to_u32()
     let fowner = rt.alloc(ROOT, .None, std.Default.default<V>())
     let owner = rt.alloc(ROOT | BOUNDARY, .None, std.Default.default<V>())
@@ -2542,13 +2607,13 @@ priv fn plasma.Runtime.shows_fallback<K, V, S>(rt: plasma.Runtime<K, V, S>, b: u
 }
 
 /// Throw from the running computation (its compute, or an effect's apply).
-pub fn plasma.Runtime.throw_error<K, V, S>(mut rt: plasma.Runtime<K, V, S>, msg: str) {
+pub fn plasma.Runtime.throw_error<K: plasma.App<V, S>, V, S>(mut rt: plasma.Runtime<K, V, S>, msg: str) {
     let i = if rt.observer != NIL { rt.observer } else { rt.owner }
     if i == NIL {
         rt.uncaught.push(msg.clone())
         return
     }
-    rt.async_live += 1
+    rt.want_async()
     rt.set_err(i, msg.clone())
     rt.nodes[i.to_u64()].flags |= THROWN
 }

@@ -20,6 +20,7 @@ priv enum Sem {
 }
 
 impl plasma.App<i64, Log> for Sem {
+    fn uses_async() -> bool { true }
     fn run(k: Self, mut rt: plasma.Runtime<Sem, i64, Log>) -> i64 {
         match k {
             .Read { k, src, add } => {

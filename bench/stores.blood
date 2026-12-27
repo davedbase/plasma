@@ -68,6 +68,7 @@ priv fn track_tree(mut rt: plasma.Runtime<SCalc, SV, StoreState>, node: plasma.S
 }
 
 impl plasma.App<SV, StoreState> for SCalc {
+    fn uses_async() -> bool { true }
     fn run(k: Self, mut rt: plasma.Runtime<SCalc, SV, StoreState>) -> SV {
         match k {
             .LabelLen(row) => match rt.store_get(row, 1) {

@@ -51,6 +51,7 @@ priv enum Calc {
 priv const SHOWS_CONTENT: i64 = -1
 
 impl plasma.App<i64, Log> for Calc {
+    fn uses_async() -> bool { true }
     fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, Log>) -> i64 {
         match k {
             .Src(x) => {

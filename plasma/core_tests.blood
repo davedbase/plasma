@@ -92,6 +92,7 @@ priv fn tracked(mut rt: plasma.Runtime<Diff, i64, World>, f: Formula) -> i64 {
 }
 
 impl plasma.App<i64, World> for Diff {
+    fn uses_async() -> bool { true }
     fn run(k: Self, mut rt: plasma.Runtime<Diff, i64, World>) -> i64 {
         let f = match k {
             .Memo(m) => rt.state.program.memos[m],
