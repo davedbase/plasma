@@ -483,7 +483,7 @@ pub fn app_start() -> u64 {
 @export("app_event")
 pub fn app_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
     let app = std.hot.box_take<App>(handle)
-    let r = provide { bench.features.Log } { on_event(mut app.rt, handler, std.text.from_utf8_lossy(fields)) }
+    let r = provide { bench.features.Log } { on_event(mut app.rt, handler, plasma.web.from_js(fields)) }
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
     std.hot.box_put<App>(handle, move app)

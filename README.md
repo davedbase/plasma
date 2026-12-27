@@ -99,10 +99,10 @@ Solid's web runtime does more than templates, lists and clicks. The host has the
 
 | | Solid | Plasma | Plasma/Solid |
 |---|---|---|---|
-| cold (the first round on a page, as Speedometer runs it): add, complete, delete | 44.0 ms | 26.0 ms | 0.59× |
-| warm (rounds 2 to 4) | 20.5 ms | 9.9 ms | 0.48× |
+| cold (the first round on a page, as Speedometer runs it): add, complete, delete | 42.5 ms | 24.8 ms | 0.58× |
+| warm (rounds 2 to 4) | 19.7 ms | 9.6 ms | 0.49× |
 
-Per step, warm, against Solid's time: add 0.69×, complete 0.58×, delete 0.20×.
+Per step, warm, against Solid's time: add 0.71×, complete 0.61×, delete 0.20×.
 
 ## Transfusion
 

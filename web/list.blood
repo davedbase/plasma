@@ -18,17 +18,70 @@ pub struct List {
     /// The root nodes of rows the last update disposed.
     pub dead: Vec<u32>
     // Scratch for the general case, kept between updates.
-    at: std.Map<u64, u32>
+    at: KeyIndex
     next_keys: Vec<u64>
     next_rows: Vec<plasma.Id>
     next_nodes: Vec<u32>
+}
+
+/// The middle's new keys by position, for `update`: open addressing with
+/// linear probing in a power-of-two table at least twice the keys, hashed
+/// by one multiply (Fibonacci hashing). `std.Map` would do, but in Wasm it
+/// is about 8 KB of code; inlined into `update`, this is about 1.4 KB, and a
+/// u64 key needs none of the Map's generality.
+struct KeyIndex {
+    keys: Vec<u64>
+    /// Each slot's position, or `NONE` when the slot is empty.
+    at: Vec<u32>
+    /// 64 less the table's bits.
+    shift: u64
+}
+
+priv const FIB: u64 = 11400714819323198485
+
+/// Empty, with room for `n` keys. A table much larger than it needs is
+/// made again at its size, so a small update after a large one clears
+/// little.
+priv fn KeyIndex.reset(mut x: KeyIndex, n: u64) {
+    let cap: u64 = 8
+    let bits: u64 = 3
+    while cap < n * 2 {
+        cap = cap * 2
+        bits += 1
+    }
+    if x.at.len() != cap && (x.at.len() < cap || x.at.len() > cap * 4) {
+        x.at = std.Vec.filled(cap, NONE)
+        x.keys = std.Vec.filled(cap, 0u64)
+        x.shift = 64 - bits
+    } else {
+        for k in 0..x.at.len() { x.at[k] = NONE }
+    }
+}
+
+priv fn KeyIndex.put(mut x: KeyIndex, key: u64, pos: u32) {
+    let mask = x.at.len() - 1
+    let i = std.u64.wrapping_mul(key, FIB) >> x.shift
+    while x.at[i] != NONE { i = (i + 1) & mask }
+    x.keys[i] = key
+    x.at[i] = pos
+}
+
+/// The key's position, or `NONE`.
+priv fn KeyIndex.get(x: KeyIndex, key: u64) -> u32 {
+    let mask = x.at.len() - 1
+    let i = std.u64.wrapping_mul(key, FIB) >> x.shift
+    while x.at[i] != NONE {
+        if x.keys[i] == key { return x.at[i] }
+        i = (i + 1) & mask
+    }
+    NONE
 }
 
 /// An empty list whose rows belong to the running owner.
 pub fn List.new<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) -> List {
     let owner = rt.root { _rt, move o => o }
     List {
-        owner, keys: [], rows: [], nodes: [], last: [], dead: [], at: std.Map.new(),
+        owner, keys: [], rows: [], nodes: [], last: [], dead: [], at: KeyIndex { keys: [], at: [], shift: 64 },
         next_keys: [], next_rows: [], next_nodes: [],
     }
 }
@@ -37,7 +90,7 @@ impl std.Default for List {
     fn default() -> List {
         List {
             owner: plasma.Id { index: 0, generation: 0 }, keys: [], rows: [], nodes: [], last: [], dead: [],
-            at: std.Map.new(), next_keys: [], next_rows: [], next_nodes: [],
+            at: KeyIndex { keys: [], at: [], shift: 64 }, next_keys: [], next_rows: [], next_nodes: [],
         }
     }
 }
@@ -101,19 +154,30 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
             rt.dispose(l.rows[k])
             l.dead.push(l.nodes[k])
         }
+    } else if eo == start {
+        // Only insertions in the middle (an append, a prepend): no old row
+        // to look up, so no index.
+        for i in start..en {
+            let scope = rt.enter_root(l.owner)
+            let node = build(mut rt, keys[i], i)
+            rt.leave(scope)
+            l.next_keys.push(keys[i])
+            l.next_rows.push(scope.root)
+            l.next_nodes.push(node)
+        }
     } else {
         // The middle's new keys by position, then the old rows that keep
         // their key move to it; the rest are disposed, and new keys built.
-        l.at.clear()
-        for i in start..en { l.at.insert(keys[i], (i - start).to_u32()) }
+        l.at.reset(en - start)
+        for i in start..en { l.at.put(keys[i], (i - start).to_u32()) }
         for i in start..en {
             l.next_keys.push(keys[i])
             l.next_rows.push(plasma.Id { index: NONE, generation: 0 })
             l.next_nodes.push(NONE)
         }
         for k in start..eo {
-            let found: Option<u32> = try { .Some(l.at.get(l.keys[k])?) } catch { std.NotFound { .. } => .None }
-            if found is .Some(j) {
+            let j = l.at.get(l.keys[k])
+            if j != NONE {
                 let x = start + j.to_u64()
                 l.next_rows[x] = l.rows[k]
                 l.next_nodes[x] = l.nodes[k]

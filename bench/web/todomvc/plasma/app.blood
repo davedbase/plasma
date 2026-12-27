@@ -519,7 +519,7 @@ pub fn app_start(hash: [u8]) -> u64 {
         main_t: t, footer_t: t, clear_t: t, row_t: t, edit_t: t, click: 0, input: 0, dblclick: 0, keyup: 0, focusout: 0,
     }
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
-    start(mut rt, std.text.from_utf8_lossy(hash))
+    start(mut rt, plasma.web.from_js(hash))
     rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
     std.hot.box_new<App>(App { rt })
@@ -531,7 +531,7 @@ pub fn app_start(hash: [u8]) -> u64 {
 @export("app_event")
 pub fn app_event(handle: u64, handler: u32, data: u32, fields: [u8]) {
     let app = std.hot.box_take<App>(handle)
-    on_event(mut app.rt, handler, data, std.text.from_utf8_lossy(fields))
+    on_event(mut app.rt, handler, data, plasma.web.from_js(fields))
     std.hot.box_put<App>(handle, move app)
 }
 
@@ -549,7 +549,7 @@ pub fn app_flush(handle: u64) {
 pub fn app_hash(handle: u64, hash: [u8]) {
     let app = std.hot.box_take<App>(handle)
     let m = app.rt.state.mode
-    app.rt.set(m, .Num(mode_of(std.text.from_utf8_lossy(hash))))
+    app.rt.set(m, .Num(mode_of(plasma.web.from_js(hash))))
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
     std.hot.box_put<App>(handle, move app)

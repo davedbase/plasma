@@ -429,10 +429,10 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 
         feed: none, item: none, story: none, leaf: none, parent: none, user: none,
     }
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
-    let p = std.text.from_utf8_lossy(path)
+    let p = plasma.web.from_js(path)
     let r = hn.route(p)
     let key = hn.api(r)
-    let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(transfusion))
+    let tf = plasma.web.Transfusion.read(plasma.web.from_js(transfusion))
     let data = match tf.take(key) {
         .Some(j) => data_from(shape_of(key), move j),
         .None => if pending == 1 { Data.Pending } else { Data.Missing },
@@ -483,7 +483,7 @@ pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
     let app = std.hot.box_take<App>(handle)
     let key = std.mem.take(mut app.rt.state.streaming)
     if key != "" {
-        let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(transfusion))
+        let tf = plasma.web.Transfusion.read(plasma.web.from_js(transfusion))
         let data = match tf.take(key) { .Some(j) => data_from(shape_of(key), move j), .None => Data.Missing }
         let i = entry_of(app.rt.state, app.rt.state.shown)
         let waiting = i < app.rt.state.cache.len() && app.rt.state.cache[i].data is .Pending
@@ -526,7 +526,7 @@ pub fn hn_held(handle: u64, held: [u8]) -> u32 {
         match move data {
             .Story(s) => {
                 let story = move s
-                let ok = g == app.rt.state.shown && hn.fill_held(mut story, plasma.web.Pieces.read(std.text.from_utf8_lossy(held)))
+                let ok = g == app.rt.state.shown && hn.fill_held(mut story, plasma.web.Pieces.read(plasma.web.from_js(held)))
                 app.rt.state.cache[i].data = Data.Story(story)
                 if ok { 1 } else { app.rt.state.cache[i].key = ""; 2 }
             }
@@ -543,7 +543,7 @@ pub fn hn_held(handle: u64, held: [u8]) -> u32 {
 @export("hn_go")
 pub fn hn_go(handle: u64, path: [u8], native: u32, now: u32) -> u32 {
     let app = std.hot.box_take<App>(handle)
-    let p = std.text.from_utf8_lossy(path)
+    let p = plasma.web.from_js(path)
     let r = hn.route(p)
     let ok: u32 = match r { .NotFound => 0, _ => 1 }
     if ok == 1 {
@@ -570,7 +570,7 @@ pub fn hn_go(handle: u64, path: [u8], native: u32, now: u32) -> u32 {
 @export("hn_preload")
 pub fn hn_preload(handle: u64, path: [u8], now: u32) {
     let app = std.hot.box_take<App>(handle)
-    let r = hn.route(std.text.from_utf8_lossy(path))
+    let r = hn.route(plasma.web.from_js(path))
     let key = hn.api(r)
     if key != "" && fresh(app.rt.state, key, false, now) == app.rt.state.cache.len() {
         provide { hn.client.Net } { let b = std.bytes.of_str(key)
@@ -584,10 +584,10 @@ pub fn hn_preload(handle: u64, path: [u8], now: u32) {
 @export("hn_loaded")
 pub fn hn_loaded(handle: u64, url: [u8], status: u32, json: [u8], stamp: u32) -> u32 {
     let app = std.hot.box_take<App>(handle)
-    let key = std.text.from_utf8_lossy(url)
+    let key = plasma.web.from_js(url)
     let shape = shape_of(key)
     let data: Data = if status == 200 {
-        data_from(shape, plasma.web.Json.new(std.text.from_utf8_lossy(json)))
+        data_from(shape, plasma.web.Json.new(plasma.web.from_js(json)))
     } else if shape == 0 {
         Data.Stories([])
     } else {
