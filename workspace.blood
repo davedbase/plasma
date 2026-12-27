@@ -1,3 +1,3 @@
 Workspace {
-    members: ["plasma", "bench"]
+    members: ["plasma", "bench", "bench/oracle"]
 }

@@ -1,0 +1,162 @@
+namespace oracle
+
+// Plasma's side of the async differential test: reads the programs diff.mjs
+// wrote (format in gen.mjs), runs each, and prints its effect log after a
+// "== program" line, for diff.mjs to compare with @solidjs/signals.
+
+/// One computation: read `cond`; if even read `a`, else `b`; then mix in `c`.
+@derive(Copy)
+pub struct Calc {
+    node: u64
+    kind: u8
+    cond: plasma.Id
+    a: plasma.Id
+    b: plasma.Id
+    c: plasma.Id
+    k: i64
+}
+
+const MEMO: u8 = 0
+const ASYNC: u8 = 1
+const RENDER: u8 = 2
+const USER: u8 = 3
+
+pub struct Ask {
+    ticket: plasma.Ticket
+    value: i64
+    answered: bool
+}
+
+pub struct State {
+    log: Vec<str>
+    /// By node: its asks so far, in order.
+    asks: Vec<Vec<Ask>>
+}
+
+@overflow(wrap)
+priv fn mix(branch: i64, c: i64, k: i64) -> i64 {
+    let x = (branch * 3) ^ (c + k)
+    ((x % 97) + 97) % 97
+}
+
+priv fn eval(k: Calc, mut rt: plasma.Runtime<Calc, i64, State>) -> i64 {
+    let branch = if rt.get(k.cond) % 2 == 0 { rt.get(k.a) } else { rt.get(k.b) }
+    mix(branch, rt.get(k.c), k.k)
+}
+
+impl plasma.App<i64, State> for Calc {
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, State>) -> i64 {
+        let v = eval(k, mut rt)
+        if k.kind == ASYNC && rt.ready() {
+            let t = rt.ask()
+            rt.state.asks[k.node].push(Ask { ticket: t, value: v, answered: false })
+        }
+        v
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, i64, State>, value: i64) {
+        let tag = if k.kind == RENDER { "R" } else { "U" }
+        rt.state.log.push("${tag}${k.node}=${value}")
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, i64, State>) {}
+}
+
+priv fn num(s: str) -> i64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_i64(s)?
+}
+
+/// Run one program (its lines, "end" excluded); answers its log.
+priv fn run(lines: Vec<str>) -> Vec<str> fails { std.Malformed, std.Overflow } {
+    let rt = plasma.Runtime.new<Calc, i64, State>(State { log: [], asks: [] })
+    let ids: Vec<plasma.Id> = []
+    let none = plasma.Id { index: 0, generation: 0 }
+    let decls: Vec<Vec<str>> = []
+    let ops: Vec<str> = []
+    for j in 0..lines.len() {
+        let l = lines[j]
+        if l.starts_with("node ") { decls.push(l.split(" ")) } else { ops.push(l.clone()) }
+    }
+    for _ in 0..decls.len() { rt.state.asks.push([]) }
+    // Parse first (parsing fails; the root's closure may not).
+    let kinds: Vec<str> = []
+    let fs: Vec<Vec<i64>> = []
+    for j in 0..decls.len() {
+        let d = decls[j]
+        kinds.push(d[1].clone())
+        let f: Vec<i64> = []
+        for q in 2..7u64 { f.push(num(d[q])?) }
+        fs.push(move f)
+    }
+    rt.root { rt, move _owner =>
+        for j in 0..kinds.len() {
+            let f = fs[j]
+            if kinds[j] == "S" {
+                ids.push(rt.signal(f[4]))
+                continue
+            }
+            let calc = Calc {
+                node: j, kind: MEMO, cond: ids[f[0].to_u64()], a: ids[f[1].to_u64()], b: ids[f[2].to_u64()],
+                c: ids[f[3].to_u64()], k: f[4],
+            }
+            if kinds[j] == "M" {
+                ids.push(rt.memo(calc))
+            } else if kinds[j] == "A" {
+                ids.push(rt.async_memo(Calc { kind: ASYNC, ..calc }))
+            } else if kinds[j] == "R" {
+                rt.render_effect(Calc { kind: RENDER, ..calc })
+                ids.push(none)
+            } else {
+                rt.effect(Calc { kind: USER, ..calc })
+                ids.push(none)
+            }
+        }
+    }
+    rt.flush()
+    rt.state.log.push("-- built")
+    for j in 0..ops.len() {
+        let op = ops[j]
+        let w = op.split(" ")
+        if w[0] == "set" {
+            rt.set(ids[num(w[1])?.to_u64()], num(w[2])?)
+        } else if w[0] == "flush" {
+            rt.flush()
+        } else if w[0] == "answer" {
+            let n = num(w[1])?.to_u64()
+            let a = num(w[2])?.to_u64()
+            if a < rt.state.asks[n].len() && !rt.state.asks[n][a].answered {
+                rt.state.asks[n][a].answered = true
+                let t = rt.state.asks[n][a].ticket
+                let v = rt.state.asks[n][a].value
+                rt.answer(t, v)
+                rt.flush()
+            }
+        }
+        rt.state.log.push("-- ${op}")
+    }
+    let out = move rt.state.log
+    out
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let text = std.sys.Fs.read_text(a[0])?
+        let all = text.lines()
+        let out = ""
+        let cur: Vec<str> = []
+        for j in 0..all.len() {
+            let l = all[j]
+            if l == "end" {
+                let log = run(cur)?
+                cur = []
+                out.push("== program\n")
+                for q in 0..log.len() {
+                    out.push(log[q])
+                    out.push("\n")
+                }
+            } else if !l.is_empty() {
+                cur.push(l.clone())
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}

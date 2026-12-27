@@ -39,6 +39,28 @@ const CANDIDATE: u32 = 16384
 const UNEQUAL: u32 = 32768
 /// A node with a computation among its owners: `heap_insert` keeps it above them.
 const UNDER_COMPUTED: u32 = 65536
+// The async layer (below).
+/// An async memo: its run asks, and its value comes with the answer.
+const ASYNC: u32 = 131072
+/// Not ready: an async memo waiting for its answer, or a computation whose
+/// last run read something not ready.
+const PENDING: u32 = 262144
+/// On this flush's staged list; `staged` may hold its new value.
+const STAGED: u32 = 524288
+/// Held by a transaction until it lands.
+const HELD: u32 = 1048576
+/// No committed value yet (an async memo before its first answer).
+const UNINIT: u32 = 2097152
+/// An effect whose last run read a held node's committed value: it re-runs
+/// when that transaction lands.
+const FRAME_READ: u32 = 4194304
+// An effect whose run is parked with a transaction. A re-run queues it again
+// for its own flush; the parked run then finds nothing left to apply.
+const PARKED: u32 = 8388608
+/// This run read something not ready (and stopped tracking there).
+const BLOCKED: u32 = 16777216
+/// This run of an async memo asked.
+const ASKED: u32 = 33554432
 /// Nodes `dispose_children` cannot free in one step:
 /// DISPOSED | FREE | RECOMPUTING | EFFECT.
 const LONG: u32 = 8728
@@ -139,6 +161,29 @@ pub struct Runtime<K, V, S> {
     user_queue: Vec<u32>
     dormant: Vec<Id>
     flushing: bool
+    // The async layer. While `async_live` is 0 none of this is touched.
+    /// Async memos made so far (never lowered: once async, the flush keeps
+    /// its seam).
+    async_live: u64
+    /// By node: the value a flush staged, not yet committed.
+    staged: Vec<Option<V>>
+    /// By node: the transaction holding it, or NIL.
+    tx_of: Vec<u32>
+    /// By node: its current flight, or NIL.
+    flight_of: Vec<u32>
+    /// The nodes this flush staged, in order (Solid's pending nodes).
+    stage_list: Vec<u32>
+    txs: Vec<Tx>
+    free_tx: Vec<u32>
+    flights: Vec<Flight>
+    /// The transaction this flush joined, or NIL.
+    flush_tx: u32
+    /// Effect runs released by this seam's landings, after its own.
+    landed_render: Vec<u32>
+    landed_user: Vec<u32>
+    deferred_render: Vec<u32>
+    deferred_user: Vec<u32>
+    held_trims: Vec<u32>
     pub stats: Stats
     /// The app's own state, for applies and cleanups to change.
     pub state: S
@@ -150,7 +195,9 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         writes: [], spare_writes: [], spare_queue: [], cleanups: [], free_cleanup: NIL, observer: NIL, owner: NIL, version: 0,
         buckets: [], heap_max: 0, heap_len: 0, heap_cursor: 0, restart_from: std.u64.MAX,
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
-        dormant: [], flushing: false, stats: Stats {}, state,
+        dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
+        txs: [], free_tx: [], flights: [], flush_tx: NIL,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], stats: Stats {}, state,
     }
 }
 
@@ -320,16 +367,22 @@ priv fn plasma.Runtime.prepare_read<K: plasma.App<V, S> + std.Storable, V: std.E
 /// The node's value, tracked by the running computation.
 pub fn plasma.Runtime.get<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> V {
     let i = rt.prepare_read(id)
+    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD) != 0 { return rt.read_slow(i) }
     rt.values[i.to_u64()].clone()
 }
 
 /// Apply `f` to the node's value where it lies, tracked.
 pub fn plasma.Runtime.with<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S, R>(mut rt: plasma.Runtime<K, V, S>, id: Id, f: (view V) -> R) -> R {
     let i = rt.prepare_read(id)
+    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD) != 0 {
+        let v = rt.read_slow(i)
+        return f(v)
+    }
     f(rt.values[i.to_u64()])
 }
 
 /// Write a signal. The write is held: readers see it after the next flush.
+@inline(always)
 pub fn plasma.Runtime.set<K, V, S>(mut rt: plasma.Runtime<K, V, S>, id: Id, move value: V) {
     let i = rt.index(id)
     if i == NIL { return }
@@ -400,6 +453,13 @@ priv fn plasma.Runtime.raise_height<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i:
     }
 }
 
+/// Trim the links the last run did not read, if any.
+priv fn plasma.Runtime.trim_tail<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    let tail = rt.nodes[x].deps_tail
+    if (if tail == NIL { rt.nodes[x].deps_head } else { rt.links[tail.to_u64()].next_dep }) != NIL { rt.trim_deps(i) }
+}
+
 /// Cut and free the links after `deps_tail`: the ones the last run did not read.
 priv fn plasma.Runtime.trim_deps<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
     let x = i.to_u64()
@@ -450,6 +510,7 @@ priv fn plasma.Runtime.sweep_candidate<K, V, S>(mut rt: plasma.Runtime<K, V, S>,
     }
 }
 
+@inline(always)
 priv fn plasma.Runtime.sweep_dormant<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
     while !rt.dormant.is_empty() {
         let id = rt.dormant[rt.dormant.len() - 1]
@@ -482,7 +543,7 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
     let x = i.to_u64()
     let node = rt.nodes[x]
     let generation = node.generation
-    rt.nodes[x] = Node { flags: (node.flags & ~(STALE | IN_HEAP | DORMANT)) | RECOMPUTING, track: rt.version, deps_tail: NIL, ..node }
+    rt.nodes[x] = Node { flags: (node.flags & ~(STALE | IN_HEAP | DORMANT | BLOCKED | ASKED)) | RECOMPUTING, track: rt.version, deps_tail: NIL, ..node }
     let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
     let prev_observer = rt.observer
     let prev_owner = rt.owner
@@ -496,9 +557,15 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         return
     }
     rt.kinds[x] = .Some(move kind)
+    rt.nodes[x].flags &= ~RECOMPUTING
+    if rt.async_live != 0 {
+        // The async path decides when the unread tail goes, and what the
+        // run's value does.
+        rt.settle_run(i, move value, node.track == 0)
+        return
+    }
     let tail = rt.nodes[x].deps_tail
     if (if tail == NIL { rt.nodes[x].deps_head } else { rt.links[tail.to_u64()].next_dep }) != NIL { rt.trim_deps(i) }
-    rt.nodes[x].flags &= ~RECOMPUTING
     // An effect applies after every run of its compute, as in Solid (its
     // compute's value is not compared); a memo only when it changed.
     if rt.nodes[x].flags & EFFECT != 0 {
@@ -509,6 +576,7 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         rt.insert_subs(i)
     }
 }
+
 
 priv fn plasma.Runtime.insert_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
     let n = rt.nodes[i.to_u64()]
@@ -522,6 +590,41 @@ priv fn plasma.Runtime.insert_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: 
     }
 }
 
+/// A new flight: its readers are not ready until it answers. As in Solid the
+/// status reaches them without a re-run: a derivation goes pending and passes
+/// it on; an effect waits (a queued user-effect run is void) and holds the
+/// flush. A reader whose last run did not read the flight re-runs instead.
+priv fn plasma.Runtime.notify_pending<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let n = rt.nodes[i.to_u64()]
+    let l = n.subs_head
+    while l != NIL {
+        let link = rt.links[l.to_u64()]
+        let sub = link.sub
+        let sx = sub.to_u64()
+        let sf = rt.nodes[sx].flags
+        l = link.next_sub
+        if link.version != rt.nodes[sx].track {
+            if n.flags & COMPUTED != 0 && rt.nodes[sx].height <= n.height { rt.raise_height(sub, n.height + 1) }
+            rt.heap_insert(sub)
+            continue
+        }
+        if sf & PENDING != 0 {
+            if sf & HELD != 0 && rt.flushing { rt.join(rt.tx_of[sx]) }
+            continue
+        }
+        rt.nodes[sx].flags |= PENDING
+        rt.list_stage(sub)
+        if sf & EFFECT != 0 {
+            if sf & RENDER == 0 { rt.nodes[sx].flags &= ~(QUEUED | PARKED) }
+            rt.join(if sf & HELD != 0 { rt.tx_of[sx] } else { NIL })
+        } else {
+            if sf & HELD != 0 && rt.flushing { rt.join(rt.tx_of[sx]) }
+            rt.notify_pending(sub)
+        }
+    }
+}
+
+@inline(always)
 priv fn plasma.Runtime.heap_insert<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: u32) {
     let flags = rt.nodes[s.to_u64()].flags
     if flags & (RECOMPUTING | DISPOSED | IN_HEAP) != 0 { return }
@@ -600,6 +703,7 @@ priv fn plasma.Runtime.update_if_necessary<K: plasma.App<V, S> + std.Storable, V
     if rt.nodes[i.to_u64()].flags & DIRTY != 0 { rt.recompute(i) } else { rt.nodes[i.to_u64()].flags &= ~CHECK }
 }
 
+@inline(always)
 priv fn plasma.Runtime.run_heap<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
     rt.in_heap_pass = true
     rt.heap_marked = false
@@ -635,6 +739,7 @@ priv fn plasma.Runtime.run_heap<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
 
 // ----- effects and flush ------------------------------------------------------
 
+@inline(always)
 priv fn plasma.Runtime.queue_effect<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
     let x = i.to_u64()
     if rt.nodes[x].flags & QUEUED != 0 { return }
@@ -650,6 +755,7 @@ priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.E
         rt.render_queue.truncate(rt.render_queue.len() - 1)
     }
     rt.nodes[x].flags &= ~QUEUED
+    if rt.async_live != 0 { rt.trim_tail(e) }
     let generation = rt.nodes[x].generation
     let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
     let value = rt.values[x].clone()
@@ -666,6 +772,7 @@ priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.E
     }
 }
 
+@inline(always)
 priv fn plasma.Runtime.run_effects<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
     let render = std.mem.replace(mut rt.render_queue, std.mem.take(mut rt.spare_queue))
     for k in 0..render.len() { rt.apply_effect(render[k], true) }
@@ -699,6 +806,12 @@ const MAX_ROUNDS: u64 = 100000
 /// render effects and user effects; repeat until nothing is left.
 pub fn plasma.Runtime.flush<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
     if rt.flushing { return }
+    // Once there is async, flushes take the async loop (`flush_async`); the
+    // plain loop stays as it was.
+    if rt.async_live != 0 {
+        rt.flush_async()
+        return
+    }
     rt.flushing = true
     let rounds: u64 = 0
     loop {
@@ -746,6 +859,7 @@ priv fn plasma.Runtime.run_cleanups<K: plasma.App<V, S> + std.Storable, V: std.E
 
 priv fn plasma.Runtime.free_row<K, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runtime<K, V, S>, c: u32) {
     let x = c.to_u64()
+    if rt.async_live != 0 && rt.nodes[x].flags & (ASYNC | STAGED | HELD) != 0 { rt.forget_async(c) }
     rt.nodes[x].generation = if rt.nodes[x].generation == std.u32.MAX { 0 } else { rt.nodes[x].generation + 1 }
     rt.nodes[x].flags = FREE
     rt.nodes[x].first_child = rt.free_node
@@ -805,4 +919,576 @@ priv fn plasma.Runtime.dispose_node<K: plasma.App<V, S> + std.Storable, V: std.E
         }
     }
     rt.free_row(i)
+}
+
+// ----- the async layer --------------------------------------------------------
+//
+// Async memos, and the transactions that hold a flush
+// whose observers cannot show yet. Same semantics as @solidjs/signals:
+//
+// - An async memo's run asks (`rt.ask()`), and its value comes later with the
+//   answer (`rt.answer(ticket, value)`). An answer to an ask the memo has
+//   since replaced is ignored.
+// - A computation that reads a node that is not ready (an async memo waiting
+//   for its answer, or a computation waiting on one) is not ready either: its
+//   run's value is dropped. An effect that is not ready holds the flush.
+// - While any async memo is alive, a flush stages its new values instead of
+//   writing them. At the seam, the end of the flush's pure phase, a flush
+//   that joined a transaction parks its staged nodes and its effect runs in
+//   that transaction; any other flush commits them.
+// - A derivation that reads a held node joins its transaction and reads the
+//   staged value. An effect reads the committed value and re-runs when the
+//   transaction lands, unless the flush already joined it or the node has no
+//   committed value.
+// - A transaction lands when no render effect it holds is waiting and no
+//   flight it holds is read by a waiting render effect. Its commits show at
+//   once; its parked effect runs go after the landing flush's own runs.
+// - The first answer of an async memo nobody waits on is not held: an async
+//   memo with no committed value holds only through its readers.
+//
+// None of this runs while no async memo is alive: the sync core writes values
+// directly, as before.
+
+/// A question an async memo asked, answered by `rt.answer`.
+@derive(Copy, Eq, Show)
+pub struct Ticket {
+    pub index: u32
+}
+
+priv struct Flight {
+    node: u32
+    generation: u32
+    live: bool
+}
+
+priv struct Tx {
+    live: bool
+    nodes: Vec<u32>
+    render: Vec<u32>
+    user: Vec<u32>
+    /// Effects that read a held node's committed value.
+    reruns: Vec<u32>
+}
+
+/// An async memo: `kind`'s run asks with `rt.ask()`, and the memo is not
+/// ready until `rt.answer` gives the value. Readers see the last answer.
+pub fn plasma.Runtime.async_memo<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) -> Id {
+    rt.async_live += 1
+    let flags = if rt.owner == NIL { COMPUTED | ASYNC | UNINIT | AUTO_DISPOSE } else { COMPUTED | ASYNC | UNINIT }
+    let i = rt.alloc(flags, .Some(move kind), std.Default.default<V>())
+    let id = rt.id_of(i)
+    rt.recompute(i)
+    id
+}
+
+/// Whether the running computation has read only what is ready so far. A
+/// run that is not ready is discarded: an async memo should not ask then.
+pub fn plasma.Runtime.ready<K, V, S>(rt: plasma.Runtime<K, V, S>) -> bool { rt.observer != NIL }
+
+/// Ask for the running async memo's value; answer it with `rt.answer`.
+/// A later ask replaces this one. Ask only when `rt.ready()`: a run that read
+/// something not ready asks nothing (as Solid's run stops at that read), and
+/// this answers a ticket no answer can reach.
+pub fn plasma.Runtime.ask<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> Ticket {
+    // A run that read something not ready has no observer left.
+    let i = rt.observer
+    if i == NIL { return Ticket { index: std.u32.MAX } }
+    assert rt.nodes[i.to_u64()].flags & ASYNC != 0
+    rt.nodes[i.to_u64()].flags |= ASKED
+    rt.grow_async(i)
+    rt.kill_flight(i)
+    let t = rt.flights.len().to_u32()
+    rt.flights.push(Flight { node: i, generation: rt.nodes[i.to_u64()].generation, live: true })
+    rt.flight_of[i.to_u64()] = t
+    Ticket { index: t }
+}
+
+/// Answer an ask. The value shows after the next flush, or, if a transaction
+/// holds the memo, when that lands. An answer to a replaced ask is ignored.
+pub fn plasma.Runtime.answer<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, ticket: Ticket, move value: V) {
+    let t = ticket.index.to_u64()
+    if t >= rt.flights.len() || !rt.flights[t].live { return }
+    rt.flights[t].live = false
+    let i = rt.flights[t].node
+    let x = i.to_u64()
+    if rt.nodes[x].generation != rt.flights[t].generation || rt.nodes[x].flags & (FREE | DISPOSED) != 0 { return }
+    rt.flight_of[x] = NIL
+    rt.nodes[x].flags &= ~PENDING
+    rt.stage(i, move value)
+    // A held reader whose source settles resumes its transaction: the
+    // landing flush joins it.
+    if rt.nodes[x].flags & HELD != 0 { rt.join(rt.tx_of[x]) }
+    let l = rt.nodes[x].subs_head
+    while l != NIL {
+        let s = rt.links[l.to_u64()].sub
+        if rt.nodes[s.to_u64()].flags & HELD != 0 { rt.join(rt.tx_of[s.to_u64()]) }
+        l = rt.links[l.to_u64()].next_sub
+    }
+    rt.insert_subs(i)
+}
+
+/// Whether the node is waiting for an answer, or on something that is.
+pub fn plasma.Runtime.is_pending<K, V, S>(rt: plasma.Runtime<K, V, S>, id: Id) -> bool {
+    let n = rt.nodes[id.index.to_u64()]
+    n.generation == id.generation && n.flags & (FREE | PENDING) == PENDING
+}
+
+// ----- side tables ------------------------------------------------------------
+
+@cold
+priv fn plasma.Runtime.grow_async<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let n = i.to_u64()
+    while rt.staged.len() <= n {
+        rt.staged.push(.None)
+        rt.tx_of.push(NIL)
+        rt.flight_of.push(NIL)
+    }
+}
+
+priv fn plasma.Runtime.kill_flight<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    if x >= rt.flight_of.len() { return }
+    let f = rt.flight_of[x]
+    if f != NIL {
+        rt.flights[f.to_u64()].live = false
+        rt.flight_of[x] = NIL
+    }
+}
+
+/// A row is freed: drop what the async layer kept for it.
+@cold
+priv fn plasma.Runtime.forget_async<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    if rt.nodes[x].flags & ASYNC != 0 { rt.async_live -= 1 }
+    rt.kill_flight(i)
+    if x < rt.staged.len() {
+        rt.staged[x] = .None
+        rt.tx_of[x] = NIL
+    }
+}
+
+// ----- staging ----------------------------------------------------------------
+
+/// List the node on this flush's staged list, with no new value.
+@inline(always)
+priv fn plasma.Runtime.list_stage<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    if rt.staged.len() <= x { rt.grow_async(i) }
+    if rt.nodes[x].flags & STAGED == 0 {
+        rt.nodes[x].flags |= STAGED
+        rt.stage_list.push(i)
+    }
+}
+
+priv fn plasma.Runtime.stage<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
+    rt.list_stage(i)
+    rt.staged[i.to_u64()] = .Some(move value)
+}
+
+/// The value this flush sees: staged, else committed.
+priv fn plasma.Runtime.visible<K, V: std.Clone, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> V {
+    let x = i.to_u64()
+    if rt.nodes[x].flags & STAGED != 0 && x < rt.staged.len() {
+        if rt.staged[x] is .Some(v) { return v.clone() }
+    }
+    rt.values[x].clone()
+}
+
+priv fn plasma.Runtime.visible_eq<K, V: std.Eq + std.Clone, S>(rt: plasma.Runtime<K, V, S>, i: u32, value: V) -> bool {
+    rt.visible(i) == value
+}
+
+/// A signal's held write, committed at a flush while async memos are alive.
+priv fn plasma.Runtime.stage_write<K, V: std.Eq + std.Clone + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
+    let x = i.to_u64()
+    // A write to a held node joins its transaction.
+    if rt.nodes[x].flags & HELD != 0 { rt.join(rt.tx_of[x]) }
+    if rt.visible_eq(i, value) { return }
+    rt.stage(i, move value)
+    rt.insert_subs(i)
+}
+
+/// A run ended while async memos are alive: stage its value, or mark it not
+/// ready.
+@inline(never)
+priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V, first: bool) {
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    let blocked = f & BLOCKED != 0
+    let asked = f & ASKED != 0
+    // A re-run of a held computation joins its hold.
+    if f & HELD != 0 { rt.join(rt.tx_of[x]) }
+    let f = rt.nodes[x].flags
+    // Dependencies are the committed frame's until a pass replaces it, as in
+    // Solid: a first pass trims now; a pass that stopped at something not
+    // ready keeps its whole list; a staged value trims at its commit, an
+    // effect when its run applies, an unchanged pass when the flush commits.
+    if first || !rt.flushing { rt.trim_tail(i) }
+    if blocked {
+        if f & ASYNC != 0 { rt.kill_flight(i) }
+        // A first run that is not ready leaves no committed value.
+        if first { rt.nodes[x].flags |= UNINIT }
+        if f & EFFECT != 0 {
+            rt.nodes[x].flags |= PENDING
+            // A waiting observer holds the flush (or the mount).
+            rt.join(NIL)
+            rt.list_stage(i)
+        } else if f & PENDING == 0 {
+            rt.nodes[x].flags |= PENDING
+            rt.list_stage(i)
+            rt.insert_subs(i)
+        } else {
+            rt.list_stage(i)
+        }
+        return
+    }
+    if f & ASYNC != 0 && asked {
+        rt.settle_ask(i, first)
+        return
+    }
+    if !rt.flushing {
+        rt.settle_outside(i, move value)
+        return
+    }
+    let was_pending = f & PENDING != 0
+    rt.nodes[x].flags &= ~PENDING
+    if f & EFFECT != 0 {
+        rt.stage(i, move value)
+        rt.queue_effect(i)
+        return
+    }
+    if first || f & (UNEQUAL | UNINIT) != 0 || !rt.visible_eq(i, value) {
+        rt.stage(i, move value)
+        rt.insert_subs(i)
+    } else {
+        if !first { rt.held_trims.push(i) }
+        if was_pending { rt.insert_subs(i) }
+    }
+}
+
+/// An async memo asked: readers wait for the new flight.
+@cold
+priv fn plasma.Runtime.settle_ask<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, first: bool) {
+    if !first && rt.flushing { rt.held_trims.push(i) }
+    rt.list_stage(i)
+    rt.nodes[i.to_u64()].flags |= PENDING
+    rt.notify_pending(i)
+}
+
+/// A creation pass outside a flush publishes directly.
+@cold
+priv fn plasma.Runtime.settle_outside<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    rt.nodes[x].flags &= ~(PENDING | UNINIT)
+    rt.values[x] = move value
+    if f & EFFECT != 0 { rt.queue_effect(i) } else if f & PENDING != 0 { rt.insert_subs(i) }
+}
+
+/// A read of a node that is staged, held or not ready.
+@inline(never)
+priv fn plasma.Runtime.read_slow<K, V: std.Clone, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) -> V {
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    let r = rt.observer
+    if f & HELD != 0 {
+        if r == NIL { return rt.values[x].clone() }
+        let t = rt.tx_of[x]
+        let rf = rt.nodes[r.to_u64()].flags
+        if rf & EFFECT != 0 && rt.flush_tx != t && f & UNINIT == 0 {
+            // An effect is served the committed value, and re-runs when the
+            // transaction lands.
+            rt.stale_reader(r, t)
+            return rt.values[x].clone()
+        }
+        rt.join(t)
+    }
+    if f & PENDING != 0 && r != NIL {
+        // The run stops tracking here, as Solid's throws at this read: what
+        // it reads after links nothing (`recompute_async` restores the
+        // observer).
+        rt.nodes[r.to_u64()].flags |= BLOCKED
+        rt.observer = NIL
+    }
+    rt.visible(i)
+}
+
+priv fn plasma.Runtime.stale_reader<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32, t: u32) {
+    let x = r.to_u64()
+    if rt.nodes[x].flags & FRAME_READ == 0 {
+        rt.nodes[x].flags |= FRAME_READ
+        rt.txs[t.to_u64()].reruns.push(r)
+    }
+}
+
+// ----- transactions -----------------------------------------------------------
+
+priv fn plasma.Runtime.new_tx<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> u32 {
+    if !rt.free_tx.is_empty() {
+        let t = rt.free_tx[rt.free_tx.len() - 1]
+        rt.free_tx.truncate(rt.free_tx.len() - 1)
+        rt.txs[t.to_u64()].live = true
+        return t
+    }
+    let t = rt.txs.len().to_u32()
+    rt.txs.push(Tx { live: true, nodes: [], render: [], user: [], reruns: [] })
+    t
+}
+
+/// Join transaction `t` (NIL: open one if the flush has none).
+@inline(always)
+priv fn plasma.Runtime.join<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32) {
+    // Mostly the flush is in `t` already.
+    if rt.flush_tx == NIL || (t != NIL && t != rt.flush_tx) { rt.join_slow(t) }
+}
+
+@cold
+priv fn plasma.Runtime.join_slow<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32) {
+    if rt.flush_tx == NIL {
+        rt.flush_tx = if t == NIL { rt.new_tx() } else { t }
+    } else if t != NIL && t != rt.flush_tx {
+        rt.merge(t, rt.flush_tx)
+    }
+}
+
+/// Merge transaction `t` into `into`; `t` is freed.
+priv fn plasma.Runtime.merge<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, into: u32) {
+    let from = t.to_u64()
+    let to = into.to_u64()
+    let nodes = std.mem.take(mut rt.txs[from].nodes)
+    for k in 0..nodes.len() {
+        let n = nodes[k]
+        if rt.tx_of[n.to_u64()] == t { rt.tx_of[n.to_u64()] = into }
+        rt.txs[to].nodes.push(n)
+    }
+    let render = std.mem.take(mut rt.txs[from].render)
+    for k in 0..render.len() { rt.txs[to].render.push(render[k]) }
+    let user = std.mem.take(mut rt.txs[from].user)
+    for k in 0..user.len() { rt.txs[to].user.push(user[k]) }
+    let reruns = std.mem.take(mut rt.txs[from].reruns)
+    for k in 0..reruns.len() { rt.txs[to].reruns.push(reruns[k]) }
+    rt.txs[from].live = false
+    rt.free_tx.push(t)
+}
+
+priv fn plasma.Runtime.hold<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, t: u32) {
+    rt.nodes[i.to_u64()].flags |= HELD
+    rt.tx_of[i.to_u64()] = t
+    rt.txs[t.to_u64()].nodes.push(i)
+}
+
+priv fn plasma.Runtime.commit_node<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    let v = std.mem.replace(mut rt.staged[x], .None)
+    if v is .Some(_) {
+        let .Some(value) = move v else { return }
+        rt.values[x] = move value
+        rt.nodes[x].flags &= ~(STAGED | UNINIT)
+        if rt.nodes[x].flags & (COMPUTED | EFFECT) == COMPUTED { rt.trim_tail(i) }
+    } else {
+        rt.nodes[x].flags &= ~STAGED
+    }
+}
+
+/// The end of a flush's pure phase: park or commit what it staged, then land
+/// every transaction nothing waits on.
+priv fn plasma.Runtime.seam<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let t = rt.flush_tx
+    rt.flush_tx = NIL
+    let list = std.mem.take(mut rt.stage_list)
+    for k in 0..list.len() {
+        let n = list[k]
+        let x = n.to_u64()
+        let f = rt.nodes[x].flags
+        if f & FREE != 0 || f & STAGED == 0 { continue }
+        if f & HELD != 0 { continue }
+        if t == NIL {
+            rt.commit_node(n)
+            continue
+        }
+        let has = rt.staged[x] is .Some(_)
+        // A loading source (no value yet, nothing staged) holds only
+        // through its readers.
+        if !has && f & UNINIT != 0 && f & RENDER == 0 {
+            rt.nodes[x].flags &= ~STAGED
+            continue
+        }
+        // A write that nets to the committed value proposes nothing.
+        if has && f & (PENDING | UNINIT | EFFECT) == 0 && rt.visible(n) == rt.values[x] {
+            rt.staged[x] = .None
+            rt.nodes[x].flags &= ~STAGED
+            continue
+        }
+        rt.hold(n, t)
+    }
+    let spare = move list
+    spare.clear()
+    rt.stage_list = move spare
+    if !rt.held_trims.is_empty() {
+        let trims = std.mem.take(mut rt.held_trims)
+        if t == NIL {
+            for k in 0..trims.len() {
+                let n = trims[k]
+                if rt.nodes[n.to_u64()].flags & (FREE | DISPOSED | PENDING | STAGED) == 0 { rt.trim_tail(n) }
+            }
+        }
+        trims.clear()
+        rt.held_trims = move trims
+    }
+    // Landings: each transaction nothing waits on.
+    for u in 0..rt.txs.len() {
+        if rt.txs[u].live && !rt.tx_blocked(u.to_u32()) { rt.land(u.to_u32()) }
+    }
+    // This flush's own runs: parked with its transaction, or run now, before
+    // the runs the landings released.
+    if t != NIL && rt.txs[t.to_u64()].live {
+        let render = std.mem.take(mut rt.render_queue)
+        for k in 0..render.len() { rt.park_run(t, render[k]) }
+        let user = std.mem.take(mut rt.user_queue)
+        for k in 0..user.len() { rt.park_run(t, user[k]) }
+    }
+    let lr = std.mem.take(mut rt.landed_render)
+    for k in 0..lr.len() { rt.render_queue.push(lr[k]) }
+    lr.clear()
+    rt.landed_render = move lr
+    let lu = std.mem.take(mut rt.landed_user)
+    for k in 0..lu.len() { rt.user_queue.push(lu[k]) }
+    lu.clear()
+    rt.landed_user = move lu
+}
+
+priv fn plasma.Runtime.park_run<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, e: u32) {
+    let x = e.to_u64()
+    let f = rt.nodes[x].flags
+    if f & QUEUED == 0 { return }
+    rt.nodes[x].flags = (f & ~QUEUED) | PARKED
+    if f & RENDER != 0 { rt.txs[t.to_u64()].render.push(e) } else { rt.txs[t.to_u64()].user.push(e) }
+}
+
+/// A parked run released: queued again unless it was voided.
+priv fn plasma.Runtime.unpark<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) -> bool {
+    let x = e.to_u64()
+    let f = rt.nodes[x].flags
+    if f & PARKED == 0 { return false }
+    rt.nodes[x].flags = (f & ~PARKED) | QUEUED
+    true
+}
+
+/// The flush once there is async: each round's pure phase ends at the seam,
+/// which commits or holds what it staged and lands what nothing waits on.
+@cold
+priv fn plasma.Runtime.flush_async<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    rt.flushing = true
+    let rounds: u64 = 0
+    loop {
+        rt.sweep_dormant()
+        rt.stage_writes()
+        if rt.heap_len == 0 && rt.render_queue.is_empty() && rt.user_queue.is_empty() && rt.writes.is_empty()
+            && rt.stage_list.is_empty() && rt.flush_tx == NIL
+        {
+            break
+        }
+        rt.run_heap()
+        rt.seam()
+        rt.run_effects()
+        if !rt.deferred_render.is_empty() || !rt.deferred_user.is_empty() { rt.release_deferred() }
+        rounds += 1
+        assert rounds < MAX_ROUNDS
+    }
+    rt.flushing = false
+    rt.stats.flushes += 1
+}
+
+/// `commit_writes` under async: the writes are staged for the seam.
+priv fn plasma.Runtime.stage_writes<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let writes = std.mem.replace(mut rt.writes, std.mem.take(mut rt.spare_writes))
+    for k in 0..writes.len() {
+        let node = writes[k].node
+        let x = node.to_u64()
+        if rt.nodes[x].flags & (SIGNAL | FREE) != SIGNAL { continue }
+        rt.nodes[x].write = NIL
+        let .Some(value) = std.mem.replace(mut writes[k].value, .None) else { continue }
+        rt.stage_write(node, move value)
+    }
+    writes.clear()
+    rt.spare_writes = move writes
+}
+
+@cold
+priv fn plasma.Runtime.release_deferred<K, V, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let r = std.mem.take(mut rt.deferred_render)
+    for k in 0..r.len() { rt.render_queue.push(r[k]) }
+    r.clear()
+    rt.deferred_render = move r
+    let u = std.mem.take(mut rt.deferred_user)
+    for k in 0..u.len() { rt.user_queue.push(u[k]) }
+    u.clear()
+    rt.deferred_user = move u
+}
+
+/// Whether something still waits in transaction `u`: a render effect it holds
+/// is not ready, or a flight it holds is read by one that is not.
+priv fn plasma.Runtime.tx_blocked<K, V, S>(rt: plasma.Runtime<K, V, S>, u: u32) -> bool {
+    let nodes = rt.txs[u.to_u64()].nodes
+    for k in 0..nodes.len() {
+        let n = nodes[k]
+        let f = rt.nodes[n.to_u64()].flags
+        if f & (FREE | DISPOSED) != 0 || rt.tx_of[n.to_u64()] != u || f & PENDING == 0 { continue }
+        if f & EFFECT != 0 {
+            if f & RENDER != 0 { return true }
+            continue
+        }
+        let l = rt.nodes[n.to_u64()].subs_head
+        while l != NIL {
+            let s = rt.links[l.to_u64()].sub
+            if rt.nodes[s.to_u64()].flags & (RENDER | PENDING) == RENDER | PENDING { return true }
+            l = rt.links[l.to_u64()].next_sub
+        }
+    }
+    false
+}
+
+/// A transaction lands: its staged values commit, its stale readers re-run,
+/// and its parked effect runs are released.
+priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, u: u32) {
+    let ux = u.to_u64()
+    let reruns = std.mem.take(mut rt.txs[ux].reruns)
+    let frame = false
+    for k in 0..reruns.len() {
+        let r = reruns[k]
+        let f = rt.nodes[r.to_u64()].flags
+        if f & FRAME_READ != 0 && f & (FREE | DISPOSED) == 0 {
+            rt.nodes[r.to_u64()].flags &= ~(FRAME_READ | QUEUED | PARKED)
+            // Its children's queued runs were for the frame it replaces.
+            let c = rt.nodes[r.to_u64()].first_child
+            while c != NIL {
+                if rt.nodes[c.to_u64()].flags & EFFECT != 0 { rt.nodes[c.to_u64()].flags &= ~(QUEUED | PARKED) }
+                c = rt.nodes[c.to_u64()].next_sibling
+            }
+            rt.heap_insert(r)
+            frame = true
+        }
+    }
+    let nodes = std.mem.take(mut rt.txs[ux].nodes)
+    for k in 0..nodes.len() {
+        let n = nodes[k]
+        let x = n.to_u64()
+        if rt.nodes[x].flags & FREE != 0 || rt.tx_of[x] != u { continue }
+        rt.tx_of[x] = NIL
+        rt.nodes[x].flags &= ~HELD
+        rt.commit_node(n)
+    }
+    // The held runs follow this flush's own; when a reader re-derives next
+    // round they wait for it, ahead of that round's own runs.
+    let render = std.mem.take(mut rt.txs[ux].render)
+    let user = std.mem.take(mut rt.txs[ux].user)
+    if frame {
+        for k in 0..render.len() { if rt.unpark(render[k]) { rt.deferred_render.push(render[k]) } }
+        for k in 0..user.len() { if rt.unpark(user[k]) { rt.deferred_user.push(user[k]) } }
+    } else {
+        for k in 0..render.len() { if rt.unpark(render[k]) { rt.landed_render.push(render[k]) } }
+        for k in 0..user.len() { if rt.unpark(user[k]) { rt.landed_user.push(user[k]) } }
+    }
+    rt.txs[ux].live = false
+    rt.free_tx.push(u)
 }
