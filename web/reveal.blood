@@ -1,0 +1,331 @@
+namespace plasma.web
+
+// Solid's `<Reveal>` on the server: in what order the loading boundaries of
+// a group show their content as their data comes (web/stream.blood
+// writes it). The same rules as Solid 2's, kept in one value rather than
+// in closures:
+//
+//   - `.Sequential` (Solid's default): in the order the group has them. A
+//     boundary whose data comes early is held until the ones before it are
+//     shown. `collapsed`: only the next boundary's fallback shows; the
+//     others' are written hidden, and each is shown when its turn comes.
+//   - `.Together`: all at once, when every boundary has its data.
+//   - `.Natural`: each as its data comes.
+//
+// A group can be a member of another (a `<Reveal>` directly inside a
+// `<Reveal>`): it is then one member of its parent, held until the parent
+// gets to it. A group inside a boundary's content is a group of its own,
+// as in Solid, where a `<Loading>` starts a new scope.
+//
+// Only a boundary still pending when the page is written is a member: one
+// whose data is in by then is written whole, as Solid writes it.
+//
+//   let r = plasma.web.Reveal.new()
+//   let g = r.group(plasma.web.NO_GROUP, .Sequential, false)
+//   let a = r.member(g, "a")         // a.collapsed: write its fallback hidden
+//   let b = r.member(g, "b")
+//   r.close(g)                       // after the group's members are written
+//   ...when a's data comes, its content (`fill_begin`, `fill_end`) and
+//   payload, held, then:
+//   let _ = r.resolved("a")
+//   h.reveal_steps(r.take_steps(), mut scripts)   // what the group shows now
+
+/// A group with no parent.
+pub const NO_GROUP: u32 = 4294967295
+
+@derive(Copy, Eq)
+pub enum RevealOrder {
+    Sequential
+    Together
+    Natural
+}
+
+/// A member's place in its group, when it joins.
+@derive(Copy)
+pub struct RevealSlot {
+    /// Write the fallback hidden (`Html.pending_collapsed`): it shows when
+    /// the group gets to it.
+    pub collapsed: bool
+}
+
+/// What a page shows next: boundaries' content, together, or fallbacks
+/// that were written hidden.
+pub enum RevealStep {
+    Content(Vec<str>)
+    Fallbacks(Vec<str>)
+}
+
+// Solid's answer to `register`.
+@derive(Copy)
+priv struct Joined {
+    collapse: bool
+    held: bool
+}
+
+priv struct RevealMember {
+    /// A boundary's id, or "" for a group.
+    id: str
+    /// The member group's index, for a group.
+    group: u32
+    resolved: bool
+    minimal: bool
+    activated: bool
+    /// A boundary whose fallback was written hidden and not yet shown.
+    hidden: bool
+}
+
+priv struct RevealGroup {
+    parent: u32
+    /// Its index in its parent's members.
+    at: u64
+    order: RevealOrder
+    collapsed: bool
+    members: Vec<RevealMember>
+    stash: Vec<str>
+    hidden: Vec<str>
+    frontier: u64
+    held_by_parent: bool
+    collapsed_by_parent: bool
+    self_minimal: bool
+    told_parent: bool
+    registering: bool
+}
+
+pub struct Reveal {
+    groups: Vec<RevealGroup>
+    /// What to show, in order, since `take_steps`.
+    pub steps: Vec<RevealStep>
+}
+
+pub fn Reveal.new() -> Reveal { Reveal { groups: [], steps: [] } }
+
+/// A new group, a member of `parent` (or `NO_GROUP`).
+pub fn Reveal.group(mut r: Reveal, parent: u32, order: RevealOrder, collapsed: bool) -> u32 {
+    let g = r.groups.len().to_u32()
+    let seq_collapsed = order is .Sequential && collapsed
+    r.groups.push(RevealGroup {
+        parent, at: 0, order, collapsed: seq_collapsed, members: [], stash: [], hidden: [], frontier: 0,
+        held_by_parent: false, collapsed_by_parent: false, self_minimal: false, told_parent: false, registering: true,
+    })
+    if parent != NO_GROUP {
+        let slot = r.join(parent, move "", g)
+        r.groups[g.to_u64()].at = r.groups[parent.to_u64()].members.len() - 1
+        r.groups[g.to_u64()].collapsed_by_parent = slot.collapse
+        r.groups[g.to_u64()].held_by_parent = slot.held
+    }
+    g
+}
+
+/// A pending boundary `id`, a member of group `g`.
+pub fn Reveal.member(mut r: Reveal, g: u32, id: str) -> RevealSlot {
+    let slot = r.join(g, id.clone(), NO_GROUP)
+    RevealSlot { collapsed: slot.collapse }
+}
+
+// Solid's `register`.
+priv fn Reveal.join(mut r: Reveal, g: u32, move id: str, member: u32) -> Joined {
+    let gi = g.to_u64()
+    let leaf = member == NO_GROUP
+    let n = r.groups[gi].members.len() + 1
+    let self_collapse = r.groups[gi].collapsed && n > 1
+    let collapse = r.groups[gi].collapsed_by_parent || self_collapse
+    let held_by_parent = r.groups[gi].held_by_parent
+    let held = held_by_parent || r.groups[gi].order is .Together || (r.groups[gi].order is .Sequential && n > 1)
+    let hidden = collapse && leaf
+    if hidden { r.groups[gi].hidden.push(id.clone()) }
+    r.groups[gi].members.push(RevealMember { id, group: member, resolved: false, minimal: false, activated: false, hidden })
+    Joined { collapse, held }
+}
+
+/// Group `g`'s members are all written.
+pub fn Reveal.close(mut r: Reveal, g: u32) {
+    r.groups[g.to_u64()].registering = false
+    r.update_minimal(g)
+    r.check_together(g)
+    r.tell_parent(g)
+}
+
+/// Boundary `id`'s data has come (its content is written, held). False if
+/// it is no member.
+pub fn Reveal.resolved(mut r: Reveal, id: str) -> bool {
+    for g in 0..r.groups.len() {
+        for k in 0..r.groups[g].members.len() {
+            if r.groups[g].members[k].group == NO_GROUP && r.groups[g].members[k].id == id && !r.groups[g].members[k].resolved {
+                r.on_resolved(g.to_u32(), k)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether boundary `id` is a member of some group (its content is then
+/// held until a step shows it).
+pub fn Reveal.has(r: Reveal, id: str) -> bool {
+    for g in 0..r.groups.len() {
+        for k in 0..r.groups[g].members.len() {
+            if r.groups[g].members[k].group == NO_GROUP && r.groups[g].members[k].id == id { return true }
+        }
+    }
+    false
+}
+
+/// The steps since the last call, in order.
+pub fn Reveal.take_steps(mut r: Reveal) -> Vec<RevealStep> { std.mem.take(mut r.steps) }
+
+// ----- Solid's rules ------------------------------------------------------------------
+
+priv fn Reveal.show(mut r: Reveal, move ids: Vec<str>) {
+    if ids.len() != 0 { r.steps.push(.Content(ids)) }
+}
+
+// Fallbacks written hidden and not shown yet (Solid shows each once).
+priv fn Reveal.show_fallbacks(mut r: Reveal, g: u32, ids: Vec<str>) {
+    let out: Vec<str> = []
+    for i in 0..ids.len() {
+        for k in 0..r.groups[g.to_u64()].members.len() {
+            if r.groups[g.to_u64()].members[k].group == NO_GROUP && r.groups[g.to_u64()].members[k].id == ids[i] && r.groups[g.to_u64()].members[k].hidden {
+                r.groups[g.to_u64()].members[k].hidden = false
+                out.push(ids[i].clone())
+            }
+        }
+    }
+    if out.len() != 0 { r.steps.push(.Fallbacks(out)) }
+}
+
+priv fn Reveal.on_resolved(mut r: Reveal, g: u32, k: u64) {
+    let gi = g.to_u64()
+    r.groups[gi].members[k].resolved = true
+    let leaf = r.groups[gi].members[k].group == NO_GROUP
+    let order = r.groups[gi].order
+    let held = r.groups[gi].held_by_parent
+    if leaf {
+        let id = r.groups[gi].members[k].id.clone()
+        match order {
+            .Together => r.groups[gi].stash.push(id),
+            .Natural => if held { r.groups[gi].stash.push(id) } else { r.show([id]) },
+            .Sequential => {}
+        }
+        r.mark_minimal(g, k)
+        if order is .Sequential && !r.groups[gi].held_by_parent { r.advance(g) }
+        if order is .Natural { r.update_minimal(g) }
+    } else {
+        r.mark_minimal(g, k)
+        if !r.groups[gi].held_by_parent {
+            if order is .Sequential { r.advance(g) } else if order is .Natural { r.activate(g, k) }
+        }
+        if order is .Together { r.check_together(g) }
+        if order is .Natural { r.update_minimal(g) }
+    }
+    r.tell_parent(g)
+}
+
+priv fn Reveal.mark_minimal(mut r: Reveal, g: u32, k: u64) {
+    let gi = g.to_u64()
+    if r.groups[gi].members[k].minimal { return }
+    r.groups[gi].members[k].minimal = true
+    r.update_minimal(g)
+    if r.groups[gi].order is .Together { r.check_together(g) }
+}
+
+// Whether the group has what it shows first; then its parent counts it.
+priv fn Reveal.update_minimal(mut r: Reveal, g: u32) {
+    let gi = g.to_u64()
+    if r.groups[gi].registering || r.groups[gi].self_minimal { return }
+    let n = r.groups[gi].members.len()
+    let m = if n == 0 { true } else {
+        match r.groups[gi].order {
+            .Together => {
+                let all = true
+                for k in 0..n { if !r.groups[gi].members[k].minimal { all = false } }
+                all
+            }
+            .Sequential => r.groups[gi].members[0].minimal,
+            .Natural => {
+                let any = false
+                for k in 0..n { if r.groups[gi].members[k].minimal { any = true } }
+                any
+            }
+        }
+    }
+    if !m { return }
+    r.groups[gi].self_minimal = true
+    let parent = r.groups[gi].parent
+    if parent != NO_GROUP {
+        let at = r.groups[gi].at
+        r.mark_minimal(parent, at)
+    }
+}
+
+priv fn Reveal.advance(mut r: Reveal, g: u32) {
+    let gi = g.to_u64()
+    if r.groups[gi].held_by_parent { return }
+    let n = r.groups[gi].members.len()
+    while r.groups[gi].frontier < n && r.groups[gi].members[r.groups[gi].frontier].resolved {
+        let f = r.groups[gi].frontier
+        if r.groups[gi].members[f].group != NO_GROUP { r.activate(g, f) } else {
+            let id = r.groups[gi].members[f].id.clone()
+            r.show([id])
+        }
+        r.groups[gi].frontier = f + 1
+    }
+    let f = r.groups[gi].frontier
+    if f < n {
+        if r.groups[gi].members[f].group != NO_GROUP { r.activate(g, f) } else if r.groups[gi].collapsed {
+            let id = r.groups[gi].members[f].id.clone()
+            r.show_fallbacks(g, [id])
+        }
+    }
+    r.tell_parent(g)
+}
+
+priv fn Reveal.check_together(mut r: Reveal, g: u32) {
+    let gi = g.to_u64()
+    if r.groups[gi].registering || !(r.groups[gi].order is .Together) || r.groups[gi].held_by_parent { return }
+    for k in 0..r.groups[gi].members.len() { if !r.groups[gi].members[k].minimal { return } }
+    r.release(g)
+}
+
+// The stash shown, and every member group let go.
+priv fn Reveal.release(mut r: Reveal, g: u32) {
+    let gi = g.to_u64()
+    let stash = std.mem.take(mut r.groups[gi].stash)
+    r.show(move stash)
+    for k in 0..r.groups[gi].members.len() {
+        if r.groups[gi].members[k].group != NO_GROUP { r.activate(g, k) }
+    }
+    r.tell_parent(g)
+}
+
+// A member group's turn: its parent lets it go.
+priv fn Reveal.activate(mut r: Reveal, g: u32, k: u64) {
+    let gi = g.to_u64()
+    if r.groups[gi].members[k].activated { return }
+    r.groups[gi].members[k].activated = true
+    let c = r.groups[gi].members[k].group
+    let ci = c.to_u64()
+    if !r.groups[ci].held_by_parent { return }
+    r.groups[ci].held_by_parent = false
+    if r.groups[ci].collapsed_by_parent {
+        r.groups[ci].collapsed_by_parent = false
+        let hidden = std.mem.take(mut r.groups[ci].hidden)
+        r.show_fallbacks(c, hidden)
+    }
+    match r.groups[ci].order {
+        .Sequential => r.advance(c),
+        .Together => r.check_together(c),
+        .Natural => r.release(c),
+    }
+}
+
+// All of a group's members have their data: its parent counts it resolved.
+priv fn Reveal.tell_parent(mut r: Reveal, g: u32) {
+    let gi = g.to_u64()
+    if r.groups[gi].registering || r.groups[gi].told_parent { return }
+    let parent = r.groups[gi].parent
+    if parent == NO_GROUP { return }
+    for k in 0..r.groups[gi].members.len() { if !r.groups[gi].members[k].resolved { return } }
+    r.groups[gi].told_parent = true
+    let at = r.groups[gi].at
+    r.on_resolved(parent, at)
+}

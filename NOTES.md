@@ -15,7 +15,7 @@ Solid 2.0's runtime in Blood, compiled to WebAssembly, measured directly against
 
 ## Status (2026-12-27)
 
-Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them, its client hydrated from the page's data since "Stage 3 with data", and its pages streamed with a loading boundary since "Streaming". Transfusion is measured against seroval since "Transfusion against seroval", and the story's payload leaves out what its markup holds since "What the markup holds". The DOM host has forms, spreads, Dynamic and portals since "Stage 5".
+Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them, its client hydrated from the page's data since "Stage 3 with data", and its pages streamed with a loading boundary since "Streaming". Transfusion is measured against seroval since "Transfusion against seroval", and the story's payload leaves out what its markup holds since "What the markup holds". The DOM host has forms, spreads, Dynamic and portals since "Stage 5". Apps' templates and Transfusion's readers and writers are generated since "Stage 7". A streamed page can have several boundaries, nested ones, and `<Reveal>` groups since "Stage 7c".
 
 - Stage 1 synchronous core done: signals, memos, render and user effects, owners, cleanups, disposal, release of unowned memos.
 - Stage 1 async, first part, done: async memos (`async_memo`, `ask`, `answer`, `is_pending`, `ready`) and transactions. A flush that makes async pending holds its whole update until the answer lands; superseded answers are ignored; landings apply this flush's runs first, then the held ones; creation holds too. Readers of a new flight go pending without a re-run (Solid's status propagation); dependencies are trimmed only when a pass's value commits (effect: at its apply; staged memo: at its commit; unchanged pass: when the flush commits). Not built yet: `latest`/`isPending` over a boundary, stage 3. Stage 2 below.
@@ -103,7 +103,7 @@ Solid's server streams a `<Loading>` whose data is not ready: the shell with its
   - Sent, brotli: story 291.8 KB against 247.8 KB (0.85×). Streaming makes Solid's story page 54 KB larger: its payload comes after its markup and is no longer one block. Plasma's is the same size streamed or not.
 - **Not streamed** (no latency; the same server path as before, and the A/B against the previous stage matches). Largest contentful paint is the first: feed 36 against 28 ms, story 172 against 92 ms (0.53×), user 36 against 24 ms. Hydrated: 0.69×, 0.69×, 0.53×. Cold, over 9: story first paint 208 against 188 ms (0.90×), and 216 against 188 ms on the previous stage's build in the same session, so the 0.56× recorded for it before was that session's conditions. Server render in-process: feed 46 µs, story 1.40 ms, user 3 µs.
 - **Bundle**, brotli q11: 2.0 KB of JS plus 34.7 KB of Wasm (36.7 KB, from 35.7 KB): `hn_fill`, the pending state and the payload gathering.
-- Not built: more than one boundary in a page (the writer and the scripts take any number, keyed by id; the hackernews pages have one), nested boundaries, and Solid's `<Reveal>` order across them.
+- Not built: more than one boundary in a page (the writer and the scripts take any number, keyed by id; the hackernews pages have one), nested boundaries, and Solid's `<Reveal>` order across them (built since, in "Stage 7c").
 
 ## Transfusion against seroval (2026-12-27)
 
@@ -278,6 +278,37 @@ Two kinds of code that every app wrote by hand are now written from one source.
 | TodoMVC | 31.4 KB | 31.4 KB | +274 B |
 | features | 33.7 KB | 33.9 KB | −51 B |
 | hackernews | 34.3 KB | 34.5 KB | −196 B |
+
+## Stage 7c: several boundaries, nested, and `<Reveal>` (2026-12-27)
+
+A streamed page can now have several loading boundaries, nested ones, and Solid's `<Reveal>` groups over them.
+
+- **`web/reveal.blood`**: Solid 2.0.4's server `Reveal` (`solid-js/dist/server.js`), kept in one value instead of closures. Groups are sequential, collapsed sequential, together or natural. A group inside a group is one member of it, with Solid's held-by-parent and collapsed-by-parent states, its frontier, its stash, and "minimally resolved", which is when a together or natural parent counts it. Registering a member says whether to write its fallback hidden. `resolved(id)` gives the steps: content to put in, together, and hidden fallbacks to show. Native tests check it against the sequences Solid's stream gives for the same groups.
+  - Solid also sends `$dflj` for a fallback it never hid: after b, in a collapsed group of a and b, it sends `$dflj(["a"])`. That marker's template is empty, so nothing shows, and Reveal leaves the step out.
+- **`web/stream.blood`**: `pending_collapsed_begin/end` writes the fallback in the marker's template. `fill_show` and `reveal_steps` put content in, and `$pl` shows a hidden fallback once, before its end marker. A boundary written inside another's content is marked with `StreamScripts.nested()`. From then on, the page defines `$pf` again with a wait: content whose place is still in a template waiting to be shown (`$pi`) is queued in `$pq`. The queue is retried after every `$pf`, as Solid's `$dfr` and `$dfd` do. Content whose place is gone for good is dropped, as before.
+  - **Scripts only as needed.** A page with no nesting and no group gets main's `FILL` unchanged, and the hackernews pages are the same bytes as main's: 18 pages, six routes in each of the three stream modes, 2.75 MB. Its server's Wasm is the same size (90,417 bytes), since nothing of Reveal is left in it. Definitions: `FILL` 500 bytes (198 brotli), with `NEST` 937 (284), and with `FALLBACK` too 1,222 (355). Solid sends its ten functions on every streamed page: 1,611 bytes (592).
+  - **Why `NEST` repeats `$pf`.** A wrapper around `FILL`'s `$pf` is 135 bytes shorter raw, but 54 bytes larger after brotli: brotli codes a copy of text already in the stream in a few bytes. Of the shapes tried (two queues or one, a loop or `.some` for `$pi`), one queue and `.some` over `getElementsByTagName` came out smallest with all three scripts.
+- **The check** (`bench/web/stream/check.mjs`). It runs 14 pages: boundaries side by side, nested, each kind of group, groups in groups (collapsed by the parent, a natural group held, held through a held parent), a group inside a boundary's content, and one inside held content. Each is streamed by both servers to headless Chrome, with its data coming one piece at a time in every order (138 runs). What the page shows is compared after the shell and after each piece, and is the same on every run.
+  - **Mutants.** Each of these fails the check:
+    - together shown as natural;
+    - no group order at all;
+    - hidden fallbacks written visible;
+    - hidden fallbacks never shown;
+    - a child group not held through its parent;
+    - a held natural group showing its content anyway;
+    - a sequential group minimal only when its last member is;
+    - no wait for a nested place;
+    - no wait for a hidden fallback's place;
+    - the queue never retried;
+    - nesting never marked.
+
+    Three of them passed until the check gained the pages that need them: a child group not held (`S(a,S(T(b,c),d))`), the held natural group (`S(a,N(b,c))`), and the fallback's wait (`S(a,b[SC(c,d)])`).
+  - **Bytes** (each page's first order, from its `<main>` on): Solid 44.5 KiB (14.1 brotli), Plasma 18.2 KiB (5.5 brotli). Solid's include its hydration keys and its data (seroval's resolvers, 819 bytes in a three-boundary page), which this bench page of Plasma's does not send. Only the scripts' definitions above compare like for like.
+- **Checked:** `blood check`; native tests 86 of 86 (five new); the hackernews checks, `check.mjs` and `browser.mjs` (unstreamed, and with 100 ms data latency).
+- **Not built:**
+  - Solid's wait for a fragment's stylesheets before its swap (`$dfs`, `$dfc`).
+  - The client side of `<Reveal>` in the reactive runtime.
+  - Reveal in the hackernews app, whose pages have one boundary.
 
 ## Design notes
 

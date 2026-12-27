@@ -1,0 +1,76 @@
+namespace plasma.web.revealt
+
+// `Reveal` against the sequences Solid 2.0.4's server gives for the same
+// groups (a, then b; b's content holds c, a boundary of its own), as its
+// stream's scripts show them: `$dfj([...])` shows content, `$dflj([...])`
+// a hidden fallback.
+
+priv fn steps(mut r: plasma.web.Reveal) -> str {
+    let out = ""
+    let s = r.take_steps()
+    for i in 0..s.len() {
+        let ids = match s[i] { .Content(v) => { out = "${out}show"; v.clone() }, .Fallbacks(v) => { out = "${out}fallback"; v.clone() } }
+        out = "${out}("
+        for k in 0..ids.len() { out = if k == 0 { "${out}${ids[k]}" } else { "${out},${ids[k]}" } }
+        out = "${out}) "
+    }
+    out
+}
+
+// The group of a and b, then the resolves in `order` (c is not a member);
+// each resolve's steps, `|` between.
+priv fn run(order: plasma.web.RevealOrder, collapsed: bool, resolves: [str]) -> str {
+    let r = plasma.web.Reveal.new()
+    let g = r.group(plasma.web.NO_GROUP, order, collapsed)
+    let a = r.member(g, "a")
+    let b = r.member(g, "b")
+    r.close(g)
+    let out = "${if a.collapsed { "A" } else { "a" }}${if b.collapsed { "B" } else { "b" }}:"
+    for i in 0..resolves.len() {
+        let id = resolves[i]
+        let _ = r.resolved(id)
+        out = "${out} ${id}: ${steps(mut r)}|"
+    }
+    out
+}
+
+test "a sequential group, as Solid's" {
+    assert run(.Sequential, false, ["b", "a", "c"]) == "ab: b: | a: show(a) show(b) | c: |"
+    assert run(.Sequential, false, ["a", "b", "c"]) == "ab: a: show(a) | b: show(b) | c: |"
+}
+
+test "a collapsed sequential group: the next fallback shows when its turn comes" {
+    // Solid also sends a's fallback (`$dflj(["a"])`) after b: a's was never
+    // hidden, so nothing shows; Reveal leaves it out.
+    assert run(.Sequential, true, ["b", "a", "c"]) == "aB: b: | a: show(a) show(b) | c: |"
+    assert run(.Sequential, true, ["a", "b", "c"]) == "aB: a: show(a) fallback(b) | b: show(b) | c: |"
+}
+
+test "a together group shows all at once" {
+    assert run(.Together, false, ["a", "b", "c"]) == "ab: a: | b: show(a,b) | c: |"
+    assert run(.Together, false, ["c", "b", "a"]) == "ab: c: | b: | a: show(b,a) |"
+}
+
+test "a natural group shows each as it comes" {
+    assert run(.Natural, false, ["b", "a", "c"]) == "ab: b: show(b) | a: show(a) | c: |"
+}
+
+test "a group in a group is held until its parent gets to it" {
+    // Sequential: a, then the together group of b and c.
+    let r = plasma.web.Reveal.new()
+    let g = r.group(plasma.web.NO_GROUP, .Sequential, false)
+    let _ = r.member(g, "a")
+    let t = r.group(g, .Together, false)
+    let _ = r.member(t, "b")
+    let _ = r.member(t, "c")
+    r.close(t)
+    r.close(g)
+    let _ = r.resolved("b")
+    assert steps(mut r) == ""
+    let _ = r.resolved("c")
+    assert steps(mut r) == ""
+    let _ = r.resolved("a")
+    assert steps(mut r) == "show(a) show(b,c) "
+    assert !r.resolved("a")
+    assert !r.has("z")
+}

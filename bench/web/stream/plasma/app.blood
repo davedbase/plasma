@@ -1,0 +1,190 @@
+namespace bench.stream
+
+// A page of loading boundaries, streamed as its data comes, for
+// ../check.mjs to compare with Solid's. The page is a scenario (see
+// ../scenarios.mjs): `S(...)`, `SC(...)`, `T(...)`, `N(...)` are reveal
+// groups (sequential, sequential collapsed, together, natural); a letter
+// is a boundary whose data is that letter's, and `b[...]` is what b's
+// content holds. Each boundary's fallback is `<i>loading b</i>`, and its
+// content `<div class="part">b: B...</div>`, as the Solid side's are.
+//
+// `st_start` writes the page up to its end; each `st_resolve` is one
+// source's data coming, and writes what that shows. As Solid does, a
+// boundary whose data is in when it is written is written whole, and one
+// inside a boundary's content belongs to no group outside it.
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "st_emit"
+}
+
+priv const NONE: u32 = 4294967295
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Group
+    Leaf
+}
+
+priv struct Node {
+    kind: Kind
+    order: plasma.web.RevealOrder
+    collapsed: bool
+    /// A leaf's letter.
+    name: str
+    children: Vec<u32>
+    /// A leaf: 0 not written yet, 1 its fallback written, 2 its content.
+    state: u32
+}
+
+pub struct Page {
+    nodes: Vec<Node>
+    top: Vec<u32>
+    /// The sources whose data has come, by letter.
+    resolved: Vec<str>
+    reveal: plasma.web.Reveal
+    scripts: plasma.web.StreamScripts
+    /// Writing a boundary's content, out of order.
+    in_fill: bool
+}
+
+// ----- the scenario -------------------------------------------------------------------
+
+priv fn parse_list(s: str, mut at: u64, mut nodes: Vec<Node>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while at < std.text.len(s) {
+        let b = std.text.byte(s, at)
+        if b == 41 || b == 93 { break }
+        if b == 44 {
+            at += 1
+            continue
+        }
+        out.push(parse_item(s, mut at, mut nodes))
+    }
+    out
+}
+
+priv fn parse_item(s: str, mut at: u64, mut nodes: Vec<Node>) -> u32 {
+    let b = std.text.byte(s, at)
+    if b >= 97 && b <= 122 {
+        let name = s[at..(at + 1)]
+        at += 1
+        let children: Vec<u32> = []
+        if at < std.text.len(s) && std.text.byte(s, at) == 91 {
+            at += 1
+            children = parse_list(s, mut at, mut nodes)
+            at += 1
+        }
+        nodes.push(Node { kind: .Leaf, order: .Natural, collapsed: false, name: name.clone(), children, state: 0 })
+        return (nodes.len() - 1).to_u32()
+    }
+    // S, SC, T or N, then (...).
+    let order: plasma.web.RevealOrder = if b == 84 { .Together } else if b == 78 { .Natural } else { .Sequential }
+    at += 1
+    let collapsed = false
+    if std.text.byte(s, at) == 67 {
+        collapsed = true
+        at += 1
+    }
+    at += 1
+    let children = parse_list(s, mut at, mut nodes)
+    at += 1
+    nodes.push(Node { kind: .Group, order, collapsed, name: "", children, state: 0 })
+    (nodes.len() - 1).to_u32()
+}
+
+// ----- writing ------------------------------------------------------------------------
+
+priv fn has(p: Page, name: str) -> bool {
+    for i in 0..p.resolved.len() { if p.resolved[i] == name { return true } }
+    false
+}
+
+/// Nodes `list`, members of `group` where they are pending boundaries.
+priv fn write_list(mut p: Page, mut h: plasma.web.Html, list: Vec<u32>, group: u32) {
+    for i in 0..list.len() { write_node(mut p, mut h, list[i], group) }
+}
+
+priv fn write_node(mut p: Page, mut h: plasma.web.Html, n: u32, group: u32) {
+    let k = n.to_u64()
+    if p.nodes[k].kind is .Group {
+        let order = p.nodes[k].order
+        let collapsed = p.nodes[k].collapsed
+        let g = p.reveal.group(group, order, collapsed)
+        let children = p.nodes[k].children.clone()
+        write_list(mut p, mut h, children, g)
+        p.reveal.close(g)
+        return
+    }
+    let name = p.nodes[k].name.clone()
+    if has(p, name) {
+        write_content(mut p, mut h, n)
+        return
+    }
+    p.nodes[k].state = 1
+    if p.in_fill { p.scripts.nested() }
+    // Outside any group, or in one: Solid's two ways to write a fallback.
+    let hidden = if group == NONE { false } else { p.reveal.member(group, name).collapsed }
+    if hidden { h.pending_collapsed_begin(name) } else { h.pending_begin(name) }
+    h.raw("<i>loading ")
+    h.raw(name)
+    h.raw("</i>")
+    if hidden { h.pending_collapsed_end(name) } else { h.pending_end(name) }
+}
+
+/// A boundary's content: what it holds is in no group outside it.
+priv fn write_content(mut p: Page, mut h: plasma.web.Html, n: u32) {
+    let k = n.to_u64()
+    p.nodes[k].state = 2
+    let name = p.nodes[k].name.clone()
+    h.raw("<div class=\"part\">")
+    h.raw(name)
+    h.raw(": ")
+    h.raw(name.upper())
+    let children = p.nodes[k].children.clone()
+    write_list(mut p, mut h, children, NONE)
+    h.raw("</div>")
+}
+
+@export("st_start")
+pub fn st_start(spec: [u8]) -> u64 {
+    let s = std.text.from_utf8_lossy(spec)
+    let nodes: Vec<Node> = []
+    let at: u64 = 0
+    let top = parse_list(s, mut at, mut nodes)
+    let p = Page { nodes, top: top.clone(), resolved: [], reveal: plasma.web.Reveal.new(), scripts: plasma.web.StreamScripts.new(), in_fill: false }
+    let h = plasma.web.Html.new(1024)
+    h.raw("<main><h1>page</h1>")
+    write_list(mut p, mut h, top, NONE)
+    h.raw("<footer>end</footer></main>")
+    provide { bench.stream.Out } { bench.stream.Out.emit(h.bytes()) }
+    std.hot.box_new<Page>(p)
+}
+
+/// Source `name`'s data has come: what it shows, written.
+@export("st_resolve")
+pub fn st_resolve(handle: u64, name: [u8]) {
+    let p = std.hot.box_take<Page>(handle)
+    let id = std.text.from_utf8_lossy(name)
+    p.resolved.push(id.clone())
+    let h = plasma.web.Html.new(256)
+    for i in 0..p.nodes.len() {
+        if p.nodes[i].kind is .Leaf && p.nodes[i].state == 1 && p.nodes[i].name == id {
+            h.fill_begin(id)
+            p.in_fill = true
+            write_content(mut p, mut h, i.to_u32())
+            p.in_fill = false
+            h.fill_end()
+            if p.reveal.has(id) {
+                let _ = p.reveal.resolved(id)
+                let steps = p.reveal.take_steps()
+                h.reveal_steps(steps, mut p.scripts)
+            } else {
+                h.fill_show(id, mut p.scripts)
+            }
+        }
+    }
+    provide { bench.stream.Out } { bench.stream.Out.emit(h.bytes()) }
+    std.hot.box_put<Page>(handle, move p)
+}
+
+pub fn root() {}
