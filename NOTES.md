@@ -41,7 +41,7 @@ Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them
 - How the DOM host keeps the browser's work Solid's: one import call per frame; a stamp is one op whatever its holes (paths walked in JS, as Solid's compiled code does); runs of new nodes go in through one fragment (create 10k 0.98×); connected nodes move with `moveBefore`, as Solid's do; emptying a list that is all of its parent is one `textContent = ""`, and so is replacing every row, followed by one insert. Wasm can't see `nextSibling`, so `reconcile` works from the two orders it knows: common ends, then the longest run already in order stays, and each other node is inserted before the next node in its final place. That is two moves for swap rows, as in Solid (`web/dom_tests.blood` replays the ops on a model).
 - **Hydration** (`bench/web/hydrate`): the server-rendering probe page, 1,000 rows, each app hydrating its own server's page in a fresh page load (Solid's with hydration keys, Plasma's without). Both write nothing to the DOM (a MutationObserver checks), and a later selection moves the class on both. The hydrate call, making the data and claiming the page: Solid 11.9 ms, Plasma 2.1 ms (**0.18×**). End to end it differs in kind. Solid's client is a synchronous script at the end of the body, so it hydrates by 33 ms and paints at 72 ms. Plasma's Wasm compile result arrives as a task, which the browser runs only after rendering the parsed page, so it hydrates at 62 ms and paints at 68 ms. Painted and hydrated comes to 68 ms for Plasma against 72 ms for Solid. Fetching the bytes early doesn't help: every async result waits for that render. Only Wasm inlined in the HTML would hydrate before the first paint.
 - **Size**, brotli: the hydrating client is 1.2 KB of JS plus 25.0 KB of Wasm, against Solid's 22.8 KB bundle. `uses_async` took the Wasm from 34.7 KB (130 KB raw) to 25.0 KB (78.5 KB raw), because a sync-only app's build now leaves the async layer out. What's left is mostly compiler-made buffer copy and drop code (`__blood_buf_cow_*`, `__blood_drop_*`), `std.Map` (the list's key index) and the core.
-- Not built yet (built since, in "Stage 5"): the DOM host's portals, spreads, dynamic components and event fields. There is no template compiler: templates and their hole paths are written by hand, in the shape Solid's compiler gives.
+- Not built yet (built since, in "Stage 5"): the DOM host's portals, spreads, dynamic components and event fields. There is no template compiler: templates and their hole paths are written by hand, in the shape Solid's compiler gives (built since, in "Stage 7").
 
 ## Stage 3: Solid's hackernews example (2026-12-27)
 
@@ -133,7 +133,7 @@ Solid's server streams a `<Loading>` whose data is not ready: the shell with its
 
 The story's payload sent each comment's content again, right after the markup that shows it: 474 KB of its 603 KB.
 
-- **The server:** `hn.write_story_held` leaves the field out of the story page's payload.
+- **The server:** `hn.write_story_held` (now the generated `hn.Story.write_json_held`) leaves the field out of the story page's payload.
 - **The client:** it takes the content from the comments' nodes instead (`innerHTML` of each `li.comment`'s text `div`, walked by the view's shape in the payload's order), NUL-separated through `withParts`. `hn_held` fills the story's cache entry with `hn.fill_held` and `plasma.web.Pieces` (web/transfusion.blood), checking one piece per comment.
 - **When:** first tried in the hydrate call, which went from 5.2 ms to 10.2 ms. The cold `innerHTML` pass over 1,406 comments is 4–11 ms (median about 6.5; 2.9 ms warm), encoding 1.0 ms, Wasm about 1 ms. Hydration needs none of it: it claims rows by the tree's shape, and only showing the story again from the cache needs the text. So `client.js` gives it once the page is idle (`requestIdleCallback`), or before the first navigation (click or popstate) if that comes first. In streaming, it is given after `hn_fill`.
 - **Kept safe:**
@@ -242,6 +242,42 @@ What the client Wasm holds, from a build with `--symbols` (names only; the measu
   - **Swap** went from 0.89× to 0.99× between those two runs, on a path the last change does not touch. `--metrics` puts Plasma's script time for a swap at 0.2 ms against Solid's 0.3 (layout 4.2 against 4.0 ms), so the difference is the browser's frame.
   - **Script time** is at or below Solid's on every operation: create 10k 52.2 against 56.4 ms, append 4.8 against 5.8.
 - **TodoMVC** (medians of 20): 0.58× Solid's time cold (24.8 against 42.5 ms) and 0.49× warm (9.6 against 19.7 ms). The first add, cold, varies most between runs: 0.73× to 0.86×.
+
+## Stage 7: a template compiler and generated serializers (2026-12-27)
+
+Two kinds of code that every app wrote by hand are now written from one source.
+
+**Templates** (`tools/tpl.mjs`). A `.tpl` file holds templates as HTML with named holes (`{title}`, `{n:u64}`, `class={cls?}`, `disabled={off:bool}`, `ref={input}`, `{...children}`). Each compiles into a Blood module with the client's template and hole paths, a struct of the holes' slots by name, and the server's writers. The server's markup and the client's claim come from one shape, so they can't drift apart.
+- **Converted:** TodoMVC, the DOM lab, the features page and the server-rendering probe page (and so the hydration page). The DOM lab's generated page and row are the same template strings and paths it had by hand. The probe's server page is still Solid's, byte for byte, and its hydration page claims it with the same module.
+- **The features page now has Solid's shapes.** It used to write `"Hello, " + name` into one text node. Now it has `Hello, {name}` as Solid does, and the same for `A {label}` and `inside {n}`.
+- **Two claim cases had never come up.**
+  - An empty text value writes no text node, so a claim's walk found the next node, or none, in its place. The host now makes an empty text node there when it claims.
+  - Children between siblings need markers. They go between `<!--$-->` and `<!--/-->`, which are Solid's hydratable markers, and the claim's walk steps from one to the other. A new op, `CLAIM_AT` (`dom.claim_after`), starts a claim after the start marker.
+- **Text separators** differ from Solid's. Solid's hydratable output puts every insert that is not an only child between two markers. Plasma puts one `<!>` between two text parts, and none next to an element, since a hole in Plasma is a node in the template that the walk finds, not an insert.
+- **The check** (`bench/web/templates/check.mjs`): 12 cases over every shape, each written by the generated writers and claimed, against the same templates stamped fresh with the same values. The two must be the same before and after an update through both sides' slots. Taking out either claim fix fails it. The depth count in the region scan has no failing case, since a template's nested regions are always inside a child element.
+- **The claim walk's cost.** A one-shot hydration runs mostly in the interpreter, where destructuring the template record (`const [a, b, c, d] = ...`) walks an iterator. Reading it by index keeps the hydrate call at main's time: 2.13 against 2.15 ms over four alternating runs each. With destructuring it was 2.2 against 2.0. A template without regions keeps the plain walk.
+- **Not converted:** the hackernews app. It writes its pages with shared `Html` writers (`app/pages.blood`), with conditionals and nesting the format does not have, and its client claims bare shapes that name only the nodes Wasm holds.
+
+**Serializers** (`tools/json.mjs`). seroval serializes any value it is given. Blood has no reflection at run time, so Transfusion's readers and writers are written from the types instead: each struct deriving `std.Json` in a file marked `// json: generate` gets `read_json`, `parse_json`, `take_json`, `write_json` and their `_list` forms. A field marked `// json: held` (what the page's markup holds) is left out by `write_json_held`.
+- The writer copies each key with the punctuation around it, the quotes of neighbouring strings included. A field written only sometimes (held, an empty list, an `Option`) is a branch. When its arms end with different text pending, the next key goes into each arm. That is what the hand-written code did, and the generated code makes the same calls.
+- **The hackernews app's** readers and writers are generated from `app/data.blood`. `app/json.blood` keeps only `fill_held`, which puts the comments' content back from the markup.
+  - **Checked:** every page the server writes is the same bytes as main's, on six routes in each of the three stream modes (18 pages, 15 payloads, 2.75 MB). The data tests, the fixtures' round trips included, pass, and so do the hackernews checks.
+  - **Code size.** Left to itself, LLVM kept a comment's reader out of line and copied the list loop into both of its callers. The list reader of a type that holds a list of itself is now `@inline(never)`, which gives back the hand-written pair's shape. A `null` list check in every list reader cost 234 bytes, because `j.null()` inlines a white-space skip. `Json.array()` now takes `null` as an empty list with the same single look at the next byte (`skip` calls it only after a `[`). The client's code is 196 bytes smaller than main's. After brotli it is 181 bytes larger, from the new function order: the hydration client, whose code differs from main's by one byte, comes out 93 bytes larger the same way.
+  - **Speed** (`bench/transfusion`, runner paused, alternating with main's build): the story's serialize is 551–564 µs against main's 554–581, and its deserialize 1143–1157 against 1128–1150. Chrome's first-visit and return-visit reads are within the same noise.
+
+**Timed after the changes** (runner paused). The template conversions touch every app's stamps, and the host's claim and stamp code changed.
+- **The DOM lab with A/A copies** (click to paint, medians of 30): 0.89× Solid's time, with Plasma's copy at 0.89× and Solid's at 0.98× (stage 6: 0.91×). Script time is at or below Solid's on every operation (`--metrics`): create 1k 5.3 against 5.6 ms, create 10k 52.6 against 53.4.
+- **TodoMVC** (medians of 20): 0.54× Solid's time cold (24.5 against 45.3 ms), and 0.48× warm (9.7 against 20.4 ms).
+- **Hydration:** the hydrate call is 2.0 ms against Solid's 11.7 (0.17×).
+- **Sizes**, brotli, against main's builds:
+
+| Client | main | Stage 7 | Code (raw) |
+|---|---|---|---|
+| hydration page | 22.4 KB | 22.5 KB | −1 B |
+| DOM lab | 26.1 KB | 25.5 KB | −2,053 B (its page template is a constant now, not built in a loop) |
+| TodoMVC | 31.4 KB | 31.4 KB | +274 B |
+| features | 33.7 KB | 33.9 KB | −51 B |
+| hackernews | 34.3 KB | 34.5 KB | −196 B |
 
 ## Design notes
 

@@ -83,7 +83,6 @@ pub struct State {
     ul: u32
     strong: u32
     left: u32
-    links: u32
     footer: u32
     // Templates and events.
     main_t: plasma.web.Tpl
@@ -183,8 +182,9 @@ impl plasma.App<Val, State> for Kind {
             }
             .Filters => {
                 let m = num(value)
-                let a = rt.state.links
-                for k in 0..3u64 { rt.state.dom.toggle_class(a + k.to_u32(), "selected", k == m) }
+                let f = Footer.at(rt.state.footer)
+                let links = [f.all, f.active, f.completed]
+                for k in 0..3u64 { rt.state.dom.toggle_class(links[k], "selected", k == m) }
             }
             .RowState { t } => {
                 let v = num(value)
@@ -194,19 +194,19 @@ impl plasma.App<Val, State> for Kind {
                 rt.state.todos[x].shown = v
                 if (v ^ was) & 1 != 0 {
                     rt.state.dom.toggle_class(li, "completed", v & 1 == 1)
-                    rt.state.dom.set_flag(li + 1, "checked", v & 1 == 1)
+                    rt.state.dom.set_flag(Row.at(li).toggle, "checked", v & 1 == 1)
                 }
                 if (v ^ was) & 2 != 0 { rt.state.dom.toggle_class(li, "editing", v & 2 == 2) }
             }
             .RowTitle { t } => {
                 let li = rt.state.todos[t.to_u64()].li
-                rt.state.dom.set_text(li + 2, text(value))
+                rt.state.dom.set_text(Row.at(li).title, text(value))
             }
             .RowEdit { t } => {
                 let on = num(value) == 1
                 let edit = rt.state.todos[t.to_u64()].edit
                 if on && edit == NONE {
-                    let e = rt.state.dom.stamp(rt.state.edit_t)
+                    let e = Edit.stamp(mut rt.state.dom, rt.state.edit_t).root
                     let title = rt.state.todos[t.to_u64()].title
                     let s = rt.untrack { rt => text(rt.get(title)) }
                     rt.state.dom.set_prop(e, "value", s)
@@ -253,18 +253,17 @@ priv fn drop_edit(mut rt: plasma.Runtime<Kind, Val, State>, t: u32) {
 
 /// The main section and the footer.
 priv fn build_body(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec<u32> {
-    let m = rt.state.dom.stamp(rt.state.main_t)
-    let f = rt.state.dom.stamp(rt.state.footer_t)
-    rt.on_cleanup(Kind.Release { first: m, count: rt.state.main_t.slots })
-    rt.on_cleanup(Kind.Release { first: f, count: rt.state.footer_t.slots })
+    let m = Main.stamp(mut rt.state.dom, rt.state.main_t)
+    let f = Footer.stamp(mut rt.state.dom, rt.state.footer_t)
+    rt.on_cleanup(Kind.Release { first: m.root, count: rt.state.main_t.slots })
+    rt.on_cleanup(Kind.Release { first: f.root, count: rt.state.footer_t.slots })
     let input = rt.state.input
-    rt.state.dom.handler(m + 1, input, TOGGLE_ALL, 0)
-    rt.state.toggle_all = m + 1
-    rt.state.ul = m + 2
-    rt.state.footer = f
-    rt.state.strong = f + 1
-    rt.state.left = f + 2
-    rt.state.links = f + 3
+    rt.state.dom.handler(m.toggle_all, input, TOGGLE_ALL, 0)
+    rt.state.toggle_all = m.toggle_all
+    rt.state.ul = m.todos
+    rt.state.footer = f.root
+    rt.state.strong = f.count
+    rt.state.left = f.left
     // A new list: no rows yet.
     rt.state.list = plasma.web.List.new(mut rt)
     rt.state.clear = plasma.web.Swap.new(mut rt)
@@ -273,11 +272,11 @@ priv fn build_body(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec<u
     rt.render_effect(Kind.Count)
     rt.render_effect(Kind.Filters)
     rt.render_effect(Kind.ClearShow)
-    [m, f]
+    [m.root, f.root]
 }
 
 priv fn build_clear(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec<u32> {
-    let b = rt.state.dom.stamp(rt.state.clear_t)
+    let b = Clear.stamp(mut rt.state.dom, rt.state.clear_t).root
     rt.on_cleanup(Kind.Release { first: b, count: rt.state.clear_t.slots })
     let click = rt.state.click
     rt.state.dom.handler(b, click, CLEAR, 0)
@@ -319,15 +318,16 @@ priv fn update_rows(mut rt: plasma.Runtime<Kind, Val, State>) {
 /// and the destroy button.
 priv fn build_row(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u64) -> u32 {
     let t = rt.state.shown[index]
-    let li = rt.state.dom.stamp(rt.state.row_t)
+    let row = Row.stamp(mut rt.state.dom, rt.state.row_t)
+    let li = row.root
     rt.state.todos[t.to_u64()].li = li
     rt.state.todos[t.to_u64()].shown = 0
     let input = rt.state.input
     let dbl = rt.state.dblclick
     let click = rt.state.click
-    rt.state.dom.handler(li + 1, input, TOGGLE, t)
-    rt.state.dom.handler(li + 3, dbl, EDIT, t)
-    rt.state.dom.handler(li + 4, click, REMOVE, t)
+    rt.state.dom.handler(row.toggle, input, TOGGLE, t)
+    rt.state.dom.handler(row.label, dbl, EDIT, t)
+    rt.state.dom.handler(row.destroy, click, REMOVE, t)
     rt.on_cleanup(Kind.RowGone { t })
     rt.render_effect(Kind.RowState { t })
     rt.render_effect(Kind.RowTitle { t })
@@ -467,35 +467,23 @@ priv fn mode_of(hash: str) -> u64 {
 
 priv fn start(mut rt: plasma.Runtime<Kind, Val, State>, hash: str) {
     let d = std.mem.replace(mut rt.state.dom, plasma.web.Dom.new())
-    let app_t = d.template(
-        "<section class=\"todoapp\"><header class=\"header\"><h1>todos</h1><input class=\"new-todo\" placeholder=\"What needs to be done?\"></header></section>",
-        [[0, 1]],
-    )
-    rt.state.main_t = d.template(
-        "<section class=\"main\"><input id=\"toggle-all\" class=\"toggle-all\" type=\"checkbox\"><label for=\"toggle-all\">Mark all as complete</label><ul class=\"todo-list\"></ul></section>",
-        [[0], [2]],
-    )
-    rt.state.footer_t = d.template(
-        "<footer class=\"footer\"><span class=\"todo-count\"><strong>0</strong> items left</span><ul class=\"filters\"><li><a href=\"#/\">All</a></li><li><a href=\"#/active\">Active</a></li><li><a href=\"#/completed\">Completed</a></li></ul></footer>",
-        [[0, 0, 0], [0, 1], [1, 0, 0], [1, 1, 0], [1, 2, 0]],
-    )
-    rt.state.clear_t = d.template("<button class=\"clear-completed\">Clear completed</button>", [])
-    rt.state.row_t = d.template(
-        "<li><div class=\"view\"><input class=\"toggle\" type=\"checkbox\"><label> </label><button class=\"destroy\"></button></div></li>",
-        [[0, 0], [0, 1, 0], [0, 1], [0, 2]],
-    )
-    rt.state.edit_t = d.template("<input class=\"edit\">", [])
+    let app_t = Todoapp.template(mut d)
+    rt.state.main_t = Main.template(mut d)
+    rt.state.footer_t = Footer.template(mut d)
+    rt.state.clear_t = Clear.template(mut d)
+    rt.state.row_t = Row.template(mut d)
+    rt.state.edit_t = Edit.template(mut d)
     rt.state.click = d.event("click")
     rt.state.input = d.event_with("input", [plasma.web.FIELD_CHECKED])
     rt.state.dblclick = d.event("dblclick")
     rt.state.keyup = d.event_with("keyup", [plasma.web.FIELD_KEY, plasma.web.FIELD_VALUE])
     rt.state.focusout = d.event_with("focusout", [plasma.web.FIELD_VALUE])
     let keydown = d.event_with("keydown", [plasma.web.FIELD_KEY, plasma.web.FIELD_VALUE])
-    let a = d.stamp(app_t)
-    rt.state.app = a
-    rt.state.new_todo = a + 1
-    d.handler(a + 1, keydown, NEW, 0)
-    d.insert(plasma.web.ROOT, NONE, [a])
+    let a = Todoapp.stamp(mut d, app_t)
+    rt.state.app = a.root
+    rt.state.new_todo = a.input
+    d.handler(a.input, keydown, NEW, 0)
+    d.insert(plasma.web.ROOT, NONE, [a.root])
     rt.state.dom = move d
     rt.state.list_sig = rt.signal(.Num(0))
     rt.state.mode = rt.signal(.Num(mode_of(hash)))
@@ -515,7 +503,7 @@ pub fn app_start(hash: [u8]) -> u64 {
         dom: plasma.web.Dom.new(), todos: [], free: [], order: [], list_sig: plasma.Id { index: 0, generation: 0 }, version: 0,
         mode: plasma.Id { index: 0, generation: 0 }, editing: NONE, remaining: plasma.Id { index: 0, generation: 0 }, next_id: 0,
         shown: [], keys: [], list: std.Default.default<plasma.web.List>(), body: std.Default.default<plasma.web.Swap>(), clear: std.Default.default<plasma.web.Swap>(),
-        app: 0, new_todo: 0, toggle_all: 0, ul: 0, strong: 0, left: 0, links: 0, footer: 0,
+        app: 0, new_todo: 0, toggle_all: 0, ul: 0, strong: 0, left: 0, footer: 0,
         main_t: t, footer_t: t, clear_t: t, row_t: t, edit_t: t, click: 0, input: 0, dblclick: 0, keyup: 0, focusout: 0,
     }
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)

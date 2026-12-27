@@ -1,0 +1,13 @@
+/// The template compiler's cases (cases.tpl), for ../check.mjs.
+Package {
+    name: "bench-templates"
+    src: "."
+    entry: "bench.templates.root"
+    deps: [
+        Dep { name: "plasma-web", source: .Path { path: "../../../../web" } },
+        Dep { name: "plasma-web-host", source: .Path { path: "../../../../web/host" }, allow_ffi: true },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["app_*"] }
+}

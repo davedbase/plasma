@@ -1,0 +1,8 @@
+/// The probe page's markup (bench/web/ssr/page.jsx), from probe.tpl: the
+/// server writes it (bench/web/ssr/plasma) and the client claims it
+/// (bench/web/hydrate/plasma).
+Package {
+    name: "bench-probe"
+    src: "."
+    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../web" } }]
+}

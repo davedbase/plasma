@@ -65,6 +65,7 @@ priv const OP_PORTAL: u32 = 23
 priv const OP_REMOVE_RANGE: u32 = 24
 priv const OP_FIND: u32 = 25
 priv const OP_CLAIM_NODE: u32 = 26
+priv const OP_CLAIM_AT: u32 = 27
 
 /// What an event hands its handler, besides its data number (`event_with`):
 /// each asked-for field in order, as text with a NUL after it (read them
@@ -188,6 +189,17 @@ pub fn Dom.hydrate(mut d: Dom, parent: u32) {
 /// rows); otherwise nothing.
 pub fn Dom.claim_from(mut d: Dom, parent: u32) {
     d.claim_parent = parent
+}
+
+/// While hydrating, the next stamps claim `parent`'s children from the one
+/// after `start` (a children hole between siblings: tools/tpl.mjs's start
+/// marker); otherwise nothing.
+pub fn Dom.claim_after(mut d: Dom, parent: u32, start: u32) {
+    if !d.claiming { return }
+    d.claim_parent = parent
+    d.ops.push(OP_CLAIM_AT)
+    d.ops.push(parent)
+    d.ops.push(start)
 }
 
 /// Hydration is over: stamps clone, writes go on.

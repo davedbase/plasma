@@ -1,7 +1,8 @@
 namespace bench.ssr
 
 // The probe page of bench/web/ssr/page.jsx, written as Solid's compiled
-// server template writes it: static parts, escaped values.
+// server template writes it: static parts, escaped values. Its markup is
+// bench/web/probe/probe.tpl's, which the hydrating client claims.
 
 priv const A: [str; 10] = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint"]
 priv const C: [str; 10] = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black"]
@@ -21,17 +22,11 @@ pub fn rows(count: u64) -> Vec<Row> {
 }
 
 pub fn page(mut h: plasma.web.Html, rows: Vec<Row>, selected: i64) {
-    h.raw("<div class=\"container\"><h1>SSR probe &amp; table</h1><table class=\"table table-hover table-striped test-data\"><tbody>")
+    bench.probe.Page.write(mut h)
     for k in 0..rows.len() {
-        h.raw("<tr")
-        h.attr("class", if rows[k].id == selected { .Some("danger") } else { .None })
-        h.raw("><td class=\"col-md-1\">")
-        h.int(rows[k].id)
-        h.raw("</td><td class=\"col-md-4\"><a>")
-        h.text(rows[k].label)
-        h.raw("</a></td><td class=\"col-md-1\"><a><span class=\"glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></a></td><td class=\"col-md-6\"></td></tr>")
+        bench.probe.Row.write(mut h, if rows[k].id == selected { .Some("danger") } else { .None }, rows[k].id, rows[k].label)
     }
-    h.raw("</tbody></table></div>")
+    bench.probe.Page.write_after_rows(mut h)
 }
 
 pub struct Probe {

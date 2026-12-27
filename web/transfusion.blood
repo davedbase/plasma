@@ -262,12 +262,20 @@ pub fn Json.object(mut j: Json) -> bool {
     true
 }
 
-/// Into an array: false for `[]` (or no array).
+/// Into an array, or past a `null` (a list with nothing in it): false for
+/// `[]` and `null` (or neither). One look at the next byte for both, so a
+/// list that may be `null` costs no second skip of white space.
 pub fn Json.array(mut j: Json) -> bool {
-    if !j.eat(91) {
+    let b = j.peek()
+    if b == 110 && j.i + 4 <= j.n {
+        j.i += 4
+        return false
+    }
+    if b != 91 {
         j.fail()
         return false
     }
+    j.i += 1
     j.depth += 1
     if j.depth > 64 { j.fail() }
     if j.eat(93) {

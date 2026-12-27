@@ -12,7 +12,8 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 | `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
 | `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`), `Swap` (`<Show>`, `<Switch>`, `<Dynamic>`), spreads, portals, events with fields, Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
-| `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration; `bench/web/features`: forms, spreads, Dynamic and portals checked against Solid's; `bench/web/todomvc`: TodoMVC on both, checked and timed (see its README) |
+| `tools/` | `tpl.mjs`, the template compiler: markup with named holes in, a Blood module of templates, slots and server writers out (see [Templates](#templates)); `json.mjs`: Transfusion readers and writers from a file's structs (see [On the server](#on-the-server)) |
+| `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration; `bench/web/features`: forms, spreads, Dynamic and portals checked against Solid's; `bench/web/todomvc`: TodoMVC on both, checked and timed (see its README); `bench/web/templates`: the template compiler's shapes, claimed against stamped |
 | `bench/hackernews/` | Stage 3: Solid's hackernews example against the same app on Plasma (server, hydration, client navigation; see its README) |
 | `bench/transfusion/` | Transfusion against seroval on the hackernews data: serializing in Node, deserializing in headless Chrome (see [Against seroval](#against-seroval-side-by-side)) |
 | `bench/oracle/` | A differential test of the async layer: random programs run on Solid and on Plasma, effect logs compared line by line |
@@ -72,6 +73,48 @@ To hydrate, the app runs as it would to render, with `dom.hydrate(root)` first: 
 What the server's render read goes in the page with it, so the client's components start from the same data: see [Transfusion](#transfusion) below. A page whose data is slow streams, with the fallback first: see [Streaming](#streaming).
 
 A region can be written as HTML with the same `Html` writers the server uses: `dom.html_begin()` answers an `Html` writing straight into the frame's text, and `dom.html_end(slot, at, h)` sets it as the element's `innerHTML`. Claiming it afterwards (`dom.hydrate(slot)`, the stamps, `dom.hydrated()`) builds its components over what was just written, as hydration does over the server's markup. `bench/hackernews/plasma/client/client.blood` hydrates its whole component tree from the page's Transfusion payload, and draws each navigated view and each changed region that way.
+
+### Templates
+
+Solid's compiler turns a component's JSX into a template, the paths to its holes, and, for the server, the same markup as static parts joined with escaped values. `tools/tpl.mjs` does that for Plasma. A `.tpl` file holds templates written as HTML with named holes:
+
+```
+namespace bench.todomvc
+
+/// A todo; its edit input goes in at the end while it is edited.
+template Row {
+    <li>
+        <div class="view">
+            <input class="toggle" type="checkbox" ref={toggle}>
+            <label ref={label}>{title}</label>
+            <button class="destroy" ref={destroy}></button>
+        </div>
+    </li>
+}
+```
+
+`node tools/tpl.mjs bench/web/todomvc/plasma/todo.tpl` writes `todo_tpl.blood` beside it, and the app uses the names, not slot arithmetic:
+
+```
+let row = Row.stamp(mut rt.state.dom, rt.state.row_t)   // Row.template(mut d), once
+rt.state.dom.handler(row.toggle, input, TOGGLE, t)
+rt.state.dom.set_text(row.title, title)
+```
+
+| Hole | Is | The server writer takes |
+|---|---|---|
+| `{name}`, `{name:u64}`, `{name:i64}` | a text node | the text (escaped) or the number |
+| `a={name}`, `a={name?}`, `a={name:bool}` | the element | the value (escaped); an `Option<str>`, left out for `.None` as Solid leaves out `undefined`; whether the attribute is there |
+| `ref={name}` | the element | nothing |
+| `{...name}` | where children go | nothing: `T.write` stops there, the caller writes the children, and `T.write_after_name` goes on |
+
+- **One shape for both sides.** `T.write(mut h, ...)` writes exactly what `T.template` claims, so the server's markup and the client's claim can't drift apart. The probe page in `bench/web/ssr` and `bench/web/hydrate` is compiled from `bench/web/probe/probe.tpl`, and its server page is still Solid's, byte for byte.
+- **Text that would merge.** The HTML parser joins adjacent text into one node, so between two text parts (static text, a text hole) the template has a comment, `<!>`, and the server writes `<!---->`. A text hole that is its element's only child, or sits next to an element, needs none. (Solid's hydratable output puts every insert that is not an only child between two markers.)
+- **Empty text.** A text hole whose value is empty leaves no node in the server's markup. The host makes an empty one where the template has it when it claims.
+- **Children between siblings** go between `<!--$-->` and `<!--/-->`, Solid's own markers. A claim's walk steps from one to the other, whatever the server wrote between them, and `dom.claim_after(name_parent, name_start)` claims the children after the start marker. As an element's only child, `name` is the element's slot, and the children are claimed with `dom.claim_from(name)`.
+- **`bench/web/templates/check.mjs`** covers every shape: each case's markup is written by the generated writers and claimed, and the same templates are stamped fresh with the same values. The two DOMs must be the same, and again after new values and children go in through both sides' slots. The cases include empty values, `None`, adjacent holes and both kinds of children hole. Taking out the host's empty-text fix-up, or its region step, fails it.
+- **Where it is used:** TodoMVC, the DOM lab, the features page and the probe page. The hackernews app writes its pages with shared `Html` writers on both sides (`app/pages.blood`), with conditionals and nesting the format does not have, and its client claims bare shapes that name only the nodes Wasm holds. It stays as written.
+- `node tools/tpl.mjs --check --all` fails if a generated module is not what its `.tpl` compiles to.
 
 ### Forms, spreads, Dynamic and portals
 
@@ -143,7 +186,16 @@ h.transfusion_end()                        // </script>
 - `json_u64(n)` and `json_i64(n)` write numbers.
 - `json_chars` copies a string in whole and searches the copy 16 bytes at a time for anything that needs escaping (`std.bytes.find_stop_nibble`). It writes the string again only from the first such byte, so most strings cost one copy.
 
-An app writes its own types with these (`bench/hackernews/plasma/app/json.blood` writes stories, comments and users); the same module's reader reads them back, and a test checks that every fixture survives the round trip.
+An app need not write these by hand. seroval serializes whatever value it is given; Blood has no reflection at run time, so `tools/json.mjs` writes the code from the types instead. A file that has the line `// json: generate` gets, for each of its structs that derives `std.Json`, a module beside it (`data.blood` -> `data_json.blood`):
+
+| Generated | Does |
+|---|---|
+| `T.write_json(mut h, v)`, `T.write_json_list(mut h, v)` | the payload: each key with the punctuation around it, as above |
+| `T.read_json(mut j)`, `T.read_json_list(mut j)` | read it back with `plasma.web.Json`: keys matched against the struct's, others skipped, a missing field left at its default |
+| `T.parse_json(s)`, `T.take_json(j)` (and `_list`) | a whole text, or a payload's value (`Transfusion.take`): none if it is not that shape |
+| `T.write_json_held(mut h, v)` | without the fields marked `// json: held`: what the page's markup already holds (see below) |
+
+Fields can be u64, i64, str, a struct of the file, an `Option` of those (`null` for `.None`) and a `Vec` of structs; `@std.Json(rename: "type")` names the key, and a `Vec` whose default is `[]` is left out when empty. The hackernews app's stories, comments and users are generated this way (`bench/hackernews/plasma/app/data.blood`). Their payloads are the same bytes the hand-written writers gave, and a test checks that every fixture survives the round trip. `node tools/json.mjs --check --all` fails if a generated module is stale.
 
 ### In the browser
 
@@ -167,14 +219,14 @@ let data = match tf.take(key) {
 - `Transfusion.read(text)` indexes the gathered text by its NULs, 64 bytes at a time, without reading any value; `take(key)` answers a `plasma.web.Json` reader at that key's value. A key is taken once, as Solid's hydration takes each key once. No payload holds a NUL: JSON escapes it, and the HTML parser takes it out of a script's text.
 - A payload is ASCII, since the server writes the rest as `\uXXXX`. The browser then holds its text one byte a character, and `withParts` encodes it into Wasm memory in one pass: 30 µs for the story's whole payload (603 KB, content included). With even one wider character, the browser holds the whole text two bytes a character, and encoding it takes 0.7 ms in Node. It takes 1.4 ms if the parts are first joined into one string, which V8 copies flat before encoding.
 - The last payload taken gets the text itself; others copy only their own value.
-- `plasma.web.Json` is a small reader: objects of known keys (`j.key(["id", "title"])` answers an index, trying the key after the last one first, since a writer writes an object's keys in one order), strings, integers, arrays, `null`, and `skip` for anything else. It finds a string's end 64 bytes at a time and copies the runs between its escapes whole. It reads the hackernews story's whole payload (603 KB, content included) with no tokens or tables in between, in 1.1 ms (V8's `JSON.parse` of the same text: 1.0 ms, making JS objects), and it is a tenth of the size of the derived `std.json` decoders in a client's Wasm.
+- `plasma.web.Json` is a small reader: objects of known keys (`j.key(["id", "title"])` answers an index, trying the key after the last one first, since a writer writes an object's keys in one order), strings, integers, arrays (`null` counts as an empty one), `null`, and `skip` for anything else. It finds a string's end 64 bytes at a time and copies the runs between its escapes whole. It reads the hackernews story's whole payload (603 KB, content included) with no tokens or tables in between, in 1.1 ms (V8's `JSON.parse` of the same text: 1.0 ms, making JS objects), and it is a tenth of the size of the derived `std.json` decoders in a client's Wasm.
 
 ### What the markup already holds
 
 The hackernews story's payload was mostly the comments' content: 474 KB of its 603 KB, sent again right below the same content in the markup. The story's page now leaves that field out, and the client reads it from the comments' nodes:
 
 ```blood
-hn.write_story_held(mut h, story)  // the payload: every field but each comment's content
+hn.Story.write_json_held(mut h, story)  // the payload: every field but each comment's content
 ```
 
 ```js
@@ -271,7 +323,7 @@ h.resume("p0", true)
 hn.story_view(mut h, story)
 h.raw("</div>")
 h.transfusion_begin(key)
-hn.write_story(mut h, story)
+hn.Story.write_json(mut h, story)
 h.transfusion_end()
 h.resumed("p0")
 h.raw("</body></html>")
@@ -299,6 +351,8 @@ On Solid's hackernews example, with both servers taking 100 ms to get a page's d
 ```sh
 blood check
 blood test --engine vm --timeout 600   # without Clang; native needs Clang 16+
+node tools/tpl.mjs --check --all       # the generated templates are current
+node tools/json.mjs --check --all      # and the generated readers and writers
 
 # The async oracle: build the interpreter, then compare 2000 random programs.
 blood build oracle.main --release -o /tmp/oracle

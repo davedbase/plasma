@@ -35,11 +35,11 @@ pub fn hn_load(handle: u64, which: u32, json: [u8]) -> u32 {
     let text = std.text.from_utf8_lossy(json)
     let ok: u32 = 1
     if which == 0 {
-        match hn.read_stories(move text) { .Some(v) => s.news = move v, .None => ok = 0 }
+        match hn.Story.parse_json_list(move text) { .Some(v) => s.news = move v, .None => ok = 0 }
     } else if which == 1 {
-        match hn.read_story(move text) { .Some(v) => s.story = move v, .None => ok = 0 }
+        match hn.Story.parse_json(move text) { .Some(v) => s.story = move v, .None => ok = 0 }
     } else {
-        match hn.read_user(move text) { .Some(v) => s.user = move v, .None => ok = 0 }
+        match hn.User.parse_json(move text) { .Some(v) => s.user = move v, .None => ok = 0 }
     }
     std.hot.box_put<Server>(handle, move s)
     ok
@@ -176,20 +176,20 @@ priv fn data(mut h: plasma.web.Html, s: Server, r: hn.Route) {
     match r {
         .Stories { kind, page } => {
             h.transfusion_begin(hn.api(r))
-            hn.write_stories(mut h, feed_of(s, kind, page))
+            hn.Story.write_json_list(mut h, feed_of(s, kind, page))
             h.transfusion_end()
         }
         .Story { id } => {
             if story_found(s, id) {
                 h.transfusion_begin(hn.api(r))
-                hn.write_story_held(mut h, s.story)
+                hn.Story.write_json_held(mut h, s.story)
                 h.transfusion_end()
             }
         }
         .User { id } => {
             if id == s.user.id {
                 h.transfusion_begin(hn.api(r))
-                hn.write_user(mut h, s.user)
+                hn.User.write_json(mut h, s.user)
                 h.transfusion_end()
             }
         }

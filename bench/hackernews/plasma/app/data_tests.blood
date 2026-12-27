@@ -21,26 +21,26 @@ test "the reader reads the fixtures as std.json does" {
     provide { std.sys.Host } {
     let text = fixture("news-1.json")?
     let want = std.json.decode<Vec<hn.Story>>(text)?
-    let got = hn.read_stories(text.clone()) ?? []
+    let got = hn.Story.parse_json_list(text.clone()) ?? []
     assert got.len() == 30 && got == want
     let text = fixture("story-30186326.json")?
     let want = std.json.decode<hn.Story>(text)?
-    let got = hn.read_story(text.clone())
+    let got = hn.Story.parse_json(text.clone())
     assert got == .Some(want)
     let text = fixture("user-lxm.json")?
     let want = std.json.decode<hn.User>(text)?
-    assert hn.read_user(text.clone()) == .Some(want)
+    assert hn.User.parse_json(text.clone()) == .Some(want)
     }
 }
 
 test "the reader's strings and failures" {
-    let c = hn.read_story("{\"id\": 7, \"title\": \"a\\\"b\\\\c\\/d\\n\\u00e9\\ud83d\\ude00!\", \"time_ago\": \"x\", \"type\": \"job\", \"extra\": [1, {\"k\": [true, null, \"]\"]}, -2.5e3], \"comments\": null}")
+    let c = hn.Story.parse_json("{\"id\": 7, \"title\": \"a\\\"b\\\\c\\/d\\n\\u00e9\\ud83d\\ude00!\", \"time_ago\": \"x\", \"type\": \"job\", \"extra\": [1, {\"k\": [true, null, \"]\"]}, -2.5e3], \"comments\": null}")
     let .Some(s) = c else { assert false; return }
     assert s.id == 7 && s.title == "a\"b\\c/d\né😀!" && s.kind == "job" && s.comments.len() == 0
-    assert hn.read_story("{\"id\": 7,}") == .None
-    assert hn.read_story("{\"id\": 7} x") == .None
-    assert hn.read_stories("[") == .None
-    assert hn.read_user("{\"id\": \"u\", \"karma\": -3}") == .Some(hn.User { id: "u", karma: -3 })
+    assert hn.Story.parse_json("{\"id\": 7,}") == .None
+    assert hn.Story.parse_json("{\"id\": 7} x") == .None
+    assert hn.Story.parse_json_list("[") == .None
+    assert hn.User.parse_json("{\"id\": \"u\", \"karma\": -3}") == .Some(hn.User { id: "u", karma: -3 })
 }
 
 /// Written, then read: the same data, and nothing that would end a script
@@ -58,24 +58,24 @@ priv fn safe(s: str) -> bool {
 
 test "the writer's data reads back the same" {
     provide { std.sys.Host } {
-    let news = hn.read_stories(fixture("news-1.json")?) ?? []
+    let news = hn.Story.parse_json_list(fixture("news-1.json")?) ?? []
     let h = plasma.web.Html.new(0)
-    hn.write_stories(mut h, news)
+    hn.Story.write_json_list(mut h, news)
     let text = h.finish()
     assert safe(text)
-    assert hn.read_stories(move text) == .Some(news)
-    let story = hn.read_story(fixture("story-30186326.json")?)
+    assert hn.Story.parse_json_list(move text) == .Some(news)
+    let story = hn.Story.parse_json(fixture("story-30186326.json")?)
     let .Some(s) = story else { assert false; return }
     let h = plasma.web.Html.new(0)
-    hn.write_story(mut h, s)
+    hn.Story.write_json(mut h, s)
     let text = h.finish()
     assert safe(text)
-    assert hn.read_story(move text) == .Some(s)
-    let user = hn.read_user(fixture("user-lxm.json")?)
+    assert hn.Story.parse_json(move text) == .Some(s)
+    let user = hn.User.parse_json(fixture("user-lxm.json")?)
     let .Some(u) = user else { assert false; return }
     let h = plasma.web.Html.new(0)
-    hn.write_user(mut h, u)
-    assert hn.read_user(h.finish()) == .Some(u)
+    hn.User.write_json(mut h, u)
+    assert hn.User.parse_json(h.finish()) == .Some(u)
     }
 }
 
@@ -91,16 +91,16 @@ priv fn held_of(mut b: std.text.Builder, cs: [hn.Comment]) {
 
 test "a story's page payload leaves out what its markup holds, and is filled from it" {
     provide { std.sys.Host } {
-    let story = hn.read_story(fixture("story-30186326.json")?)
+    let story = hn.Story.parse_json(fixture("story-30186326.json")?)
     let .Some(s) = story else { assert false; return }
     let h = plasma.web.Html.new(0)
-    hn.write_story_held(mut h, s)
+    hn.Story.write_json_held(mut h, s)
     let text = h.finish()
     assert safe(text)
     let full = plasma.web.Html.new(0)
-    hn.write_story(mut full, s)
+    hn.Story.write_json(mut full, s)
     assert std.text.len(text) < std.text.len(full.finish()) / 2
-    let .Some(read) = hn.read_story(move text) else { assert false; return }
+    let .Some(read) = hn.Story.parse_json(move text) else { assert false; return }
     let b = std.text.Builder.new()
     held_of(mut b, s.comments)
     let pieces = b.finish()
@@ -125,8 +125,8 @@ test "a story's page payload leaves out what its markup holds, and is filled fro
 test "the writer's strings" {
     let s = hn.Story { id: 1, title: "a\"b\\c\n\t\r\u{1}\u{1f}</script></SCRIPT ></p><!-- <p> é😀<", time_ago: "x", kind: "job", comments: [hn.Comment { id: 2 }] }
     let h = plasma.web.Html.new(0)
-    hn.write_story(mut h, s)
+    hn.Story.write_json(mut h, s)
     let text = h.finish()
     assert safe(text)
-    assert hn.read_story(move text) == .Some(s)
+    assert hn.Story.parse_json(move text) == .Some(s)
 }
