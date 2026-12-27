@@ -201,6 +201,12 @@ pub struct Runtime<K, V, S> {
     shows: Vec<Write<V>>
     /// An action is done: the next flush has a landing to look for.
     land_due: bool
+    // Stores.
+    sobjs: Vec<SObj<V>>
+    spare_slots: Vec<Slot<V>>
+    free_sobj: Vec<u32>
+    /// By node: the store a projection writes, or NIL (grown on demand).
+    proj: Vec<u32>
     pub stats: Stats
     /// The app's own state, for applies and cleanups to change.
     pub state: S
@@ -214,7 +220,7 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
         txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, stats: Stats {}, state,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], stats: Stats {}, state,
     }
 }
 
@@ -810,7 +816,7 @@ priv fn plasma.Runtime.commit_writes<K, V: std.Eq + std.Storable, S>(mut rt: pla
         if rt.nodes[x].flags & (SIGNAL | FREE) != SIGNAL { continue }
         rt.nodes[x].write = NIL
         let .Some(value) = std.mem.replace(mut writes[k].value, .None) else { continue }
-        if rt.values[x] != value {
+        if rt.values[x] != value || rt.nodes[x].flags & UNEQUAL != 0 {
             rt.values[x] = move value
             rt.insert_subs(node)
         }
@@ -1694,4 +1700,659 @@ priv fn plasma.Runtime.land_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, u:
         rt.nodes[x].flags &= ~OVERRIDE
         rt.heap_insert(i)
     }
+}
+
+// ----- stores -----------------------------------------------------------------
+//
+// A store is a tree of records and lists held by the runtime: Solid's
+// `createStore` without proxies. A slot is a leaf or a child; it gets a
+// signal the first time a computation reads it or anything writes it, so an
+// untouched store costs no nodes. A leaf's signal holds its value (writes
+// are held until the flush, as for any signal); a child's and a list's shape
+// are version signals that always notify. Structural changes (push, remove,
+// reconcile) show at once to untracked reads; their readers re-run at the
+// flush.
+
+/// Plain data a store is made of: a leaf value, a record or list matched by
+/// position, or a list of records matched by key (Solid's `reconcile(data,
+/// key)` keys the items that have the key; here the data says which do).
+pub enum Data<V> {
+    Leaf(V)
+    Tree(Vec<Data<V>>)
+    Keyed(Vec<Data<V>>)
+}
+
+
+/// A record or list in a store.
+@derive(Copy, Eq, Show)
+pub struct Store {
+    pub index: u32
+    pub generation: u32
+}
+
+/// What is at one position of a record or list: a leaf (its value here
+/// while the position has no signal, in the signal once it has one), a
+/// record or list not yet read into (its data, as given), or one built.
+priv struct Slot<V> {
+    data: Option<Data<V>>
+    /// The built record or list, or NIL.
+    child: u32
+    /// `data` is a record or list not yet built.
+    raw: bool
+}
+
+priv struct SObj<V> {
+    slots: Vec<Slot<V>>
+    /// By position, the position's signal or NIL (as long as the highest
+    /// position read). A leaf's signal holds its value; a record's or list's
+    /// is a version signal, set when another takes the position.
+    sigs: Vec<u32>
+    /// A list's length signal, or NIL.
+    shape: u32
+    /// The projection that writes this record or list, or NIL.
+    writer: u32
+    generation: u32
+    live: bool
+}
+
+/// A store holding `data`, which must be a record or list.
+pub fn plasma.Runtime.store<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move data: Data<V>) -> Store {
+    let o = rt.build_obj(move data)
+    Store { index: o, generation: rt.sobjs[o.to_u64()].generation }
+}
+
+priv fn plasma.Runtime.new_obj<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> u32 {
+    if !rt.free_sobj.is_empty() {
+        let o = rt.free_sobj[rt.free_sobj.len() - 1]
+        rt.free_sobj.truncate(rt.free_sobj.len() - 1)
+        rt.sobjs[o.to_u64()].live = true
+        rt.sobjs[o.to_u64()].writer = NIL
+        return o
+    }
+    rt.sobjs.push(SObj { slots: [], sigs: [], shape: NIL, writer: NIL, generation: 0, live: true })
+    (rt.sobjs.len() - 1).to_u32()
+}
+
+/// A record or list from `data`; what is in it is built when first read.
+priv fn plasma.Runtime.build_obj<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move data: Data<V>) -> u32 {
+    let o = rt.new_obj()
+    let items: Vec<Data<V>> = []
+    if data is .Keyed(_) {
+        let .Keyed(xs) = move data else { return o }
+        items = move xs
+    } else {
+        let .Tree(xs) = move data else { return o }
+        items = move xs
+    }
+    // A freed record's buffer is reused.
+    let slots = std.mem.take(mut rt.sobjs[o.to_u64()].slots)
+    for item in move items {
+        let raw = !(item is .Leaf(_))
+        slots.push(Slot { data: .Some(move item), child: NIL, raw })
+    }
+    rt.sobjs[o.to_u64()].slots = move slots
+    o
+}
+
+@inline(always)
+priv fn plasma.Runtime.obj<K, V, S>(rt: plasma.Runtime<K, V, S>, st: Store) -> u32 {
+    let o = st.index.to_u64()
+    if o >= rt.sobjs.len() || !rt.sobjs[o].live || rt.sobjs[o].generation != st.generation { return NIL }
+    st.index
+}
+
+/// Whether position `k` of `o` holds a leaf.
+@inline(always)
+priv fn plasma.Runtime.is_leaf<K, V, S>(rt: plasma.Runtime<K, V, S>, o: u32, k: u64) -> bool {
+    let ox = o.to_u64()
+    rt.sobjs[ox].slots[k].child == NIL && !rt.sobjs[ox].slots[k].raw
+}
+
+/// Position `k`'s signal in `o`, or NIL.
+@inline(always)
+priv fn plasma.Runtime.sig_at<K, V, S>(rt: plasma.Runtime<K, V, S>, o: u32, k: u64) -> u32 {
+    let ox = o.to_u64()
+    if k < rt.sobjs[ox].sigs.len() { rt.sobjs[ox].sigs[k] } else { NIL }
+}
+
+/// The record or list at position `k` of `o`, built if it was not; NIL for
+/// a leaf.
+priv fn plasma.Runtime.materialize<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64) -> u32 {
+    let ox = o.to_u64()
+    let c = rt.sobjs[ox].slots[k].child
+    if c != NIL || !rt.sobjs[ox].slots[k].raw { return c }
+    rt.sobjs[ox].slots[k].raw = false
+    let d = std.mem.replace(mut rt.sobjs[ox].slots[k].data, .None)
+    let .Some(data) = move d else { return NIL }
+    let c2 = rt.build_obj(move data)
+    rt.sobjs[c2.to_u64()].writer = rt.sobjs[ox].writer
+    rt.sobjs[ox].slots[k].child = c2
+    c2
+}
+
+/// An ownerless signal for a store position or length.
+priv fn plasma.Runtime.store_signal<K, V, S>(mut rt: plasma.Runtime<K, V, S>, move value: V, version: bool) -> u32 {
+    let prev = rt.owner
+    rt.owner = NIL
+    let i = rt.alloc(if version { SIGNAL | UNEQUAL } else { SIGNAL }, .None, move value)
+    rt.owner = prev
+    i
+}
+
+/// Position `k` of `o`'s signal, made if it has none.
+priv fn plasma.Runtime.slot_sig<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64) -> u32 {
+    let ox = o.to_u64()
+    let sig = rt.sig_at(o, k)
+    if sig != NIL { return sig }
+    let i = NIL
+    if rt.is_leaf(o, k) {
+        let d = std.mem.replace(mut rt.sobjs[ox].slots[k].data, .None)
+        let v = std.Default.default<V>()
+        if d is .Some(_) {
+            let .Some(leaf) = move d else { return NIL }
+            if leaf is .Leaf(_) {
+                let .Leaf(x) = move leaf else { return NIL }
+                v = move x
+            }
+        }
+        i = rt.store_signal(move v, false)
+    } else {
+        i = rt.store_signal(std.Default.default<V>(), true)
+    }
+    while rt.sobjs[ox].sigs.len() <= k { rt.sobjs[ox].sigs.push(NIL) }
+    rt.sobjs[ox].sigs[k] = i
+    i
+}
+
+priv fn plasma.Runtime.shape_sig<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32) -> u32 {
+    let sig = rt.sobjs[o.to_u64()].shape
+    if sig != NIL { return sig }
+    let i = rt.store_signal(std.Default.default<V>(), true)
+    rt.sobjs[o.to_u64()].shape = i
+    i
+}
+
+/// A projection's reader runs after it: raise the reader above it.
+@inline(always)
+priv fn plasma.Runtime.after_writer<K, V, S>(mut rt: plasma.Runtime<K, V, S>, o: u32) {
+    let w = rt.sobjs[o.to_u64()].writer
+    if w != NIL && rt.nodes[w.to_u64()].height >= rt.nodes[rt.observer.to_u64()].height {
+        rt.raise_height(rt.observer, rt.nodes[w.to_u64()].height + 1)
+    }
+}
+
+/// Mark `o` and everything built in it as written by projection `w` (what
+/// is built later takes it from its parent).
+priv fn plasma.Runtime.set_writer<K, V, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, w: u32) {
+    let ox = o.to_u64()
+    rt.sobjs[ox].writer = w
+    for k in 0..rt.sobjs[ox].slots.len() {
+        let c = rt.sobjs[ox].slots[k].child
+        if c != NIL { rt.set_writer(c, w) }
+    }
+}
+
+/// The value of leaf `k` of `o`, untracked, as committed.
+priv fn plasma.Runtime.leaf_value<K, V: std.Clone + std.Default, S>(rt: plasma.Runtime<K, V, S>, o: u32, k: u64) -> V {
+    let sig = rt.sig_at(o, k)
+    if sig != NIL { return rt.values[sig.to_u64()].clone() }
+    if rt.sobjs[o.to_u64()].slots[k].data is .Some(.Leaf(v)) { return v.clone() }
+    std.Default.default<V>()
+}
+
+/// Leaf `k` of `st`, tracked (the default past the end, or of a record or
+/// list that is gone, as JS reads `undefined`).
+pub fn plasma.Runtime.store_get<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64) -> V {
+    let o = rt.obj(st)
+    if o == NIL { return std.Default.default<V>() }
+    if k >= rt.sobjs[o.to_u64()].slots.len() {
+        rt.track_len(o)
+        return std.Default.default<V>()
+    }
+    let sig = rt.sig_at(o, k)
+    if rt.observer == NIL || rt.observer == rt.sobjs[o.to_u64()].writer {
+        if sig == NIL { return rt.leaf_value(o, k) }
+        let prev = rt.observer
+        rt.observer = NIL
+        let v = rt.get(rt.id_of(sig))
+        rt.observer = prev
+        return v
+    }
+    rt.after_writer(o)
+    if sig == NIL { sig = rt.slot_sig(o, k) }
+    rt.get(rt.id_of(sig))
+}
+
+/// The record or list at position `k` of `st`, tracked: its readers re-run
+/// when another takes the position.
+pub fn plasma.Runtime.store_at<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64) -> Store {
+    let o = rt.obj(st)
+    if o == NIL { return Store { index: NIL, generation: 0 } }
+    if k >= rt.sobjs[o.to_u64()].slots.len() {
+        rt.track_len(o)
+        return Store { index: NIL, generation: 0 }
+    }
+    if rt.observer != NIL && rt.observer != rt.sobjs[o.to_u64()].writer {
+        rt.after_writer(o)
+        let sig = rt.sig_at(o, k)
+        if sig == NIL { sig = rt.slot_sig(o, k) }
+        let _ = rt.get(rt.id_of(sig))
+    }
+    let c = rt.sobjs[o.to_u64()].slots[k].child
+    if c == NIL { c = rt.materialize(o, k) }
+    Store { index: c, generation: if c == NIL { 0 } else { rt.sobjs[c.to_u64()].generation } }
+}
+
+/// A read past the end of `o`: its reader hears when the length changes.
+priv fn plasma.Runtime.track_len<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32) {
+    if rt.observer != NIL && rt.observer != rt.sobjs[o.to_u64()].writer {
+        rt.after_writer(o)
+        let sig = rt.shape_sig(o)
+        let _ = rt.get(rt.id_of(sig))
+    }
+}
+
+/// How many items `st` has, tracked: its readers re-run when that changes.
+pub fn plasma.Runtime.store_len<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store) -> u64 {
+    let o = rt.obj(st)
+    if o == NIL { return 0 }
+    rt.track_len(o)
+    rt.sobjs[o.to_u64()].slots.len()
+}
+
+/// Write leaf `k` of `st`: held until the flush, like a signal's write.
+pub fn plasma.Runtime.store_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64, move value: V) {
+    let o = rt.obj(st)
+    if o == NIL { return }
+    rt.put_leaf(o, k, move value)
+}
+
+/// Tell the readers of position `k` of `o` that another record is there.
+priv fn plasma.Runtime.slot_moved<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64) {
+    let sig = rt.sig_at(o, k)
+    if sig != NIL {
+        rt.nodes[sig.to_u64()].flags |= UNEQUAL
+        rt.set(rt.id_of(sig), std.Default.default<V>())
+    }
+}
+
+priv fn plasma.Runtime.reshaped<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32) {
+    let sig = rt.sobjs[o.to_u64()].shape
+    if sig != NIL { rt.set(rt.id_of(sig), std.Default.default<V>()) }
+}
+
+/// Drop what is at position `k` of `o` (its signal stays).
+priv fn plasma.Runtime.clear_slot<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64) {
+    let ox = o.to_u64()
+    let c = rt.sobjs[ox].slots[k].child
+    if c != NIL {
+        rt.sobjs[ox].slots[k].child = NIL
+        rt.free_obj(c)
+    }
+    rt.sobjs[ox].slots[k].data = .None
+    rt.sobjs[ox].slots[k].raw = false
+}
+
+/// Position `k` of `o` holds leaf `v` now (held until the flush if the
+/// position has a signal).
+priv fn plasma.Runtime.put_leaf<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64, move v: V) {
+    let leaf = rt.is_leaf(o, k)
+    if !leaf { rt.clear_slot(o, k) }
+    let sig = rt.sig_at(o, k)
+    if sig == NIL {
+        rt.sobjs[o.to_u64()].slots[k].data = .Some(.Leaf(move v))
+        return
+    }
+    // Most leaves a reconcile writes are as they were: with nothing pending
+    // on the signal, an equal value is no write at all.
+    let x = sig.to_u64()
+    if leaf && rt.nodes[x].write == NIL && rt.nodes[x].flags & (UNEQUAL | STAGED | HELD) == 0 && rt.values[x] == v { return }
+    // A record's version signal holds the leaf from now on.
+    rt.set(rt.id_of(sig), move v)
+}
+
+/// Write item `k` of `st`: a leaf is written as by `store_set`, a record or
+/// list is merged into the one there by position.
+pub fn plasma.Runtime.store_put<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64, move item: Data<V>) {
+    let o = rt.obj(st)
+    if o == NIL { return }
+    rt.reconcile_slot(o, k, move item, std.u64.MAX)
+}
+
+/// Append an item to list `st`.
+pub fn plasma.Runtime.store_push<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, move item: Data<V>) {
+    let o = rt.obj(st)
+    if o == NIL { return }
+    rt.push_item(o, move item)
+    rt.reshaped(o)
+}
+
+/// Add `item` at the end of `o`. A position read before (the list was
+/// longer once) keeps its signal: its readers hear of the new item.
+priv fn plasma.Runtime.push_item<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, move item: Data<V>) {
+    let ox = o.to_u64()
+    let k = rt.sobjs[ox].slots.len()
+    let sig = rt.sig_at(o, k)
+    if sig != NIL && item is .Leaf(_) {
+        let .Leaf(v) = move item else { return }
+        rt.sobjs[ox].slots.push(Slot { data: .None, child: NIL, raw: false })
+        rt.set(rt.id_of(sig), move v)
+        return
+    }
+    let raw = !(item is .Leaf(_))
+    rt.sobjs[ox].slots.push(Slot { data: .Some(move item), child: NIL, raw })
+    if sig != NIL { rt.slot_moved(o, k) }
+}
+
+/// Remove item `k` of list `st`; the items after it move up, and the readers
+/// of the positions they leave re-run.
+pub fn plasma.Runtime.store_remove<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64) {
+    let o = rt.obj(st)
+    if o == NIL { return }
+    let ox = o.to_u64()
+    let n = rt.sobjs[ox].slots.len()
+    if k >= n { return }
+    rt.clear_slot(o, k)
+    let read = rt.sobjs[ox].sigs.len()
+    if read <= k {
+        // No position from `k` on is read: the items just move up.
+        let _ = rt.sobjs[ox].slots.remove(k) ?? Slot { data: .None, child: NIL, raw: false }
+        rt.reshaped(o)
+        return
+    }
+    for j in k..n - 1 {
+        if j + 1 < read && rt.sobjs[ox].sigs[j + 1] != NIL && rt.is_leaf(o, j + 1) {
+            let v = rt.leaf_value(o, j + 1)
+            rt.put_leaf(o, j, move v)
+        } else {
+            let next = std.mem.replace(mut rt.sobjs[ox].slots[j + 1], Slot { data: .None, child: NIL, raw: false })
+            rt.sobjs[ox].slots[j] = move next
+            if j < read {
+                if rt.is_leaf(o, j) {
+                    // A leaf moved to a read position: its signal holds it.
+                    let sig = rt.sobjs[ox].sigs[j]
+                    if sig != NIL {
+                        let d = std.mem.replace(mut rt.sobjs[ox].slots[j].data, .None)
+                        let .Some(leaf) = move d else { continue }
+                        let .Leaf(v) = move leaf else { continue }
+                        rt.set(rt.id_of(sig), move v)
+                    }
+                } else {
+                    rt.slot_moved(o, j)
+                }
+            }
+        }
+    }
+    rt.sobjs[ox].slots.truncate(n - 1)
+    rt.past_end(o, n - 1)
+    rt.reshaped(o)
+}
+
+/// Free `st` and everything in it (Solid's stores go with the garbage).
+pub fn plasma.Runtime.store_free<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store) {
+    let o = rt.obj(st)
+    if o != NIL { rt.free_obj(o) }
+}
+
+priv fn plasma.Runtime.free_obj<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32) {
+    let ox = o.to_u64()
+    let slots = std.mem.take(mut rt.sobjs[ox].slots)
+    for k in 0..slots.len() {
+        if slots[k].child != NIL { rt.free_obj(slots[k].child) }
+    }
+    // The buffers stay with the record for the next one built here.
+    slots.clear()
+    rt.sobjs[ox].slots = move slots
+    let sigs = std.mem.take(mut rt.sobjs[ox].sigs)
+    for k in 0..sigs.len() {
+        if sigs[k] != NIL { rt.dispose_node(sigs[k], false) }
+    }
+    sigs.clear()
+    rt.sobjs[ox].sigs = move sigs
+    let shape = rt.sobjs[ox].shape
+    if shape != NIL { rt.dispose_node(shape, false) }
+    rt.sobjs[ox].shape = NIL
+    rt.sobjs[ox].live = false
+    rt.sobjs[ox].generation += 1
+    rt.free_sobj.push(o)
+}
+
+// ----- projections ------------------------------------------------------------
+
+/// A projection: a store `kind`'s run writes (through `rt.draft()` and
+/// `rt.draft_set`), computed now and again whenever what it read changes
+/// (Solid's `createProjection`). Its writes show at once.
+pub fn plasma.Runtime.projection<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K, move data: Data<V>) -> Store {
+    let o = rt.build_obj(move data)
+    let i = rt.alloc(COMPUTED, .Some(move kind), std.Default.default<V>())
+    while rt.proj.len() <= i.to_u64() { rt.proj.push(NIL) }
+    rt.proj[i.to_u64()] = o
+    rt.set_writer(o, i)
+    rt.recompute(i)
+    Store { index: o, generation: rt.sobjs[o.to_u64()].generation }
+}
+
+/// The store of the projection that is running.
+pub fn plasma.Runtime.draft<K, V, S>(rt: plasma.Runtime<K, V, S>) -> Store {
+    let i = rt.observer
+    assert i != NIL && i.to_u64() < rt.proj.len() && rt.proj[i.to_u64()] != NIL
+    let o = rt.proj[i.to_u64()]
+    Store { index: o, generation: rt.sobjs[o.to_u64()].generation }
+}
+
+/// A projection's write to its own store: shown at once, its readers re-run
+/// in this flush.
+pub fn plasma.Runtime.draft_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64, move value: V) {
+    let o = rt.obj(st)
+    if o == NIL { return }
+    let sig = rt.sig_at(o, k)
+    if sig == NIL {
+        if !rt.is_leaf(o, k) { rt.clear_slot(o, k) }
+        rt.sobjs[o.to_u64()].slots[k].data = .Some(.Leaf(move value))
+        return
+    }
+    let x = sig.to_u64()
+    if rt.values[x] != value {
+        rt.values[x] = move value
+        rt.insert_subs(sig)
+    }
+}
+
+// ----- reconcile --------------------------------------------------------------
+//
+// Solid's `reconcile(data, key)`: make a store look like `data`, keeping what
+// is already there. A `Data.Keyed` list's records are matched by their slot
+// `key`, so a record that moves keeps its signals and readers; anything else
+// is matched by position. Leaf writes are held like any other.
+
+/// Make `st` look like `data`, matching the records of keyed lists by their
+/// slot `key`.
+pub fn plasma.Runtime.reconcile<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, move data: Data<V>, key: u64) {
+    let o = rt.obj(st)
+    if o == NIL { return }
+    rt.reconcile_obj(o, move data, key)
+}
+
+/// The key of item `d`, if it is a record with a leaf at slot `key`.
+priv fn data_key<V: std.Clone>(d: Data<V>, key: u64) -> Option<V> {
+    if d is .Tree(items) {
+        if key < items.len() && items[key] is .Leaf(v) { return .Some(v.clone()) }
+    }
+    if d is .Keyed(items) {
+        if key < items.len() && items[key] is .Leaf(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Whether item `d` is a record whose slot `key` is leaf `v`. (A binding
+/// used where it is made is a view; one kept in a local is a copy, so these
+/// bindings stay in their `if`.)
+priv fn data_has_key<V: std.Eq>(d: Data<V>, key: u64, v: V) -> bool {
+    if d is .Tree(items) { return key < items.len() && items[key] is .Leaf(b) && b == v }
+    if d is .Keyed(items) { return key < items.len() && items[key] is .Leaf(b) && b == v }
+    false
+}
+
+/// Whether the record at position `k` of `o` has item `d`'s key.
+priv fn plasma.Runtime.same_key<K, V: std.Eq, S>(rt: plasma.Runtime<K, V, S>, o: u32, k: u64, d: Data<V>, key: u64) -> bool {
+    let ox = o.to_u64()
+    let c = rt.sobjs[ox].slots[k].child
+    if c == NIL {
+        if !rt.sobjs[ox].slots[k].raw { return false }
+        if rt.sobjs[ox].slots[k].data is .Some(.Tree(xs)) {
+            return key < xs.len() && xs[key] is .Leaf(a) && data_has_key(d, key, a)
+        }
+        if rt.sobjs[ox].slots[k].data is .Some(.Keyed(xs)) {
+            return key < xs.len() && xs[key] is .Leaf(a) && data_has_key(d, key, a)
+        }
+        return false
+    }
+    let cx = c.to_u64()
+    if key >= rt.sobjs[cx].slots.len() || !rt.is_leaf(c, key) { return false }
+    let sig = rt.sig_at(c, key)
+    if sig != NIL { return data_has_key(d, key, rt.values[sig.to_u64()]) }
+    rt.sobjs[cx].slots[key].data is .Some(.Leaf(a)) && data_has_key(d, key, a)
+}
+
+/// The key of the record at position `k` of `o`, if it has a leaf at slot `key`.
+priv fn plasma.Runtime.slot_key<K, V: std.Clone + std.Default, S>(rt: plasma.Runtime<K, V, S>, o: u32, k: u64, key: u64) -> Option<V> {
+    let ox = o.to_u64()
+    let c = rt.sobjs[ox].slots[k].child
+    if c == NIL {
+        if !rt.sobjs[ox].slots[k].raw { return .None }
+        if rt.sobjs[ox].slots[k].data is .Some(.Tree(items)) {
+            if key < items.len() && items[key] is .Leaf(v) { return .Some(v.clone()) }
+        }
+        if rt.sobjs[ox].slots[k].data is .Some(.Keyed(items)) {
+            if key < items.len() && items[key] is .Leaf(v) { return .Some(v.clone()) }
+        }
+        return .None
+    }
+    if key >= rt.sobjs[c.to_u64()].slots.len() || !rt.is_leaf(c, key) { return .None }
+    .Some(rt.leaf_value(c, key))
+}
+
+priv fn plasma.Runtime.reconcile_obj<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, move data: Data<V>, key: u64) {
+    if data is .Keyed(_) {
+        let .Keyed(xs) = move data else { return }
+        rt.reconcile_keyed(o, move xs, key)
+        return
+    }
+    let .Tree(items) = move data else { return }
+    let ox = o.to_u64()
+    let n = rt.sobjs[ox].slots.len()
+    let m = items.len()
+    let k: u64 = 0
+    for item in move items {
+        if k < n {
+            rt.reconcile_slot(o, k, move item, key)
+        } else {
+            rt.push_item(o, move item)
+        }
+        k += 1
+    }
+    if m < n { rt.cut(o, m) }
+    if m != n { rt.reshaped(o) }
+}
+
+/// Drop the positions of `o` from `m` on, and their signals.
+priv fn plasma.Runtime.cut<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, m: u64) {
+    let ox = o.to_u64()
+    for k in m..rt.sobjs[ox].slots.len() { rt.clear_slot(o, k) }
+    rt.sobjs[ox].slots.truncate(m)
+    rt.past_end(o, m)
+}
+
+/// Positions of `o` from `m` on are gone: their readers are told now and
+/// their signals go (a signal left in a reader's list would cost it every
+/// link after it when the reader re-runs without it).
+priv fn plasma.Runtime.past_end<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, m: u64) {
+    let ox = o.to_u64()
+    let read = rt.sobjs[ox].sigs.len()
+    if read <= m { return }
+    for k in m..read {
+        let sig = rt.sobjs[ox].sigs[k]
+        if sig != NIL {
+            rt.insert_subs(sig)
+            rt.dispose_node(sig, false)
+        }
+    }
+    rt.sobjs[ox].sigs.truncate(m)
+}
+
+/// Make position `k` of `o` look like `item`.
+priv fn plasma.Runtime.reconcile_slot<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64, move item: Data<V>, key: u64) {
+    let ox = o.to_u64()
+    if item is .Leaf(_) {
+        let .Leaf(v) = move item else { return }
+        rt.put_leaf(o, k, move v)
+        return
+    }
+    let child = rt.sobjs[ox].slots[k].child
+    if child != NIL {
+        rt.reconcile_obj(child, move item, key)
+        return
+    }
+    let leaf = rt.is_leaf(o, k)
+    // A record not yet read into is just replaced; one that takes a leaf's
+    // place is heard by the leaf's readers.
+    rt.sobjs[ox].slots[k].data = .Some(move item)
+    rt.sobjs[ox].slots[k].raw = true
+    if leaf { rt.slot_moved(o, k) }
+}
+
+/// Make list `o` look like `items`, records matched by key.
+priv fn plasma.Runtime.reconcile_keyed<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, move items: Vec<Data<V>>, key: u64) {
+    let ox = o.to_u64()
+    let n = rt.sobjs[ox].slots.len()
+    let m = items.len()
+    // The longest run of records already in place.
+    let start: u64 = 0
+    while start < n && start < m && rt.same_key(o, start, items[start], key) { start += 1 }
+    // Built records past it, by key; the rest were never read into, and new
+    // data simply takes their place.
+    let by_key: std.Map<V, u32> = std.Map.new()
+    for j in start..n {
+        let c = rt.sobjs[ox].slots[j].child
+        if c != NIL {
+            if rt.slot_key(o, j, key) is .Some(kv) { by_key.insert(move kv, c) }
+        }
+    }
+    let old = std.mem.take(mut rt.sobjs[ox].slots)
+    let fresh: Vec<Slot<V>> = std.mem.take(mut rt.spare_slots)
+    let read = rt.sobjs[ox].sigs.len()
+    let j: u64 = 0
+    for item in move items {
+        let was = if j < n { old[j].child } else { NIL }
+        let c = NIL
+        if j < start {
+            c = was
+        } else if by_key.len() > 0 {
+            if data_key(item, key) is .Some(kv) {
+                if by_key.remove(kv) is .Some(from) { c = from }
+            }
+        }
+        let moved = c != was || c == NIL && j >= start
+        if c != NIL {
+            fresh.push(Slot { data: .None, child: c, raw: false })
+            rt.reconcile_obj(c, move item, key)
+        } else {
+            let raw = !(item is .Leaf(_))
+            fresh.push(Slot { data: .Some(move item), child: NIL, raw })
+        }
+        if moved && j < read && rt.sobjs[ox].sigs[j] != NIL {
+            let sig = rt.sobjs[ox].sigs[j]
+            rt.nodes[sig.to_u64()].flags |= UNEQUAL
+            rt.set(rt.id_of(sig), std.Default.default<V>())
+        }
+        j += 1
+    }
+    // Free the built records no new item took, and the signals past the end.
+    let left = by_key.values()
+    for k in 0..left.len() { rt.free_obj(left[k]) }
+    rt.sobjs[ox].slots = move fresh
+    old.clear()
+    rt.spare_slots = move old
+    if m < n { rt.past_end(o, m) }
+    if m != n { rt.reshaped(o) }
 }

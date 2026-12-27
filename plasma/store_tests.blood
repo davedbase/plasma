@@ -1,0 +1,176 @@
+namespace plasma.st
+
+// Stores, projections and reconcile, against what @solidjs/signals 2.0.4
+// does with createStore, createProjection and reconcile (probes of the
+// same programs).
+
+priv struct Log {
+    /// Applies, in order: 100 * (k + 1) + value for effect k, 900 + value
+    /// for the length effect.
+    applied: Vec<i64>
+    /// The row the projection marked last, or -1.
+    prev: i64
+}
+
+@derive(Copy)
+priv enum Calc {
+    /// Effect `k`: slot `slot` of row `row` of the list in slot 0 of `root`.
+    Cell { k: i64, root: plasma.Store, row: u64, slot: u64 }
+    /// Effect `k`: slot `slot` of record `rec`.
+    Held { k: i64, rec: plasma.Store, slot: u64 }
+    /// The length of the list in slot 0 of `root`.
+    Len(plasma.Store)
+    /// A projection marking row `sel` of its list: slot 0 is 1 there.
+    Mark(plasma.Id)
+}
+
+impl plasma.App<i64, Log> for Calc {
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, Log>) -> i64 {
+        match k {
+            .Cell { root, row, slot, .. } => {
+                let rows = rt.store_at(root, 0)
+                rt.store_get(rt.store_at(rows, row), slot)
+            }
+            .Held { rec, slot, .. } => rt.store_get(rec, slot),
+            .Len(root) => rt.store_len(rt.store_at(root, 0)).to_i64(),
+            .Mark(sel) => {
+                let s = rt.get(sel)
+                let rows = rt.store_at(rt.draft(), 0)
+                if rt.state.prev >= 0 { rt.draft_set(rt.store_at(rows, rt.state.prev.to_u64()), 0, 0) }
+                rt.draft_set(rt.store_at(rows, s.to_u64()), 0, 1)
+                rt.state.prev = s
+                0
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, i64, Log>, value: i64) {
+        match k {
+            .Cell { k, .. } => rt.state.applied.push(100 * (k + 1) + value),
+            .Held { k, .. } => rt.state.applied.push(100 * (k + 1) + value),
+            .Len(_) => rt.state.applied.push(900 + value),
+            .Mark(_) => {}
+        }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, i64, Log>) {}
+}
+
+priv fn rt_new() -> plasma.Runtime<Calc, i64, Log> {
+    plasma.Runtime.new<Calc, i64, Log>(Log { applied: [], prev: -1 })
+}
+
+priv fn row(id: i64, label: i64) -> plasma.Data<i64> {
+    .Tree([.Leaf(id), .Leaf(label)])
+}
+
+priv fn table(move rows: Vec<plasma.Data<i64>>) -> plasma.Data<i64> {
+    .Tree([.Tree(move rows)])
+}
+
+test "store writes wait for the flush; a push and a replaced row are heard" {
+    let rt = rt_new()
+    let s = rt.store(table([row(0, 1), row(1, 2)]))
+    rt.root { rt, move _owner =>
+        rt.render_effect(.Cell { k: 0, root: s, row: 0, slot: 1 })
+        rt.render_effect(.Len(s))
+    }
+    rt.flush()
+    assert rt.state.applied == [101, 902]
+    let rows = rt.store_at(s, 0)
+    rt.store_set(rt.store_at(rows, 0), 1, 5)
+    assert rt.store_get(rt.store_at(rows, 0), 1) == 1
+    rt.flush()
+    assert rt.store_get(rt.store_at(rows, 0), 1) == 5
+    assert rt.state.applied == [101, 902, 105]
+    // The same value again: nothing is heard.
+    rt.store_set(rt.store_at(rows, 0), 1, 5)
+    rt.flush()
+    assert rt.state.applied == [101, 902, 105]
+    rt.store_push(rows, row(2, 3))
+    rt.flush()
+    assert rt.state.applied == [101, 902, 105, 903]
+    rt.store_put(rows, 0, row(9, 9))
+    rt.flush()
+    assert rt.state.applied == [101, 902, 105, 903, 109]
+}
+
+test "a projection's writes reach their readers in the same flush" {
+    let rt = rt_new()
+    let sel = rt.signal(0)
+    let flags = plasma.Store { index: 0, generation: 0 }
+    rt.root { rt, move _owner =>
+        flags = rt.projection(.Mark(sel), table([.Tree([.Leaf(0)]), .Tree([.Leaf(0)]), .Tree([.Leaf(0)])]))
+        for k in 0..3 { rt.render_effect(.Cell { k: k.to_i64(), root: flags, row: k, slot: 0 }) }
+    }
+    rt.flush()
+    assert rt.state.applied == [101, 200, 300]
+    rt.set(sel, 2)
+    rt.flush()
+    assert rt.state.applied == [101, 200, 300, 100, 301]
+    rt.set(sel, 1)
+    rt.flush()
+    assert rt.state.applied == [101, 200, 300, 100, 301, 300, 201]
+}
+
+test "reconcile matches records by key: a moved record keeps its readers" {
+    let rt = rt_new()
+    let s = rt.store(table([row(1, 10), row(2, 20), row(3, 30)]))
+    let one = rt.store_at(rt.store_at(s, 0), 0)
+    rt.root { rt, move _owner =>
+        for k in 0..3 { rt.render_effect(.Cell { k: k.to_i64(), root: s, row: k, slot: 1 }) }
+        rt.render_effect(.Held { k: 5, rec: one, slot: 1 })
+        rt.render_effect(.Len(s))
+    }
+    rt.flush()
+    assert rt.state.applied == [110, 220, 330, 610, 903]
+    rt.state.applied.clear()
+    rt.reconcile(rt.store_at(s, 0), .Keyed([row(3, 30), row(1, 11), row(2, 20), row(4, 40)]), 0)
+    rt.flush()
+    // Every position shows another row now; row 1 kept its record, so its
+    // own reader hears its label change.
+    let got = rt.state.applied
+    assert got.len() == 5
+    assert got.contains(130) && got.contains(211) && got.contains(320) && got.contains(611) && got.contains(904)
+    assert rt.store_get(rt.store_at(rt.store_at(s, 0), 3), 1) == 40
+    // Unchanged data: nothing is heard.
+    rt.state.applied.clear()
+    rt.reconcile(rt.store_at(s, 0), .Keyed([row(3, 30), row(1, 11), row(2, 20), row(4, 40)]), 0)
+    rt.flush()
+    assert rt.state.applied == []
+}
+
+test "removing an item tells the readers of every position it moves" {
+    let rt = rt_new()
+    let s = rt.store(table([row(1, 10), row(2, 20), row(3, 30)]))
+    rt.root { rt, move _owner =>
+        for k in 0..3 { rt.render_effect(.Cell { k: k.to_i64(), root: s, row: k, slot: 1 }) }
+    }
+    rt.flush()
+    rt.state.applied.clear()
+    rt.store_remove(rt.store_at(s, 0), 0)
+    assert rt.store_len(rt.store_at(s, 0)) == 2
+    assert rt.store_get(rt.store_at(rt.store_at(s, 0), 0), 1) == 20
+    rt.flush()
+    // Position 2 is past the end now: its reader reads nothing, as JS
+    // reads undefined.
+    let got = rt.state.applied
+    assert got.len() == 3 && got.contains(120) && got.contains(230) && got.contains(300)
+}
+
+test "a list that shrinks and grows again tells the readers of the positions it had" {
+    let rt = rt_new()
+    let s = rt.store(table([row(1, 10), row(2, 20)]))
+    rt.root { rt, move _owner =>
+        rt.render_effect(.Cell { k: 0, root: s, row: 0, slot: 1 })
+        rt.render_effect(.Cell { k: 1, root: s, row: 1, slot: 1 })
+        rt.render_effect(.Len(s))
+    }
+    rt.flush()
+    rt.state.applied.clear()
+    rt.reconcile(rt.store_at(s, 0), .Keyed([row(2, 20), row(1, 10)]), 0)
+    rt.flush()
+    assert rt.state.applied.len() == 2 && rt.state.applied.contains(120) && rt.state.applied.contains(210)
+    rt.state.applied.clear()
+    rt.store_push(rt.store_at(s, 0), row(3, 30))
+    rt.flush()
+    assert rt.state.applied == [903]
+}
