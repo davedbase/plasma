@@ -1,0 +1,411 @@
+namespace bench.plasma
+
+// The store workloads (indexes 18-20 and 23-29), one for one with
+// bench/js/workloads.mjs on createStore, createProjection and reconcile.
+// A JS object becomes a record of slots, in the order the JS writes its
+// properties; a list reconciled by "id" is a `Data.Keyed` list.
+
+const ROWS: u64 = 10000
+const LIST: u64 = 1000
+const GROUPS: u64 = 2000
+
+/// A store leaf: a number or a string.
+@derive(Eq, Hash, Show, Default)
+pub enum SV {
+    @std.Default(default)
+    Num(i64)
+    Text(str)
+}
+
+priv fn sv_num(v: SV) -> i64 {
+    match v {
+        .Num(n) => n,
+        .Text(_) => 0,
+    }
+}
+
+pub struct StoreState {
+    applied: i64
+    /// dbmon's sum of what its effects saw.
+    sink: i64
+    /// The last hash an effect saw.
+    last: i64
+    /// The row the projection marked last, or -1.
+    prev: i64
+}
+
+@derive(Copy)
+pub enum SCalc {
+    /// The length of a row's label (slot 1).
+    LabelLen(plasma.Store)
+    /// Slot `slot` of record `rec`, summed into the sink.
+    Field { rec: plasma.Store, slot: u64 }
+    /// Slot `slot` of query `q` of a dbmon row, summed into the sink.
+    Query { db: plasma.Store, q: u64, slot: u64 }
+    /// A projection row's flag.
+    On(plasma.Store)
+    /// The projection: row `sel` of its list is on.
+    Mark(plasma.Id)
+    /// The fold of every node's id over a tree.
+    Tree(plasma.Store)
+    /// The fold of the ids of the rows in slot 0.
+    Ids(plasma.Store)
+    /// The length of the list in slot 0.
+    Len(plasma.Store)
+}
+
+/// `(Math.imul(h, 31) + v) >>> 0`.
+priv fn fold(h: i64, v: i64) -> i64 {
+    ((h * 31 + v) % 4294967296 + 4294967296) % 4294967296
+}
+
+priv fn track_tree(mut rt: plasma.Runtime<SCalc, SV, StoreState>, node: plasma.Store, h: i64) -> i64 {
+    let h2 = fold(h, sv_num(rt.store_get(node, 0)))
+    let kids = rt.store_at(node, 1)
+    let n = rt.store_len(kids)
+    for i in 0..n { h2 = track_tree(mut rt, rt.store_at(kids, i), h2) }
+    h2
+}
+
+impl plasma.App<SV, StoreState> for SCalc {
+    fn run(k: Self, mut rt: plasma.Runtime<SCalc, SV, StoreState>) -> SV {
+        match k {
+            .LabelLen(row) => match rt.store_get(row, 1) {
+                .Text(t) => .Num(t.len().to_i64()),
+                .Num(_) => .Num(0),
+            },
+            .Field { rec, slot } => rt.store_get(rec, slot),
+            .Query { db, q, slot } => rt.store_get(rt.store_at(rt.store_at(db, 4), q), slot),
+            .On(row) => rt.store_get(row, 0),
+            .Mark(sel) => {
+                let s = sv_num(rt.get(sel))
+                let rows = rt.store_at(rt.draft(), 0)
+                if rt.state.prev >= 0 { rt.draft_set(rt.store_at(rows, rt.state.prev.to_u64()), 0, .Num(0)) }
+                rt.draft_set(rt.store_at(rows, s.to_u64()), 0, .Num(1))
+                rt.state.prev = s
+                .Num(0)
+            }
+            .Tree(root) => .Num(track_tree(mut rt, root, 0)),
+            .Ids(s) => {
+                let rows = rt.store_at(s, 0)
+                let h: i64 = 0
+                let n = rt.store_len(rows)
+                for i in 0..n { h = fold(h, sv_num(rt.store_get(rt.store_at(rows, i), 0))) }
+                .Num(h)
+            }
+            .Len(s) => .Num(rt.store_len(rt.store_at(s, 0)).to_i64()),
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<SCalc, SV, StoreState>, value: SV) {
+        match k {
+            .LabelLen(_) | .On(_) | .Len(_) => rt.state.applied += 1,
+            .Field { .. } | .Query { .. } => {
+                rt.state.sink += match value {
+                    .Num(n) => n,
+                    .Text(t) => t.len().to_i64(),
+                }
+            }
+            .Tree(_) | .Ids(_) => rt.state.last = sv_num(value),
+            .Mark(_) => {}
+        }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<SCalc, SV, StoreState>) {}
+}
+
+// ----- data -------------------------------------------------------------------
+
+/// `{ id, label: "row <id>" }`.
+priv fn labelled(id: u64) -> plasma.Data<SV> {
+    .Tree([.Leaf(.Num(id.to_i64())), .Leaf(.Text("row ${id}"))])
+}
+
+/// `{ rows: [...] }`.
+priv fn with_rows(move rows: Vec<plasma.Data<SV>>) -> plasma.Data<SV> {
+    .Tree([.Keyed(move rows)])
+}
+
+priv fn table() -> plasma.Data<SV> {
+    let rows: Vec<plasma.Data<SV>> = []
+    for i in 0..ROWS { rows.push(labelled(i)) }
+    with_rows(move rows)
+}
+
+priv fn db_data(count: u64, frame: u64) -> Vec<plasma.Data<SV>> {
+    let out: Vec<plasma.Data<SV>> = []
+    for i in 0..count {
+        let queries: Vec<plasma.Data<SV>> = []
+        for q in 0..5u64 {
+            // ((i * 31 + q * 7 + frame * 13) % 100) / 10, to two places.
+            let m = (i * 31 + q * 7 + frame * 13) % 100
+            let class = if m > 60 { "warn_long" } else if m > 30 { "warn" } else { "short" }
+            queries.push(.Tree([.Leaf(.Text("${m / 10}.${m % 10}0")), .Leaf(.Text(class))]))
+        }
+        let c = (i * 17 + frame * 5) % 30
+        let count_class = if c > 20 { "label-important" } else if c > 10 { "label-warning" } else { "label-success" }
+        out.push(.Tree([
+            .Leaf(.Num(i.to_i64())), .Leaf(.Text("cluster-${i}")), .Leaf(.Num(c.to_i64())),
+            .Leaf(.Text(count_class)), .Tree(move queries),
+        ]))
+    }
+    out
+}
+
+/// reconcile-tree.bench.ts's tree: `{ id, children }`, ten children a node
+/// down to depth 3.
+pub struct TNode {
+    id: i64
+    kids: Vec<TNode>
+}
+
+priv fn build_tree(depth: u64, mut next: i64) -> TNode {
+    let id = next
+    next += 1
+    let kids: Vec<TNode> = []
+    if depth < 3 {
+        for _ in 0..10u64 { kids.push(build_tree(depth + 1, mut next)) }
+    }
+    TNode { id, kids }
+}
+
+priv fn reversed(t: TNode) -> TNode {
+    let kids: Vec<TNode> = []
+    let n = t.kids.len()
+    for k in 0..n { kids.push(reversed(t.kids[n - 1 - k])) }
+    TNode { id: t.id, kids }
+}
+
+priv fn tree_data(t: TNode) -> plasma.Data<SV> {
+    let kids: Vec<plasma.Data<SV>> = []
+    for k in 0..t.kids.len() { kids.push(tree_data(t.kids[k])) }
+    .Tree([.Leaf(.Num(t.id)), .Keyed(move kids)])
+}
+
+priv fn groups(drop: bool) -> plasma.Data<SV> {
+    let children: Vec<plasma.Data<SV>> = []
+    for g in 1..GROUPS + 1 {
+        let items: Vec<plasma.Data<SV>> = []
+        for k in 0..3u64 {
+            if !(drop && k == 1) { items.push(.Tree([.Leaf(.Num((GROUPS + 1 + g * 3 + k).to_i64())), .Keyed([])])) }
+        }
+        children.push(.Tree([.Leaf(.Num(g.to_i64())), .Keyed(move items)]))
+    }
+    .Tree([.Leaf(.Num(0)), .Keyed(move children)])
+}
+
+/// reconcile-tree.bench.ts's xorshift32, from a JS `seed | 0`.
+priv fn next_random(mut s: u64) -> f64 {
+    s = (s ^ (s << 13)) & 0xffffffff
+    s = s ^ (s >> 17)
+    s = (s ^ (s << 5)) & 0xffffffff
+    (s % 0x7fffffffu64).to_f64() / 0x7fffffffu64.to_f64()
+}
+
+// ----- the workloads ----------------------------------------------------------
+
+pub struct Stores {
+    id: u64
+    rt: plasma.Runtime<SCalc, SV, StoreState>
+    s: plasma.Store
+    sel: plasma.Id
+    round: u64
+    drop: bool
+    order: Vec<u64>
+    rng: u64
+    cur: TNode
+}
+
+priv fn build_stores(id: u64) -> Stores {
+    let rt = plasma.Runtime.new<SCalc, SV, StoreState>(StoreState { applied: 0, sink: 0, last: 0, prev: -1 })
+    let w = Stores {
+        id, rt, s: plasma.Store { index: 0, generation: 0 }, sel: NONE, round: 0, drop: false, order: [],
+        rng: 0xa5a5a5a5, cur: TNode { id: 0, kids: [] },
+    }
+    match id {
+        19 => {
+            let s = w.rt.store(table())
+            w.rt.root { rt, move _owner =>
+                let rows = rt.store_at(s, 0)
+                for i in 0..ROWS { rt.render_effect(.LabelLen(rt.store_at(rows, i))) }
+            }
+            w.s = s
+        }
+        20 => {
+            let sel = w.rt.signal(.Num(0))
+            w.rt.root { rt, move _owner =>
+                let rows: Vec<plasma.Data<SV>> = []
+                for _ in 0..ROWS { rows.push(.Tree([.Leaf(.Num(0))])) }
+                let flags = rt.projection(.Mark(sel), .Tree([.Tree(move rows)]))
+                let list = rt.store_at(flags, 0)
+                for i in 0..ROWS { rt.render_effect(.On(rt.store_at(list, i))) }
+            }
+            w.sel = sel
+        }
+        23 => {
+            let s = w.rt.store(with_rows(db_data(LIST, 0)))
+            w.rt.root { rt, move _owner =>
+                let rows = rt.store_at(s, 0)
+                for i in 0..LIST {
+                    let db = rt.store_at(rows, i)
+                    rt.render_effect(.Field { rec: db, slot: 1 })
+                    rt.render_effect(.Field { rec: db, slot: 2 })
+                    rt.render_effect(.Field { rec: db, slot: 3 })
+                    for q in 0..5u64 {
+                        rt.render_effect(.Query { db, q, slot: 0 })
+                        rt.render_effect(.Query { db, q, slot: 1 })
+                    }
+                }
+            }
+            w.s = s
+        }
+        24 => {
+            let next: i64 = 0
+            w.cur = build_tree(0, mut next)
+            let s = w.rt.store(tree_data(w.cur))
+            w.rt.root { rt, move _owner => rt.effect(.Tree(s)) }
+            w.s = s
+        }
+        25 => {
+            for i in 0..LIST { w.order.push(i) }
+            let rows: Vec<plasma.Data<SV>> = []
+            for i in 0..LIST { rows.push(labelled(i)) }
+            let s = w.rt.store(with_rows(move rows))
+            w.rt.root { rt, move _owner => rt.render_effect(.Ids(s)) }
+            w.s = s
+        }
+        28 => {
+            let s = w.rt.store(with_rows(page(0)))
+            w.rt.root { rt, move _owner => rt.render_effect(.Len(s)) }
+            w.s = s
+        }
+        29 => {
+            let s = w.rt.store(groups(false))
+            w.rt.root { rt, move _owner => rt.effect(.Tree(s)) }
+            w.s = s
+        }
+        _ => {}
+    }
+    w.rt.flush()
+    w
+}
+
+priv fn page(round: u64) -> Vec<plasma.Data<SV>> {
+    let rows: Vec<plasma.Data<SV>> = []
+    for i in 0..LIST { rows.push(.Tree([.Leaf(.Num((round * LIST + i).to_i64())), .Leaf(.Text("row ${i}"))])) }
+    rows
+}
+
+priv fn run_stores(mut w: Stores) {
+    match w.id {
+        18 => {
+            let s = w.rt.store(table())
+            w.rt.root { rt, move owner =>
+                let rows = rt.store_at(s, 0)
+                for i in 0..ROWS { rt.render_effect(.LabelLen(rt.store_at(rows, i))) }
+                rt.flush()
+                rt.dispose(owner)
+            }
+            w.rt.store_free(s)
+        }
+        19 => {
+            w.round += 1
+            let k = w.round
+            let rows = w.rt.store_at(w.s, 0)
+            let i: u64 = 0
+            while i < ROWS {
+                w.rt.store_set(w.rt.store_at(rows, i), 1, .Text("row ${i} v${k}"))
+                i += 10
+            }
+            w.rt.flush()
+        }
+        20 => {
+            w.round += 1
+            w.rt.set(w.sel, .Num(((w.round * 7) % ROWS).to_i64()))
+            w.rt.flush()
+        }
+        23 => {
+            for frame in 1..6u64 {
+                w.rt.reconcile(w.rt.store_at(w.s, 0), .Keyed(db_data(LIST, frame)), 0)
+                w.rt.flush()
+            }
+        }
+        24 => {
+            let next = reversed(w.cur)
+            w.rt.reconcile(w.s, tree_data(next), 0)
+            w.cur = move next
+            w.rt.flush()
+        }
+        25 => {
+            let i = w.order.len() - 1
+            while i > 0 {
+                let r = next_random(mut w.rng)
+                let j = (r * (i + 1).to_f64()).floor().to_u64()
+                let t = w.order[i]
+                w.order[i] = w.order[j]
+                w.order[j] = t
+                i -= 1
+            }
+            let rows: Vec<plasma.Data<SV>> = []
+            for k in 0..w.order.len() { rows.push(labelled(w.order[k])) }
+            w.rt.reconcile(w.rt.store_at(w.s, 0), .Keyed(move rows), 0)
+            w.rt.flush()
+        }
+        26 => {
+            let s = w.rt.store(with_rows([]))
+            w.rt.root { rt, move owner =>
+                rt.render_effect(.Len(s))
+                let rows = rt.store_at(s, 0)
+                for i in 0..LIST { rt.store_push(rows, labelled(i)) }
+                rt.flush()
+                rt.dispose(owner)
+            }
+            w.rt.store_free(s)
+        }
+        27 => {
+            let all: Vec<plasma.Data<SV>> = []
+            for i in 0..2 * LIST { all.push(labelled(i)) }
+            let s = w.rt.store(with_rows(move all))
+            w.rt.root { rt, move owner =>
+                rt.render_effect(.Len(s))
+                rt.flush()
+                let rows = rt.store_at(s, 0)
+                let i = (2 * LIST - 2).to_i64()
+                while i >= 0 {
+                    rt.store_remove(rows, i.to_u64())
+                    i -= 2
+                }
+                rt.flush()
+                let sum: i64 = 0
+                let n = rt.store_len(rows)
+                for k in 0..n { sum += sv_num(rt.store_get(rt.store_at(rows, k), 0)) }
+                rt.state.last = sum
+                rt.dispose(owner)
+            }
+            w.rt.store_free(s)
+        }
+        28 => {
+            w.round += 1
+            w.rt.reconcile(w.rt.store_at(w.s, 0), .Keyed(page(w.round)), 0)
+            w.rt.flush()
+        }
+        29 => {
+            w.drop = !w.drop
+            w.rt.reconcile(w.s, groups(w.drop), 0)
+            w.rt.flush()
+        }
+        _ => {}
+    }
+}
+
+priv fn stores_checksum(mut w: Stores) -> f64 {
+    match w.id {
+        19 | 20 | 26 => w.rt.state.applied.to_f64(),
+        23 => w.rt.state.sink.to_f64(),
+        24 | 25 | 29 => w.rt.state.last.to_f64(),
+        27 => (w.rt.state.last + w.rt.state.applied).to_f64(),
+        28 => {
+            let rows = w.rt.store_at(w.s, 0)
+            sv_num(w.rt.store_get(w.rt.store_at(rows, 0), 0)).to_f64()
+        }
+        _ => 0.0,
+    }
+}

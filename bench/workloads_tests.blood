@@ -53,3 +53,23 @@ test "workload 17 matches Solid's checksum" { assert checksum_after_three(17) ==
 test "workload 21 (async:transition) matches Solid's checksum" { assert checksum_after_three(21) == 4000.0 }
 
 test "workload 22 (optimistic:churn) matches Solid's checksum" { assert checksum_after_three(22) == 4000.0 }
+
+test "workload 18 (store:create10k) matches Solid's checksum" { assert checksum_after_three(18) == 0.0 }
+
+test "workload 19 (store:update10k) matches Solid's checksum" { assert checksum_after_three(19) == 13000.0 }
+
+test "workload 20 (store:select) matches Solid's checksum" { assert checksum_after_three(20) == 10006.0 }
+
+test "workload 23 (store:dbmon) matches Solid's checksum" { assert checksum_after_three(23) == 937643.0 }
+
+test "workload 24 (store:treeReverse) matches Solid's checksum" { assert checksum_after_three(24) == 3924845781.0 }
+
+test "workload 25 (store:shuffle1k) matches Solid's checksum" { assert checksum_after_three(25) == 1264505308.0 }
+
+test "workload 26 (store:push1k) matches Solid's checksum" { assert checksum_after_three(26) == 6.0 }
+
+test "workload 27 (store:remove1k) matches Solid's checksum" { assert checksum_after_three(27) == 1000006.0 }
+
+test "workload 28 (store:page1k) matches Solid's checksum" { assert checksum_after_three(28) == 3000.0 }
+
+test "workload 29 (store:manyLists) matches Solid's checksum" { assert checksum_after_three(29) == 1681438184.0 }

@@ -303,6 +303,7 @@ pub enum Bench {
     Mux(Mux)
     Transition(Transition)
     Churn(Churn)
+    Stores(Stores)
 }
 
 priv fn fresh() -> plasma.Runtime<Calc, i64, State> { plasma.Runtime.new<Calc, i64, State>(State { lists: [], effects: 0 }) }
@@ -318,6 +319,7 @@ pub fn build(id: u64) -> Bench {
     if id == 14 { return .Mux(build_mux()) }
     if id == 21 { return .Transition(build_transition()) }
     if id == 22 { return .Churn(build_churn()) }
+    if id >= 18 && id != 21 { return .Stores(build_stores(id)) }
     let rt = fresh()
     let w = plain(id, move rt)
     match id {
@@ -479,6 +481,10 @@ pub fn Bench.run_n(move b: Bench, n: u64) -> Bench {
             for _ in 0..n { run_churn(mut w) }
             .Churn(move w)
         }
+        .Stores(w) => {
+            for _ in 0..n { run_stores(mut w) }
+            .Stores(move w)
+        }
     }
 }
 
@@ -586,6 +592,7 @@ pub fn Bench.checksum(move b: Bench) -> (f64, Bench) {
         .Mux(m) => (m.rt.state.effects.to_f64(), .Mux(move m)),
         .Transition(w) => (w.rt.state.effects.to_f64(), .Transition(move w)),
         .Churn(w) => (w.rt.state.effects.to_f64(), .Churn(move w)),
+        .Stores(w) => (stores_checksum(mut w), .Stores(move w)),
     }
 }
 
@@ -593,11 +600,11 @@ pub fn Bench.checksum(move b: Bench) -> (f64, Bench) {
 
 /// One past the highest workload index Plasma has.
 @export("bench_count")
-pub fn bench_count() -> u32 { 23 }
+pub fn bench_count() -> u32 { 30 }
 
 /// Whether Plasma has workload `index` yet (1) or not (0).
 @export("bench_has")
-pub fn bench_has(index: u32) -> u32 { if index < 18 || index == 21 || index == 22 { 1 } else { 0 } }
+pub fn bench_has(index: u32) -> u32 { if index < 30 { 1 } else { 0 } }
 
 /// Build workload `index`; answers the handle the other exports take.
 @export("bench_setup")
