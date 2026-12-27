@@ -329,6 +329,39 @@ h.resumed("p0")
 h.raw("</body></html>")
 ```
 
+### Several boundaries, nested, and `<Reveal>`
+
+A page can have any number of boundaries, each streaming out of order as its data comes, and a boundary's content can hold boundaries of its own. Solid's `<Reveal>` sets the order in which a group of them shows. `plasma.web.Reveal` (`web/reveal.blood`) follows the rules of Solid's server:
+
+- **Sequential** (Solid's default): in the group's order. Content that comes early is held until the boundaries before it have shown. With **collapsed**, only the next boundary's fallback shows. The others are written hidden, and each shows when its turn comes.
+- **Together**: all at once, when every boundary has its data.
+- **Natural**: each as its data comes.
+
+A `<Reveal>` directly inside another is one member of it, held until its parent gets to it. A boundary inside a boundary's content belongs to no group outside it, as in Solid. A boundary whose data is in by the time it is written is written whole.
+
+```
+let r = plasma.web.Reveal.new()
+let g = r.group(plasma.web.NO_GROUP, .Sequential, true)   // its order, and collapsed
+let a = r.member(g, "a")
+if a.collapsed { h.pending_collapsed_begin("a") } else { h.pending_begin("a") }
+h.raw("<i>loading a</i>")
+if a.collapsed { h.pending_collapsed_end("a") } else { h.pending_end("a") }
+// ...the group's other members, then:
+r.close(g)
+// ...when a's data comes: its content, held, then what the group shows now.
+h.fill_begin("a")
+a_view(mut h, data)
+h.fill_end()
+// the payload, then:
+let _ = r.resolved("a")
+h.reveal_steps(r.take_steps(), mut scripts)
+```
+
+A boundary in no group is put in with `h.fill_show(id, mut scripts)`. `scripts`, a `plasma.web.StreamScripts`, records which of the page's scripts it has sent. A boundary written inside another's content is marked with `scripts.nested()`. Its content can come while its place is still in a held template, and the page then waits to put it in, as Solid's does.
+
+- **Checked against Solid 2** (`bench/web/stream/check.mjs`). 14 pages of groups and nested boundaries are each streamed by both servers to headless Chrome, with their data coming in every order (138 runs). After the shell and after each piece of data, the page shows the same on both. Breaking any of eleven rules fails the check. Among them: a group held by its parent, the hidden fallbacks, and content waiting for its place.
+- **Scripts.** A page gets only the scripts it uses: 500 bytes (198 brotli) for boundaries alone, and 1,222 (355) with nested boundaries and hidden fallbacks. Solid's page carries all ten of its functions, 1,611 bytes (592), whatever it uses.
+
 ### What it costs, measured
 
 On Solid's hackernews example, with both servers taking 100 ms to get a page's data (`node browser.mjs --latency 100`, and `--swap` for out of order; warm loads, medians of 20). The story page has 1,406 comments:
@@ -353,6 +386,7 @@ blood check
 blood test --engine vm --timeout 600   # without Clang; native needs Clang 16+
 node tools/tpl.mjs --check --all       # the generated templates are current
 node tools/json.mjs --check --all      # and the generated readers and writers
+node bench/web/stream/check.mjs        # streamed groups and nested boundaries against Solid's (build below)
 
 # The async oracle: build the interpreter, then compare 2000 random programs.
 blood build oracle.main --release -o /tmp/oracle

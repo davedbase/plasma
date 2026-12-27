@@ -14,4 +14,5 @@ bench/web/dom/solid/dist/
 bench/web/features/solid/dist/
 bench/web/todomvc/solid/dist/
 bench/web/hydrate/out/
+bench/web/stream/out/
 bench/hackernews/solid/dist/

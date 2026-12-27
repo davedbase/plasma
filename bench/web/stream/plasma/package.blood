@@ -1,0 +1,12 @@
+/// The streaming scenarios' server on Plasma, as Wasm exports for ../plasma.mjs.
+Package {
+    name: "bench-stream"
+    src: "."
+    entry: "bench.stream.root"
+    deps: [
+        Dep { name: "plasma-web", source: .Path { path: "../../../../web" } },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["st_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

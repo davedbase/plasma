@@ -117,3 +117,14 @@ node tools/tpl.mjs bench/web/templates/plasma/cases.tpl
 blood build bench.templates.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/templates.wasm
 node bench/web/templates/check.mjs
 ```
+
+## Streaming (`stream/`)
+
+Several loading boundaries in one page, nested ones, and `<Reveal>` groups, streamed by Solid 2's `renderToStream` and by Plasma (`web/stream.blood`, `web/reveal.blood`; see the top README's "Streaming"). `stream/scenarios.mjs` writes each page as a spec that both sides read. `S(...)`, `SC(...)`, `T(...)` and `N(...)` are groups: sequential, sequential and collapsed, together and natural. A letter is a boundary whose content waits for that letter's data, and `b[...]` is what b's content holds. Solid's side compiles every page's JSX once, with Solid's compiler. Plasma's (`stream/plasma/app.blood`) writes the page from the spec and is told of each piece of data as it comes.
+
+`check.mjs` streams each page from both servers to headless Chrome, with the data coming one piece at a time in every order. After the shell and after each piece, it compares what the page shows: the DOM without templates, scripts, comments and attributes. It also counts what each server sent for each page's first order. Solid's pages carry hydration keys and data, which Plasma's bench page has none of, so only the scripts that put the parts in place compare like for like.
+
+```sh
+blood build bench.stream.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/stream.wasm
+node bench/web/stream/check.mjs           # --show prints every state, --bytes each page's sizes
+```

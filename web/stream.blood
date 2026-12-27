@@ -28,6 +28,20 @@ namespace plasma.web
 //   shell:  ...<template id="pl-ID" data-place></template>fallback<script src>
 //   later:  <script>$pr("ID")</script>content</div>...payload<script>$pd("ID")</script>
 //
+// A page can have any number of boundaries, and a boundary's content can
+// hold boundaries of its own (nested). Out of order, a group of them shows
+// in the order Solid's `<Reveal>` gives (web/reveal.blood): a member's
+// content comes held, a template with no swap after it, and
+// `reveal_steps` puts in what the group shows, when it does. A collapsed
+// group's members after the first write their fallbacks hidden, in the
+// marker's template, and `$pl` shows each when its turn comes:
+//
+//   shell:  ...<template id="pl-ID">fallback</template><!--pl-ID-->...
+//   later:  <template id="ID">content</template>payload
+//   then:   <script>$pf("ID");$pf("ID2");$pl("ID3")</script>
+//
+// A page gets only the scripts it uses (`StreamScripts`).
+//
 // A boundary's id is letters, digits, `-` and `_`: it goes in an attribute,
 // a comment and a script as it is.
 
@@ -101,3 +115,97 @@ pub fn Html.resumed(mut h: Html, id: str) {
 // `$pd(id)`: the marker goes, the id is listed in `$pfd`, and `$pfh`, if
 // the client has set it, hears of it.
 priv const FILL: str = "function $$pd(k,t){(t=document.getElementById(\"pl-\"+k))&&t.remove();(self.$$pfd=self.$$pfd||[]).push(k);self.$$pfh&&self.$$pfh(k)}function $$pf(k,t,o,n){t=document.getElementById(k);o=document.getElementById(\"pl-\"+k);if(o){for(;o&&!(o.nodeType==8&&o.nodeValue==\"pl-\"+k);)n=o.nextSibling,o.remove(),o=n;o&&o.replaceWith(t.content)}t.remove();$$pd(k)}function $$pr(k,s,o,n){s=document.currentScript;o=document.getElementById(\"pl-\"+k);if(o)for(o=o.nextSibling;o&&o!=s;)n=o.nextSibling,o.remove(),o=n;s.remove()}"
+
+// A page with a boundary inside another's content (nested) defines `$pf`
+// again, once it has one: the boundary's content may come before its place
+// is in the page, while that is in a template still waiting to be shown (a
+// held group member's content, `$pi`). `$pf`, like `$pl`, then waits in
+// `$pq` until a later `$pf` has put that in. (It repeats `FILL`'s `$pf`,
+// which costs less compressed than a shorter wrapper of it.)
+priv const NEST: str = "function $$pi(k){return[...document.getElementsByTagName(\"template\")].some(t=>t.content.getElementById(\"pl-\"+k))}function $$pf(k,t,o,n){t=document.getElementById(k);o=document.getElementById(\"pl-\"+k);if(!o&&$$pi(k))return(self.$$pq=self.$$pq||[]).push([$$pf,k]);if(o){for(;o&&!(o.nodeType==8&&o.nodeValue==\"pl-\"+k);)n=o.nextSibling,o.remove(),o=n;o&&o.replaceWith(t.content)}t.remove();$$pd(k);if(n=self.$$pq)self.$$pq=0,n.forEach(x=>x[0](x[1]))}"
+
+// `$pl(id)`: a fallback written hidden (`pending_collapsed_begin`) shows,
+// once, before its end marker; `$pf` takes it away with the rest.
+priv const FALLBACK: str = "function $$pl(k,o,n){if(!(o=document.getElementById(\"pl-\"+k)))return self.$$pi&&$$pi(k)&&(self.$$pq=self.$$pq||[]).push([$$pl,k]);if(o.$$fl)return;for(n=o.nextSibling;n;n=n.nextSibling)if(n.nodeType==8&&n.nodeValue==\"pl-\"+k)return o.$$fl=1,n.parentNode.insertBefore(o.content.cloneNode(!0),n)}"
+
+// ----- groups (web/reveal.blood) -------------------------------------------------------
+
+/// Start a boundary's fallback, out of order, hidden: a group member whose
+/// `RevealSlot.collapsed` is set. It shows when its group gets to it.
+pub fn Html.pending_collapsed_begin(mut h: Html, id: str) {
+    h.out.push_str("<template id=\"pl-")
+    h.out.push_str(id)
+    h.out.push_str("\">")
+}
+
+/// End a hidden fallback.
+pub fn Html.pending_collapsed_end(mut h: Html, id: str) {
+    h.out.push_str("</template><!--pl-")
+    h.out.push_str(id)
+    h.out.push_str("-->")
+}
+
+/// What a streamed page needs of its scripts, and has defined so far.
+pub struct StreamScripts {
+    fill: bool
+    nested: bool
+    nest: bool
+    fallback: bool
+}
+
+pub fn StreamScripts.new() -> StreamScripts { StreamScripts { fill: false, nested: false, nest: false, fallback: false } }
+
+/// The page has written a boundary's fallback inside another's content
+/// (between `fill_begin` and `fill_end`).
+pub fn StreamScripts.nested(mut s: StreamScripts) { s.nested = true }
+
+priv fn Html.define(mut h: Html, mut s: StreamScripts) {
+    if !s.fill {
+        h.out.push_str(FILL)
+        s.fill = true
+    }
+    if s.nested && !s.nest {
+        h.out.push_str(NEST)
+        s.nest = true
+    }
+}
+
+/// Put boundary `id`'s content (`fill_begin`, `fill_end`) in its
+/// fallback's place, defining what the page needs of the scripts.
+pub fn Html.fill_show(mut h: Html, id: str, mut s: StreamScripts) {
+    h.out.push_str("<script>")
+    h.define(mut s)
+    h.out.push_str("$$pf(\"")
+    h.out.push_str(id)
+    h.out.push_str("\")</script>")
+}
+
+/// What a group shows now, in one script: each content held for it put
+/// in its place (its content and data written before, `fill_begin`,
+/// `fill_end`, without `fill_swap`), and each hidden fallback shown.
+pub fn Html.reveal_steps(mut h: Html, steps: [RevealStep], mut s: StreamScripts) {
+    if steps.len() == 0 { return }
+    h.out.push_str("<script>")
+    h.define(mut s)
+    for i in 0..steps.len() {
+        match steps[i] {
+            .Content(ids) => for k in 0..ids.len() {
+                h.out.push_str("$$pf(\"")
+                h.out.push_str(ids[k])
+                h.out.push_str("\");")
+            },
+            .Fallbacks(ids) => {
+                if !s.fallback {
+                    h.out.push_str(FALLBACK)
+                    s.fallback = true
+                }
+                for k in 0..ids.len() {
+                    h.out.push_str("$$pl(\"")
+                    h.out.push_str(ids[k])
+                    h.out.push_str("\");")
+                }
+            },
+        }
+    }
+    h.out.push_str("</script>")
+}
