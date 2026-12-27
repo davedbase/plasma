@@ -244,6 +244,14 @@ pub struct Runtime<K, V, S> {
     rev_of: Vec<u32>
     /// Loading boundaries re-armed in this flush (`arm`).
     armed: Vec<u32>
+    /// By node, for Solid's verdict readers (what reads `pending` or
+    /// `latest`): its generation + 1, shifted by 2, or 0 (grown on demand).
+    /// Bit 1: a probe (it read `pending`); bit 2: provisional in this flush
+    /// (it read a value this flush staged, listed in `provisional`).
+    verdict: Vec<u64>
+    provisional: Vec<u32>
+    /// Verdict readers' effects to apply ahead of the frame (`seam_verdict`).
+    ahead: Vec<u32>
     /// Async flushes so far, and how many boundary fallbacks are made (at
     /// most; while any is, effect runs behind one are held: `apply_held`).
     flush_no: u64
@@ -265,7 +273,7 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
         txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], armed: [], flush_no: 0, fb_live: 0, errs: [], uncaught: [], stats: Stats {}, state,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], armed: [], verdict: [], provisional: [], ahead: [], flush_no: 0, fb_live: 0, errs: [], uncaught: [], stats: Stats {}, state,
     }
 }
 
@@ -353,7 +361,22 @@ pub fn plasma.Runtime.render_effect<K: plasma.App<V, S> + std.Storable, V: std.E
     let i = rt.alloc(COMPUTED | EFFECT | RENDER, .Some(move kind), std.Default.default<V>())
     let id = rt.id_of(i)
     rt.recompute(i)
-    if rt.index(id) != NIL { rt.apply_effect(i, false) }
+    if rt.index(id) != NIL {
+        // Its first run goes in now, as Solid's: with the value it computed,
+        // which a flush has staged. It is never held.
+        if rt.async_on() { rt.commit_first(i) }
+        rt.apply_effect(i, false)
+    }
+}
+
+@cold
+priv fn plasma.Runtime.commit_first<K, V: std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    if rt.nodes[x].flags & (STAGED | HELD) != STAGED || x >= rt.staged.len() { return }
+    let v = std.mem.replace(mut rt.staged[x], .None)
+    let .Some(value) = move v else { return }
+    rt.values[x] = move value
+    rt.nodes[x].flags &= ~(STAGED | UNINIT)
 }
 
 /// A user effect: computed now, applied at the next flush and after each
@@ -713,6 +736,7 @@ priv fn plasma.Runtime.insert_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: 
 /// flush. A reader whose last run did not read the flight re-runs instead.
 priv fn plasma.Runtime.notify_pending<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
     let n = rt.nodes[i.to_u64()]
+    let verdicts = rt.verdict.len() != 0
     let l = n.subs_head
     while l != NIL {
         let link = rt.links[l.to_u64()]
@@ -727,6 +751,13 @@ priv fn plasma.Runtime.notify_pending<K, V, S>(mut rt: plasma.Runtime<K, V, S>, 
         }
         if sf & PENDING != 0 {
             if sf & HELD != 0 && rt.flushing { rt.join(rt.tx_of[sx]) }
+            continue
+        }
+        if verdicts && rt.is_verdict(sub) {
+            // A verdict reader re-runs, its answer flipped, and holds the
+            // flush as a reader that waits does.
+            rt.heap_insert(sub)
+            rt.join(if sf & HELD != 0 { rt.tx_of[sx] } else { NIL })
             continue
         }
         rt.nodes[sx].flags |= PENDING
@@ -1156,6 +1187,139 @@ pub fn plasma.Runtime.answer<K: plasma.App<V, S> + std.Storable, V: std.Eq + std
     rt.insert_subs(i)
 }
 
+/// Solid's `isPending` over one node, tracked: whether its value waits on a
+/// change in flight (a write held with a transaction, or a new question of
+/// an async memo it derives from), while the value before it shows. A node
+/// with no value yet is loading, not pending: read like `get`. The reader
+/// is a verdict reader: it shows ahead of a held transaction, served the
+/// values on screen, and re-runs when the answer flips.
+pub fn plasma.Runtime.pending<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> bool {
+    if !rt.async_on() {
+        let _ = rt.get(id)
+        return false
+    }
+    let r = rt.observer
+    if r != NIL { rt.mark_verdict(r, true) }
+    let i = rt.prepare_read(id)
+    let f = rt.nodes[i.to_u64()].flags
+    if f & ERRORED != 0 || !rt.has_value(i) {
+        let _ = rt.read_slow(i)
+        return false
+    }
+    if r != NIL && f & (STAGED | ASYNC) == STAGED { rt.mark_provisional(r) }
+    // A value staged in this flush is not pending yet: if the flush is
+    // held, the reader runs again past it.
+    f & PENDING != 0 || f & (HELD | UNINIT) == HELD
+}
+
+/// Solid's `latest` over one node, tracked: its newest value, staged in a
+/// held transaction or not, where `get` serves an effect the one on screen.
+/// The answer of a question in flight is not in yet: until it is, its last.
+/// The reader is a verdict reader, as with `pending`.
+pub fn plasma.Runtime.latest<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> V {
+    if !rt.async_on() { return rt.get(id) }
+    let r = rt.observer
+    if r != NIL { rt.mark_verdict(r, false) }
+    let i = rt.prepare_read(id)
+    let f = rt.nodes[i.to_u64()].flags
+    if f & ERRORED != 0 || !rt.has_value(i) { return rt.read_slow(i) }
+    // A value this flush staged (not an answer) may yet be held: the
+    // reader runs again past the seam if it is.
+    if r != NIL && f & (STAGED | ASYNC) == STAGED { rt.mark_provisional(r) }
+    rt.visible(i)
+}
+
+// Whether `i` has a value: committed, or one its creation staged (not a
+// question in flight).
+priv fn plasma.Runtime.has_value<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    if f & UNINIT == 0 { return true }
+    f & (PENDING | STAGED) == STAGED && x < rt.staged.len() && rt.staged[x] is .Some(_)
+}
+
+@inline(always)
+priv fn plasma.Runtime.is_verdict<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    let x = i.to_u64()
+    x < rt.verdict.len() && rt.verdict[x] >> 2 == rt.nodes[x].generation.to_u64() + 1
+}
+
+priv fn plasma.Runtime.is_probe<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    rt.is_verdict(i) && rt.verdict[i.to_u64()] & 1 != 0
+}
+
+priv fn plasma.Runtime.mark_verdict<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, probe: bool) {
+    let x = i.to_u64()
+    while rt.verdict.len() <= x { rt.verdict.push(0) }
+    let tag = rt.nodes[x].generation.to_u64() + 1
+    if rt.verdict[x] >> 2 != tag { rt.verdict[x] = tag << 2 }
+    if probe { rt.verdict[x] |= 1 }
+}
+
+priv fn plasma.Runtime.mark_provisional<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    if rt.verdict[x] & 2 == 0 {
+        rt.verdict[x] |= 2
+        rt.provisional.push(i)
+    }
+}
+
+@cold
+priv fn plasma.Runtime.rerun_probes<K, V, S>(mut rt: plasma.Runtime<K, V, S>, n: u32) {
+    let l = rt.nodes[n.to_u64()].subs_head
+    while l != NIL {
+        let sub = rt.links[l.to_u64()].sub
+        if rt.is_probe(sub) && rt.nodes[sub.to_u64()].flags & (FREE | DISPOSED) == 0 { rt.heap_insert(sub) }
+        l = rt.links[l.to_u64()].next_sub
+    }
+}
+
+// `r` read verdict reader `i`'s new value: it is one too, of the same kind.
+priv fn plasma.Runtime.inherit_verdict<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32, i: u32) {
+    let bits = rt.verdict[i.to_u64()]
+    rt.mark_verdict(r, bits & 1 != 0)
+    if bits & 2 != 0 { rt.mark_provisional(r) }
+}
+
+priv fn plasma.Runtime.clear_provisional<K, V, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let list = std.mem.take(mut rt.provisional)
+    for k in 0..list.len() {
+        let x = list[k].to_u64()
+        if x < rt.verdict.len() { rt.verdict[x] &= ~2 }
+    }
+    list.clear()
+    rt.provisional = move list
+}
+
+// A verdict reader's run at the seam of a flush with a transaction: it
+// shows ahead of what the flush holds or lands. A probe, or a run that read
+// a value this flush staged, is redone next round, outside it (the flush
+// parks or lands here, so its answer flips); any other goes in now.
+@cold
+priv fn plasma.Runtime.seam_verdict<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, n: u32) {
+    let x = n.to_u64()
+    if rt.nodes[x].flags & HELD != 0 {
+        rt.nodes[x].flags &= ~HELD
+        rt.tx_of[x] = NIL
+    }
+    if rt.verdict[x] & 3 != 0 {
+        rt.staged[x] = .None
+        rt.nodes[x].flags &= ~(STAGED | QUEUED)
+        rt.heap_insert(n)
+        return
+    }
+    rt.commit_node(n)
+    if rt.nodes[x].flags & (EFFECT | QUEUED) == EFFECT | QUEUED { rt.ahead.push(n) }
+}
+
+@cold
+priv fn plasma.Runtime.apply_ahead<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let list = std.mem.take(mut rt.ahead)
+    for k in 0..list.len() { rt.apply_effect(list[k], true) }
+    list.clear()
+    rt.ahead = move list
+}
+
 /// Whether the node is waiting for an answer, or on something that is.
 pub fn plasma.Runtime.is_pending<K, V, S>(rt: plasma.Runtime<K, V, S>, id: Id) -> bool {
     let n = rt.nodes[id.index.to_u64()]
@@ -1301,6 +1465,9 @@ priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq 
         return
     }
     if first || f & (UNEQUAL | UNINIT) != 0 || !rt.visible_eq(i, value) {
+        // A first value staged in a flush is not committed yet: until it is,
+        // the node has none (the flush may be held).
+        if first { rt.nodes[x].flags |= UNINIT }
         rt.stage(i, move value)
         rt.insert_subs(i)
     } else {
@@ -1335,6 +1502,7 @@ priv fn plasma.Runtime.read_slow<K, V: std.Clone, S>(mut rt: plasma.Runtime<K, V
     let f = rt.nodes[x].flags
     let r = rt.observer
     if f & ERRORED != 0 { return rt.read_errored(i) }
+    if rt.verdict.len() != 0 && r != NIL && (rt.is_verdict(r) || rt.is_verdict(i)) { return rt.read_verdict(i, r) }
     if f & HELD != 0 {
         if r == NIL { return rt.values[x].clone() }
         let t = rt.tx_of[x]
@@ -1351,6 +1519,32 @@ priv fn plasma.Runtime.read_slow<K, V: std.Clone, S>(mut rt: plasma.Runtime<K, V
         // The run stops tracking here, as Solid's throws at this read: what
         // it reads after links nothing (`recompute_async` restores the
         // observer).
+        rt.nodes[r.to_u64()].flags |= BLOCKED
+        rt.observer = NIL
+    }
+    rt.visible(i)
+}
+
+// `read_slow` for a verdict reader `r`, or of one (`i`): what reads a verdict
+// reader's new value is verdict work too. It shows ahead of a held
+// transaction: served the committed value of a held node (a value only its
+// creation has is the staged one) and of a question in flight, it re-runs
+// when the transaction lands or the answer comes.
+@cold
+priv fn plasma.Runtime.read_verdict<K, V: std.Clone, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, r: u32) -> V {
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    if rt.is_verdict(i) { rt.inherit_verdict(r, i) }
+    if f & HELD != 0 {
+        let t = rt.tx_of[x]
+        if rt.flush_tx != t {
+            rt.stale_reader(r, t)
+            return if f & UNINIT == 0 { rt.values[x].clone() } else { rt.visible(i) }
+        }
+        rt.join(t)
+    }
+    if f & PENDING != 0 {
+        if f & UNINIT == 0 { return rt.values[x].clone() }
         rt.nodes[r.to_u64()].flags |= BLOCKED
         rt.observer = NIL
     }
@@ -1442,12 +1636,17 @@ priv fn plasma.Runtime.commit_node<K: plasma.App<V, S> + std.Storable, V: std.Eq
 priv fn plasma.Runtime.seam<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
     let t = rt.flush_tx
     rt.flush_tx = NIL
+    let verdicts = t != NIL && rt.verdict.len() != 0
     let list = std.mem.take(mut rt.stage_list)
     for k in 0..list.len() {
         let n = list[k]
         let x = n.to_u64()
         let f = rt.nodes[x].flags
         if f & FREE != 0 || f & STAGED == 0 { continue }
+        if verdicts && f & PENDING == 0 && rt.is_verdict(n) {
+            rt.seam_verdict(n)
+            continue
+        }
         if f & HELD != 0 { continue }
         if t == NIL {
             rt.commit_node(n)
@@ -1482,6 +1681,9 @@ priv fn plasma.Runtime.seam<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
         trims.clear()
         rt.held_trims = move trims
     }
+    // Verdict readers' runs show ahead of what the flush holds or lands.
+    if !rt.ahead.is_empty() { rt.apply_ahead() }
+    if !rt.provisional.is_empty() { rt.clear_provisional() }
     // Landings: each transaction nothing waits on.
     for u in 0..rt.txs.len() {
         if rt.txs[u].live && !rt.tx_blocked(u.to_u32()) { rt.land(u.to_u32()) }
@@ -1582,6 +1784,7 @@ priv fn plasma.Runtime.release_deferred<K, V, S>(mut rt: plasma.Runtime<K, V, S>
 priv fn plasma.Runtime.tx_blocked<K, V, S>(rt: plasma.Runtime<K, V, S>, u: u32) -> bool {
     if rt.txs[u.to_u64()].open != 0 { return true }
     let ux = u.to_u64()
+    let verdicts = rt.verdict.len() != 0
     for k in 0..rt.txs[ux].nodes.len() {
         let n = rt.txs[ux].nodes[k]
         let f = rt.nodes[n.to_u64()].flags
@@ -1593,7 +1796,8 @@ priv fn plasma.Runtime.tx_blocked<K, V, S>(rt: plasma.Runtime<K, V, S>, u: u32) 
         let l = rt.nodes[n.to_u64()].subs_head
         while l != NIL {
             let s = rt.links[l.to_u64()].sub
-            if rt.nodes[s.to_u64()].flags & (RENDER | PENDING) == RENDER | PENDING && (rt.bounds.len() == 0 || !rt.behind_fallback(s)) { return true }
+            let waits = rt.nodes[s.to_u64()].flags & (RENDER | PENDING) == RENDER | PENDING || (verdicts && rt.is_verdict(s))
+            if waits && (rt.bounds.len() == 0 || !rt.behind_fallback(s)) { return true }
             l = rt.links[l.to_u64()].next_sub
         }
     }
@@ -1622,14 +1826,26 @@ priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
         }
     }
     let nodes = std.mem.take(mut rt.txs[ux].nodes)
+    let verdicts = rt.verdict.len() != 0
     for k in 0..nodes.len() {
         let n = nodes[k]
         let x = n.to_u64()
         if rt.nodes[x].flags & FREE != 0 || rt.tx_of[x] != u { continue }
+        if verdicts {
+            // A verdict reader held as it waited, ready now: as at the seam.
+            if rt.nodes[x].flags & (PENDING | STAGED) == STAGED && rt.is_verdict(n) {
+                rt.seam_verdict(n)
+                continue
+            }
+            // A held change (not a first value) was pending to its probes,
+            // whose answer flips.
+            if rt.nodes[x].flags & UNINIT == 0 { rt.rerun_probes(n) }
+        }
         rt.tx_of[x] = NIL
         rt.nodes[x].flags &= ~HELD
         rt.commit_node(n)
     }
+    if !rt.ahead.is_empty() { rt.apply_ahead() }
     // The held runs follow this flush's own; when a reader re-derives next
     // round they wait for it, ahead of that round's own runs.
     if !rt.txs[ux].writes.is_empty() || !rt.txs[ux].overrides.is_empty() { rt.land_actions(u) }
