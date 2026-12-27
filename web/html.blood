@@ -8,11 +8,22 @@ namespace plasma.web
 /// HTML being written.
 pub struct Html {
     pub out: std.text.Builder
+    /// `json_str`'s scratch: where a string's escapes go.
+    marks: Vec<u32> = []
 }
 
 /// An empty buffer with room for `capacity` bytes.
 pub fn Html.new(capacity: u64) -> Html {
-    Html { out: std.text.Builder.with_capacity(capacity) }
+    Html { out: std.text.Builder.with_capacity(capacity), marks: [] }
+}
+
+/// Writing on at the end of `out`.
+pub fn Html.over(move out: std.text.Builder) -> Html { Html { out, marks: [] } }
+
+/// What was written, and everything before it.
+pub fn Html.into_out(move h: Html) -> std.text.Builder {
+    let Html { out, .. } = move h
+    out
 }
 
 /// How many bytes so far.
@@ -36,7 +47,39 @@ pub fn Html.raw(mut h: Html, s: str) {
 /// A number as text.
 @inline(always)
 pub fn Html.int(mut h: Html, n: i64) {
-    h.out.push_i64(n)
+    plasma.web.push_i64(mut h.out, n)
+}
+
+/// `n` in decimal. std's formatter does every width and base, and is 6 KB
+/// of a client's Wasm; this is the one case pages write.
+pub fn plasma.web.push_u64(mut b: std.text.Builder, n: u64) {
+    if n < 10 {
+        b.push_byte(48 + n.to_u8())
+        return
+    }
+    // Last digit first, by the constant 10 (a multiply, not a divide).
+    let d: [u8; 20] = [0; 20]
+    let k: u64 = 20
+    let x = n
+    while x != 0 {
+        k -= 1
+        d[k] = 48 + (x % 10).to_u8()
+        x /= 10
+    }
+    while k < 20 {
+        b.push_byte(d[k])
+        k += 1
+    }
+}
+
+pub fn plasma.web.push_i64(mut b: std.text.Builder, n: i64) {
+    if n < 0 {
+        b.push_byte(45)
+        // -(n + 1) + 1: the most negative value has no positive i64.
+        plasma.web.push_u64(mut b, (0 - (n + 1)).to_u64() + 1)
+    } else {
+        plasma.web.push_u64(mut b, n.to_u64())
+    }
 }
 
 /// Text content, escaped.

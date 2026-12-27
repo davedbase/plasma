@@ -29,3 +29,19 @@ test "numbers and raw markup go in as they are" {
     h.raw("</td>")
     assert h.finish() == "<td>-42</td>"
 }
+
+test "numbers in decimal" {
+    let b = std.text.Builder.new()
+    plasma.web.push_u64(mut b, 0)
+    b.push_str(" ")
+    plasma.web.push_u64(mut b, 9)
+    b.push_str(" ")
+    plasma.web.push_u64(mut b, 10)
+    b.push_str(" ")
+    plasma.web.push_u64(mut b, 18446744073709551615)
+    b.push_str(" ")
+    plasma.web.push_i64(mut b, -9223372036854775807 - 1)
+    b.push_str(" ")
+    plasma.web.push_i64(mut b, -42)
+    assert b.finish() == "0 9 10 18446744073709551615 -9223372036854775808 -42"
+}

@@ -21,8 +21,11 @@ pub fn route(path: str) -> Route {
     let p = path[0..q]
     let query = if q < n { path[(q + 1)..n] } else { "" }
     if p == "/" || p == "" { return .Stories { kind: "top", page: page_of(query) } }
-    for k in 0..5u64 {
-        if p == "/${FEEDS[k]}" { return .Stories { kind: FEEDS[k], page: page_of(query) } }
+    if std.text.len(p) > 1 {
+        let name = p[1..std.text.len(p)]
+        for k in 0..5u64 {
+            if name == FEEDS[k] { return .Stories { kind: FEEDS[k], page: page_of(query) } }
+        }
     }
     if starts(p, "/stories/") { return .Story { id: p[9..std.text.len(p)].clone() } }
     if starts(p, "/users/") { return .User { id: p[7..std.text.len(p)].clone() } }
@@ -52,4 +55,28 @@ priv fn page_of(query: str) -> u64 {
         i += 1
     }
     1
+}
+
+/// The API path for a route's data (the example's server/hn.ts names): the
+/// key its data is cached and sent under. "" for no data.
+pub fn api(r: Route) -> str {
+    let b = std.text.Builder.with_capacity(32)
+    match r {
+        .Stories { kind, page } => {
+            b.push_str("/api/")
+            b.push_str(if kind == "top" { "news" } else if kind == "new" { "newest" } else if kind == "job" { "jobs" } else { kind })
+            b.push_str("?page=")
+            plasma.web.push_u64(mut b, page)
+        }
+        .Story { id } => {
+            b.push_str("/api/item/")
+            b.push_str(id)
+        }
+        .User { id } => {
+            b.push_str("/api/user/")
+            b.push_str(id)
+        }
+        .NotFound => {}
+    }
+    b.finish()
 }

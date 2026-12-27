@@ -1,0 +1,454 @@
+namespace plasma.web
+
+// Transfusion: hydration data, Plasma's counterpart of seroval (Solid's
+// serializer for what the server's render read). The
+// server writes the data a page was rendered from into the page, keyed
+// (Solid's `_$HY.r[key]`), and the client reads it back before it
+// hydrates, so its components start from the data the server's markup
+// shows, without fetching it again.
+//
+// Seroval writes JavaScript that rebuilds JS objects. Plasma's components
+// live in Wasm, so the payload is JSON that Wasm reads straight into the
+// app's types: no JS objects are made, and nothing in the page is run. Each
+// payload is its own inert script (`transfusion_begin`/`transfusion_end`), so a
+// streamed page can send one when its data is ready. Values are written
+// with `json_str`, `push_u64` and the like, and read with `Json`; an app
+// writes and reads its own types with those (as its derived encoders
+// would, at a tenth of the code). Blood values are not shared, so there
+// are no references to keep, as seroval keeps them for JS objects.
+//
+// The client's script gathers the payloads (`plasma-web.js`'s
+// `transfusion`) into one JSON object, `{"key": value, ...}`;
+// `Transfusion.read` indexes it, and `take` answers a reader at a key's value.
+
+// ----- writing --------------------------------------------------------------------
+
+/// Start the payload for `key`: an inert script, until `transfusion_end`.
+pub fn Html.transfusion_begin(mut h: Html, key: str) {
+    h.out.push_str("<script type=\"application/json\" data-transfusion=\"")
+    h.attr_value(key)
+    h.out.push_str("\">")
+}
+
+pub fn Html.transfusion_end(mut h: Html) {
+    h.out.push_str("</script>")
+}
+
+/// A JSON number.
+@inline(always)
+pub fn Html.json_u64(mut h: Html, n: u64) { plasma.web.push_u64(mut h.out, n) }
+
+@inline(always)
+pub fn Html.json_i64(mut h: Html, n: i64) { plasma.web.push_i64(mut h.out, n) }
+
+// The payload is in a script, whose text ends at `</script` (any case)
+// and turns odd at `<!--`: those are written `<\/script` and `\u003c!`.
+// Every other `<` is left as it is, so HTML in the data (a comment's
+// content) is the same bytes as in the page's markup, and the reader
+// takes it without unescaping.
+/// `s` as a JSON string, quoted.
+pub fn Html.json_str(mut h: Html, s: str) {
+    h.out.push_str("\"")
+    h.json_chars(s)
+    h.out.push_str("\"")
+}
+
+/// `s` as what is inside a JSON string's quotes, so a writer can put the
+/// quotes in with the punctuation around them. It is copied in whole, and
+/// the copy is searched 16 bytes at a time for what may need escaping;
+/// only a string that has some is written again from its first, escaped as
+/// it goes.
+pub fn Html.json_chars(mut h: Html, s: str) {
+    let base = h.out.len()
+    h.out.push_str(s)
+    let end = h.out.len()
+    let n = end - base
+    h.marks.clear()
+    let i = base
+    while i < end {
+        i = std.bytes.find_stop_nibble(h.out.view_of(), i, end, STOP_LO, STOP_HI)
+        if i == end { break }
+        let k = i - base
+        let b = std.text.byte(s, k)
+        if b != 60 || (k + 1 < n && (std.text.byte(s, k + 1) == 33 || ends_script(s, k + 1))) { h.marks.push(k.to_u32()) }
+        i += 1
+    }
+    if h.marks.len() != 0 {
+        let from = h.marks[0].to_u64()
+        h.out.truncate(base + from)
+        for m in 0..h.marks.len() {
+            let k = h.marks[m].to_u64()
+            if from < k { h.out.push_str_range(s, from, k - from) }
+            let b = std.text.byte(s, k)
+            from = k + 1
+            if b == 34 { h.out.push_str("\\\"") }
+            else if b == 92 { h.out.push_str("\\\\") }
+            else if b == 10 { h.out.push_str("\\n") }
+            else if b == 9 { h.out.push_str("\\t") }
+            else if b == 13 { h.out.push_str("\\r") }
+            else if b == 60 {
+                if std.text.byte(s, k + 1) == 33 {
+                    h.out.push_str("\\u003c")
+                } else {
+                    // `<` stays; the `/` after it is written escaped.
+                    h.out.push_str("<\\/")
+                    from = k + 2
+                }
+            }
+            else {
+                h.out.push_str(if b < 16 { "\\u000" } else { "\\u001" })
+                h.out.push_str(HEX[(b % 16).to_u64()])
+            }
+        }
+        if from < n { h.out.push_str_range(s, from, n - from) }
+    }
+}
+
+// What `json_str` stops at, as nibble classes (`lo[b & 15] & hi[b >> 4]`):
+// 1 the controls (0x00-0x1f), 2 `"` (0x22), 4 `<` (0x3c), 8 `\\` (0x5c).
+priv const STOP_LO: [u8; 16] = [1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 13, 1, 1, 1]
+priv const STOP_HI: [u8; 16] = [1, 1, 2, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// `/script` at `i` in `s`, in any case.
+priv fn ends_script(s: str, i: u64) -> bool {
+    if i + 7 > std.text.len(s) || std.text.byte(s, i) != 47 { return false }
+    let want = "script"
+    for k in 0..6u64 {
+        let b = std.text.byte(s, i + 1 + k)
+        let lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lower != std.text.byte(want, k) { return false }
+    }
+    true
+}
+
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+
+// ----- reading --------------------------------------------------------------------
+
+/// JSON being read; `bad` once anything did not parse (the reader then
+/// stops, and what it answers is not to be used).
+pub struct Json {
+    s: str
+    i: u64
+    n: u64
+    depth: u64
+    pub bad: bool
+}
+
+pub fn Json.new(move s: str) -> Json {
+    let n = std.text.len(s)
+    Json { s, i: 0, n, depth: 0, bad: false }
+}
+
+priv fn Json.fail(mut j: Json) {
+    j.bad = true
+    j.i = j.n
+}
+
+/// The next byte that is not white space (0 at the end), not taken.
+@inline
+pub fn Json.peek(mut j: Json) -> u8 {
+    while j.i < j.n {
+        let b = std.text.byte(j.s, j.i)
+        if b != 32 && b != 10 && b != 13 && b != 9 { return b }
+        j.i += 1
+    }
+    0
+}
+
+/// Take `b` if it is next.
+@inline
+pub fn Json.eat(mut j: Json, b: u8) -> bool {
+    if j.peek() == b {
+        j.i += 1
+        return true
+    }
+    false
+}
+
+/// `null`, taken if it is next.
+pub fn Json.null(mut j: Json) -> bool {
+    if j.peek() == 110 && j.i + 4 <= j.n {
+        j.i += 4
+        return true
+    }
+    false
+}
+
+/// Into an object: false for `{}` (or no object).
+pub fn Json.object(mut j: Json) -> bool {
+    if !j.eat(123) {
+        j.fail()
+        return false
+    }
+    j.depth += 1
+    if j.depth > 64 { j.fail() }
+    if j.eat(125) {
+        j.depth -= 1
+        return false
+    }
+    true
+}
+
+/// Into an array: false for `[]` (or no array).
+pub fn Json.array(mut j: Json) -> bool {
+    if !j.eat(91) {
+        j.fail()
+        return false
+    }
+    j.depth += 1
+    if j.depth > 64 { j.fail() }
+    if j.eat(93) {
+        j.depth -= 1
+        return false
+    }
+    true
+}
+
+/// After a member or an element: true if another follows, false at the
+/// end of its object (`close` 125) or array (93).
+pub fn Json.more(mut j: Json, close: u8) -> bool {
+    if j.eat(44) { return true }
+    if !j.eat(close) { j.fail() }
+    j.depth -= 1
+    false
+}
+
+/// A member's key, as its index in `keys` (`keys.len()` for one not
+/// there), and the colon after it.
+pub fn Json.key(mut j: Json, keys: [str]) -> u64 {
+    if !j.eat(34) {
+        j.fail()
+        return keys.len()
+    }
+    let a = j.i
+    while j.i < j.n && std.text.byte(j.s, j.i) != 34 {
+        if std.text.byte(j.s, j.i) == 92 { j.i += 1 }
+        j.i += 1
+    }
+    let len = j.i - a
+    j.i += 1
+    if !j.eat(58) { j.fail() }
+    for k in 0..keys.len() {
+        let want = keys[k]
+        if std.text.len(want) == len {
+            let same = true
+            for c in 0..len {
+                if std.text.byte(want, c) != std.text.byte(j.s, a + c) {
+                    same = false
+                    break
+                }
+            }
+            if same { return k }
+        }
+    }
+    keys.len()
+}
+
+/// An integer (a fraction or exponent is dropped); 0 for `null`.
+pub fn Json.int(mut j: Json) -> i64 {
+    if j.null() { return 0 }
+    let neg = j.eat(45)
+    let v: i64 = 0
+    let start = j.i
+    while j.i < j.n {
+        let b = std.text.byte(j.s, j.i)
+        if b < 48 || b > 57 { break }
+        v = v * 10 + (b - 48).to_i64()
+        j.i += 1
+    }
+    if j.i == start { j.fail() }
+    // A fraction or an exponent: not in the API's integers, read past.
+    while j.i < j.n {
+        let b = std.text.byte(j.s, j.i)
+        if (b < 48 || b > 57) && b != 46 && b != 101 && b != 69 && b != 43 && b != 45 { break }
+        j.i += 1
+    }
+    if neg { 0 - v } else { v }
+}
+
+pub fn Json.u64(mut j: Json) -> u64 {
+    let v = j.int()
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// A string; "" for `null`.
+pub fn Json.string(mut j: Json) -> str {
+    if j.null() { return "" }
+    if !j.eat(34) {
+        j.fail()
+        return ""
+    }
+    let a = j.i
+    while j.i < j.n {
+        let b = std.text.byte(j.s, j.i)
+        if b == 34 {
+            let v = j.s[a..j.i].clone()
+            j.i += 1
+            return v
+        }
+        if b == 92 { break }
+        j.i += 1
+    }
+    // Escapes: built up from the runs between them.
+    let out = std.text.Builder.with_capacity(j.i - a + 16)
+    let from = a
+    while j.i < j.n {
+        let b = std.text.byte(j.s, j.i)
+        if b == 34 {
+            out.push_str_range(j.s, from, j.i - from)
+            j.i += 1
+            return out.finish()
+        }
+        if b != 92 {
+            j.i += 1
+            continue
+        }
+        out.push_str_range(j.s, from, j.i - from)
+        if j.i + 1 >= j.n { break }
+        let e = std.text.byte(j.s, j.i + 1)
+        j.i += 2
+        if e == 117 {
+            let cp = j.hex4()
+            // A surrogate pair is one scalar.
+            if cp >= 0xD800 && cp < 0xDC00 && j.i + 6 <= j.n && std.text.byte(j.s, j.i) == 92 && std.text.byte(j.s, j.i + 1) == 117 {
+                j.i += 2
+                let lo = j.hex4()
+                if lo >= 0xDC00 && lo < 0xE000 {
+                    let _ = out.push_scalar(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00))
+                } else {
+                    let _ = out.push_scalar(cp)
+                    let _ = out.push_scalar(lo)
+                }
+            } else {
+                let _ = out.push_scalar(cp)
+            }
+        } else {
+            let c: u32 = if e == 110 { 10 } else if e == 116 { 9 } else if e == 114 { 13 } else if e == 98 { 8 } else if e == 102 { 12 } else { e.to_u32() }
+            let _ = out.push_scalar(c)
+        }
+        from = j.i
+    }
+    j.fail()
+    ""
+}
+
+priv fn Json.hex4(mut j: Json) -> u32 {
+    let v: u32 = 0
+    if j.i + 4 > j.n {
+        j.fail()
+        return 0
+    }
+    for k in 0..4u64 {
+        let b = std.text.byte(j.s, j.i + k)
+        let d: u32 = if b >= 48 && b <= 57 { (b - 48).to_u32() } else if b >= 97 && b <= 102 { (b - 87).to_u32() } else if b >= 65 && b <= 70 { (b - 55).to_u32() } else { 99 }
+        if d == 99 {
+            j.fail()
+            return 0
+        }
+        v = v * 16 + d
+    }
+    j.i += 4
+    v
+}
+
+/// Read past a value of any kind.
+pub fn Json.skip(mut j: Json) {
+    let b = j.peek()
+    if b == 34 {
+        // Past the string, without making it.
+        j.i += 1
+        while j.i < j.n {
+            let c = std.text.byte(j.s, j.i)
+            if c == 34 { break }
+            j.i += if c == 92 { 2 } else { 1 }
+        }
+        if j.i >= j.n { j.fail() } else { j.i += 1 }
+    } else if b == 123 {
+        if j.object() {
+            let more = true
+            while more {
+                let _ = j.key([])
+                j.skip()
+                more = j.more(125)
+            }
+        }
+    } else if b == 91 {
+        if j.array() {
+            let more = true
+            while more {
+                j.skip()
+                more = j.more(93)
+            }
+        }
+    } else if b == 116 || b == 110 {
+        j.i += 4
+    } else if b == 102 {
+        j.i += 5
+    } else {
+        let _ = j.int()
+    }
+}
+
+/// The end: nothing but white space after the value.
+pub fn Json.end(mut j: Json) -> bool {
+    !j.bad && j.peek() == 0 && j.i == j.n
+}
+
+
+// ----- the page's payloads ----------------------------------------------------------
+
+/// The page's payloads, by key: the JSON `plasma-web.js` gathered, and
+/// where each value is in it.
+pub struct Transfusion {
+    s: str
+    keys: Vec<str>
+    at: Vec<u64>
+    ends: Vec<u64>
+}
+
+/// Index the gathered payloads (`{"key": value, ...}`; "" for none). What
+/// does not parse is left out.
+pub fn Transfusion.read(move s: str) -> Transfusion {
+    let p = Transfusion { s: "", keys: [], at: [], ends: [] }
+    if std.text.len(s) == 0 { return p }
+    let j = Json.new(move s)
+    let more = j.object()
+    while more && !j.bad {
+        let k = j.string()
+        if !j.eat(58) { j.fail() }
+        let a = j.i
+        j.skip()
+        if !j.bad {
+            p.keys.push(move k)
+            p.at.push(a)
+            p.ends.push(j.i)
+        }
+        more = j.more(125)
+    }
+    let Json { s, .. } = move j
+    p.s = move s
+    p
+}
+
+/// A reader at `key`'s value, once (a second take answers none: the data
+/// is the components' from then on, as Solid's hydration takes each key
+/// once).
+pub fn Transfusion.take(mut p: Transfusion, key: str) -> Option<Json> {
+    let left: u64 = 0
+    let at = p.keys.len()
+    for k in 0..p.keys.len() {
+        if p.ends[k] != 0 {
+            left += 1
+            if at == p.keys.len() && p.keys[k] == key { at = k }
+        }
+    }
+    if at == p.keys.len() { return .None }
+    let a = p.at[at]
+    let e = p.ends[at]
+    p.ends[at] = 0
+    // The last one takes the text itself; others copy only their value.
+    if left == 1 { return .Some(Json { s: std.mem.take(mut p.s), i: a, n: e, depth: 0, bad: false }) }
+    .Some(Json { s: p.s[a..e].clone(), i: 0, n: e - a, depth: 0, bad: false })
+}

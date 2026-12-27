@@ -139,10 +139,14 @@ export function createHost(root) {
           nodes[ops[i + 1]].textContent = "";
           i += 2;
           break;
-        case HTML:
-          nodes[ops[i + 1]].innerHTML = str(ops[i + 2], ops[i + 3]);
+        case HTML: {
+          // New children: claims from it start at its first again.
+          const n = nodes[ops[i + 1]];
+          n.innerHTML = str(ops[i + 2], ops[i + 3]);
+          n.$$next = undefined;
           i += 4;
           break;
+        }
         case HANDLER: {
           const [key, dataKey] = events[ops[i + 2]];
           const n = nodes[ops[i + 1]];
@@ -178,4 +182,18 @@ export function createHost(root) {
     },
     nodes,
   };
+}
+
+/**
+ * The page's Transfusion payloads (web/transfusion.blood), gathered into
+ * one JSON object for Wasm, `{"key": value, ...}`, as UTF-16 text: each
+ * payload's script holds its value as the server wrote it, so nothing is
+ * parsed here.
+ */
+export function transfusion(root = document) {
+  const parts = [];
+  for (const s of root.querySelectorAll("script[data-transfusion]")) {
+    parts.push(JSON.stringify(s.dataset.transfusion) + ":" + s.text);
+  }
+  return parts.length ? "{" + parts.join(",") + "}" : "";
 }

@@ -112,7 +112,7 @@ try {
     // Each page as the browser parsed the server's markup.
     const dom = `[document.querySelector("header").outerHTML, document.querySelector(".page").outerHTML]`;
     const parsed = {};
-    for (const p of PAGES) {
+    for (const p of [...PAGES, "/new"]) {
       const r = await load(b, origin.plasma, p);
       if (r.writes) problems.push(`${p}: hydration wrote to the DOM (${r.writes} records)`);
       parsed[p] = await b.evaluate(dom);
@@ -123,6 +123,41 @@ try {
       if (h !== parsed[p][0]) problems.push(`${what}: the nav differs from the server's`);
       if ((await b.evaluate("location.pathname + location.search")) !== p) problems.push(`${what}: location is not ${p}`);
     };
+    // The same view, new data: the feed's parts redraw in place.
+    await load(b, origin.plasma, "/");
+    await b.evaluate(`(() => { window.__view = document.querySelector(".news-view"); })()`);
+    await b.evaluate(`__nav("/new", "header a[href='/new'][aria-current]", false)`);
+    await same("/new", "a feed to another");
+    if (!(await b.evaluate(`document.querySelector(".news-view") === __view`))) problems.push("a feed to another: the view was made again");
+    // Live after hydration: every row is claimed (Wasm holds its node),
+    // and the data came with the page.
+    const held = (sel) => `(() => { const held = new Set(__plasmaNodes); const all = [...document.querySelectorAll(${JSON.stringify(sel)})]; return [all.length, all.filter((n) => held.has(n)).length]; })()`;
+    const apiFetches = `performance.getEntriesByType("resource").filter((e) => e.name.includes("/api/")).map((e) => new URL(e.name).pathname)`;
+    for (const [p, sel] of [["/", "li.news-item"], ["/stories/30186326", "li.comment"], ["/stories/30186326", "ul.comment-children"]]) {
+      await load(b, origin.plasma, p);
+      const [all, claimed] = await b.evaluate(held(sel));
+      if (!all || claimed !== all) problems.push(`${p}: ${claimed} of ${all} ${sel} held by Wasm`);
+    }
+    // Back to the story within the cache's keeping: no fetch, the
+    // payload's data shows it. The rows that left are let go.
+    await b.evaluate(`__nav("/users/lxm", ".user-view", true)`);
+    const [left] = await b.evaluate(`[__plasmaNodes.filter((n) => n && n.matches?.("li.comment")).length]`);
+    if (left) problems.push(`left the story: ${left} comment rows still held`);
+    await b.evaluate(`history.back(), new Promise((ok) => setTimeout(ok, 500))`);
+    await same("/stories/30186326", "back to the story from its own page");
+    const fetched = await b.evaluate(apiFetches);
+    if (fetched.join() !== "/api/user/lxm") problems.push(`fetched ${JSON.stringify(fetched)}, want only the user's`);
+    const [all, claimed] = await b.evaluate(held("li.comment"));
+    if (claimed !== all) problems.push(`back to the story: ${claimed} of ${all} comment rows held`);
+    // A link preloads on hover; the click then takes that fetch.
+    await load(b, origin.plasma, "/stories/30186326");
+    await b.evaluate(`(() => { const a = document.querySelector('.meta a[href="/users/lxm"]'); a.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })); return new Promise((ok) => setTimeout(ok, 300)); })()`);
+    const pre = await b.evaluate(apiFetches);
+    await b.evaluate(`__nav("/users/lxm", ".user-view", false)`);
+    const post = await b.evaluate(apiFetches);
+    if (pre.join() !== "/api/user/lxm" || post.join() !== "/api/user/lxm") problems.push(`preload: fetched ${JSON.stringify(pre)} on hover, ${JSON.stringify(post)} after the click`);
+    await same("/users/lxm", "the user, preloaded");
+
     await load(b, origin.plasma, "/users/lxm");
     await b.evaluate(`__nav("/stories/30186326", ".item-view", true)`);
     await same("/stories/30186326", "the story, navigated to");

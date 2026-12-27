@@ -1,273 +1,11 @@
 namespace hn
 
-// A reader for the HN API's JSON: what its three shapes need and no more
-// (objects of known keys, strings, integers, arrays; anything else is
-// skipped). The general decoder (`std.json`, derived) would do, but it
-// is most of the client's code: this is a tenth of its size, and it reads
-// the 626 KB story with no tokens or tables in between.
-
-/// JSON being read; `bad` once anything did not parse (the reader then
-/// stops, and what it answers is not to be used).
-pub struct Json {
-    s: str
-    i: u64
-    n: u64
-    depth: u64
-    pub bad: bool
-}
-
-pub fn Json.new(move s: str) -> Json {
-    let n = std.text.len(s)
-    Json { s, i: 0, n, depth: 0, bad: false }
-}
-
-priv fn Json.fail(mut j: Json) {
-    j.bad = true
-    j.i = j.n
-}
-
-/// The next byte that is not white space (0 at the end), not taken.
-@inline
-priv fn Json.peek(mut j: Json) -> u8 {
-    while j.i < j.n {
-        let b = std.text.byte(j.s, j.i)
-        if b != 32 && b != 10 && b != 13 && b != 9 { return b }
-        j.i += 1
-    }
-    0
-}
-
-/// Take `b` if it is next.
-@inline
-priv fn Json.eat(mut j: Json, b: u8) -> bool {
-    if j.peek() == b {
-        j.i += 1
-        return true
-    }
-    false
-}
-
-/// `null`, taken if it is next.
-priv fn Json.null(mut j: Json) -> bool {
-    if j.peek() == 110 && j.i + 4 <= j.n {
-        j.i += 4
-        return true
-    }
-    false
-}
-
-/// Into an object: false for `{}` (or no object).
-pub fn Json.object(mut j: Json) -> bool {
-    if !j.eat(123) {
-        j.fail()
-        return false
-    }
-    j.depth += 1
-    if j.depth > 64 { j.fail() }
-    if j.eat(125) {
-        j.depth -= 1
-        return false
-    }
-    true
-}
-
-/// Into an array: false for `[]` (or no array).
-pub fn Json.array(mut j: Json) -> bool {
-    if !j.eat(91) {
-        j.fail()
-        return false
-    }
-    j.depth += 1
-    if j.depth > 64 { j.fail() }
-    if j.eat(93) {
-        j.depth -= 1
-        return false
-    }
-    true
-}
-
-/// After a member or an element: true if another follows, false at the
-/// end of its object (`close` 125) or array (93).
-pub fn Json.more(mut j: Json, close: u8) -> bool {
-    if j.eat(44) { return true }
-    if !j.eat(close) { j.fail() }
-    j.depth -= 1
-    false
-}
-
-/// A member's key, as its index in `keys` (`keys.len()` for one not
-/// there), and the colon after it.
-pub fn Json.key(mut j: Json, keys: [str]) -> u64 {
-    if !j.eat(34) {
-        j.fail()
-        return keys.len()
-    }
-    let a = j.i
-    while j.i < j.n && std.text.byte(j.s, j.i) != 34 {
-        if std.text.byte(j.s, j.i) == 92 { j.i += 1 }
-        j.i += 1
-    }
-    let len = j.i - a
-    j.i += 1
-    if !j.eat(58) { j.fail() }
-    for k in 0..keys.len() {
-        let want = keys[k]
-        if std.text.len(want) == len {
-            let same = true
-            for c in 0..len {
-                if std.text.byte(want, c) != std.text.byte(j.s, a + c) {
-                    same = false
-                    break
-                }
-            }
-            if same { return k }
-        }
-    }
-    keys.len()
-}
-
-/// An integer (a fraction or exponent is dropped); 0 for `null`.
-pub fn Json.int(mut j: Json) -> i64 {
-    if j.null() { return 0 }
-    let neg = j.eat(45)
-    let v: i64 = 0
-    let start = j.i
-    while j.i < j.n {
-        let b = std.text.byte(j.s, j.i)
-        if b < 48 || b > 57 { break }
-        v = v * 10 + (b - 48).to_i64()
-        j.i += 1
-    }
-    if j.i == start { j.fail() }
-    // A fraction or an exponent: not in the API's integers, read past.
-    while j.i < j.n {
-        let b = std.text.byte(j.s, j.i)
-        if (b < 48 || b > 57) && b != 46 && b != 101 && b != 69 && b != 43 && b != 45 { break }
-        j.i += 1
-    }
-    if neg { 0 - v } else { v }
-}
-
-pub fn Json.u64(mut j: Json) -> u64 {
-    let v = j.int()
-    if v < 0 { 0 } else { v.to_u64() }
-}
-
-/// A string; "" for `null`.
-pub fn Json.string(mut j: Json) -> str {
-    if j.null() { return "" }
-    if !j.eat(34) {
-        j.fail()
-        return ""
-    }
-    let a = j.i
-    while j.i < j.n {
-        let b = std.text.byte(j.s, j.i)
-        if b == 34 {
-            let v = j.s[a..j.i].clone()
-            j.i += 1
-            return v
-        }
-        if b == 92 { break }
-        j.i += 1
-    }
-    // Escapes: built up from the runs between them.
-    let out = std.text.Builder.with_capacity(j.i - a + 16)
-    let from = a
-    while j.i < j.n {
-        let b = std.text.byte(j.s, j.i)
-        if b == 34 {
-            out.push_str_range(j.s, from, j.i - from)
-            j.i += 1
-            return out.finish()
-        }
-        if b != 92 {
-            j.i += 1
-            continue
-        }
-        out.push_str_range(j.s, from, j.i - from)
-        if j.i + 1 >= j.n { break }
-        let e = std.text.byte(j.s, j.i + 1)
-        j.i += 2
-        if e == 117 {
-            let cp = j.hex4()
-            // A surrogate pair is one scalar.
-            if cp >= 0xD800 && cp < 0xDC00 && j.i + 6 <= j.n && std.text.byte(j.s, j.i) == 92 && std.text.byte(j.s, j.i + 1) == 117 {
-                j.i += 2
-                let lo = j.hex4()
-                if lo >= 0xDC00 && lo < 0xE000 {
-                    let _ = out.push_scalar(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00))
-                } else {
-                    let _ = out.push_scalar(cp)
-                    let _ = out.push_scalar(lo)
-                }
-            } else {
-                let _ = out.push_scalar(cp)
-            }
-        } else {
-            let c: u32 = if e == 110 { 10 } else if e == 116 { 9 } else if e == 114 { 13 } else if e == 98 { 8 } else if e == 102 { 12 } else { e.to_u32() }
-            let _ = out.push_scalar(c)
-        }
-        from = j.i
-    }
-    j.fail()
-    ""
-}
-
-priv fn Json.hex4(mut j: Json) -> u32 {
-    let v: u32 = 0
-    if j.i + 4 > j.n {
-        j.fail()
-        return 0
-    }
-    for k in 0..4u64 {
-        let b = std.text.byte(j.s, j.i + k)
-        let d: u32 = if b >= 48 && b <= 57 { (b - 48).to_u32() } else if b >= 97 && b <= 102 { (b - 87).to_u32() } else if b >= 65 && b <= 70 { (b - 55).to_u32() } else { 99 }
-        if d == 99 {
-            j.fail()
-            return 0
-        }
-        v = v * 16 + d
-    }
-    j.i += 4
-    v
-}
-
-/// Read past a value of any kind.
-pub fn Json.skip(mut j: Json) {
-    let b = j.peek()
-    if b == 34 {
-        let _ = j.string()
-    } else if b == 123 {
-        if j.object() {
-            let more = true
-            while more {
-                let _ = j.key([])
-                j.skip()
-                more = j.more(125)
-            }
-        }
-    } else if b == 91 {
-        if j.array() {
-            let more = true
-            while more {
-                j.skip()
-                more = j.more(93)
-            }
-        }
-    } else if b == 116 || b == 110 {
-        j.i += 4
-    } else if b == 102 {
-        j.i += 5
-    } else {
-        let _ = j.int()
-    }
-}
-
-/// The end: nothing but white space after the value.
-pub fn Json.end(mut j: Json) -> bool {
-    !j.bad && j.peek() == 0 && j.i == j.n
-}
+// The HN API's shapes in JSON: read with the web host's reader
+// (`plasma.web.Json`: objects of known keys, strings, integers, arrays;
+// anything else is skipped), and written for the page's hydration data.
+// The derived `std.json` decoders would do, but they are most of the
+// client's code: these are a tenth of their size, and read the 626 KB
+// story with no tokens or tables in between.
 
 // ----- the API's shapes -----------------------------------------------------------
 
@@ -275,7 +13,7 @@ priv const STORY_KEYS: [str; 11] = ["id", "title", "points", "user", "time", "ti
 priv const COMMENT_KEYS: [str; 7] = ["id", "level", "user", "time", "time_ago", "content", "comments"]
 priv const USER_KEYS: [str; 4] = ["id", "created", "karma", "about"]
 
-pub fn Json.story(mut j: Json) -> hn.Story {
+pub fn hn.json_story(mut j: plasma.web.Json) -> hn.Story {
     let s = hn.Story { id: 0, title: "", time_ago: "", kind: "" }
     let more = j.object()
     while more {
@@ -290,25 +28,25 @@ pub fn Json.story(mut j: Json) -> hn.Story {
         else if k == 7 { s.kind = j.string() }
         else if k == 8 { s.url = j.string() }
         else if k == 9 { s.domain = j.string() }
-        else if k == 10 { s.comments = j.comments() }
+        else if k == 10 { s.comments = hn.json_comments(mut j) }
         else { j.skip() }
         more = j.more(125)
     }
     s
 }
 
-pub fn Json.comments(mut j: Json) -> Vec<hn.Comment> {
+pub fn hn.json_comments(mut j: plasma.web.Json) -> Vec<hn.Comment> {
     let out: Vec<hn.Comment> = []
     if j.null() { return out }
     let more = j.array()
     while more {
-        out.push(j.comment())
+        out.push(hn.json_comment(mut j))
         more = j.more(93)
     }
     out
 }
 
-pub fn Json.comment(mut j: Json) -> hn.Comment {
+pub fn hn.json_comment(mut j: plasma.web.Json) -> hn.Comment {
     let c = hn.Comment { id: 0 }
     let more = j.object()
     while more {
@@ -319,24 +57,24 @@ pub fn Json.comment(mut j: Json) -> hn.Comment {
         else if k == 3 { c.time = j.u64() }
         else if k == 4 { c.time_ago = j.string() }
         else if k == 5 { c.content = j.string() }
-        else if k == 6 { c.comments = j.comments() }
+        else if k == 6 { c.comments = hn.json_comments(mut j) }
         else { j.skip() }
         more = j.more(125)
     }
     c
 }
 
-pub fn Json.stories(mut j: Json) -> Vec<hn.Story> {
+pub fn hn.json_stories(mut j: plasma.web.Json) -> Vec<hn.Story> {
     let out: Vec<hn.Story> = []
     let more = j.array()
     while more {
-        out.push(j.story())
+        out.push(hn.json_story(mut j))
         more = j.more(93)
     }
     out
 }
 
-pub fn Json.user(mut j: Json) -> hn.User {
+pub fn hn.json_user(mut j: plasma.web.Json) -> hn.User {
     let u = hn.User { id: "" }
     let more = j.object()
     while more {
@@ -353,19 +91,134 @@ pub fn Json.user(mut j: Json) -> hn.User {
 
 /// The API's answers, read whole: none if the JSON is not that shape.
 pub fn hn.read_stories(move s: str) -> Option<Vec<hn.Story>> {
-    let j = hn.Json.new(move s)
-    let v = j.stories()
+    let j = plasma.web.Json.new(move s)
+    let v = hn.json_stories(mut j)
     if j.end() { .Some(v) } else { .None }
 }
 
 pub fn hn.read_story(move s: str) -> Option<hn.Story> {
-    let j = hn.Json.new(move s)
-    let v = j.story()
+    let j = plasma.web.Json.new(move s)
+    let v = hn.json_story(mut j)
     if j.end() { .Some(v) } else { .None }
 }
 
 pub fn hn.read_user(move s: str) -> Option<hn.User> {
-    let j = hn.Json.new(move s)
-    let v = j.user()
+    let j = plasma.web.Json.new(move s)
+    let v = hn.json_user(mut j)
     if j.end() { .Some(v) } else { .None }
+}
+
+/// The same, from a reader at the value (a Transfusion payload's).
+pub fn hn.take_stories(move j: plasma.web.Json) -> Option<Vec<hn.Story>> {
+    let v = hn.json_stories(mut j)
+    if j.end() { .Some(v) } else { .None }
+}
+
+pub fn hn.take_story(move j: plasma.web.Json) -> Option<hn.Story> {
+    let v = hn.json_story(mut j)
+    if j.end() { .Some(v) } else { .None }
+}
+
+pub fn hn.take_user(move j: plasma.web.Json) -> Option<hn.User> {
+    let v = hn.json_user(mut j)
+    if j.end() { .Some(v) } else { .None }
+}
+
+// ----- writing --------------------------------------------------------------------
+//
+// For the page's Transfusion payload (web/transfusion.blood): what the reader above
+// reads back.
+
+// Each key goes in with the punctuation around it, the quotes of the
+// strings next to it included: a page writes thousands of these, and each
+// write is a call and a copy.
+
+/// A story as the reader reads it; its comments only if it has some (a
+/// feed's stories have none).
+pub fn hn.write_story(mut h: plasma.web.Html, s: hn.Story) {
+    h.out.push_str("{\"id\":")
+    h.json_u64(s.id)
+    h.out.push_str(",\"title\":\"")
+    h.json_chars(s.title)
+    h.out.push_str("\",\"points\":")
+    h.json_u64(s.points)
+    h.out.push_str(",\"user\":\"")
+    h.json_chars(s.user)
+    h.out.push_str("\",\"time\":")
+    h.json_u64(s.time)
+    h.out.push_str(",\"time_ago\":\"")
+    h.json_chars(s.time_ago)
+    h.out.push_str("\",\"comments_count\":")
+    h.json_u64(s.comments_count)
+    h.out.push_str(",\"type\":\"")
+    h.json_chars(s.kind)
+    h.out.push_str("\",\"url\":\"")
+    h.json_chars(s.url)
+    h.out.push_str("\",\"domain\":\"")
+    h.json_chars(s.domain)
+    if s.comments.len() != 0 {
+        h.out.push_str("\",\"comments\":")
+        write_comments(mut h, s.comments)
+        h.out.push_str("}")
+    } else {
+        h.out.push_str("\"}")
+    }
+}
+
+priv fn write_comments(mut h: plasma.web.Html, cs: [hn.Comment]) {
+    h.out.push_str("[")
+    for k in 0..cs.len() {
+        if k != 0 { h.out.push_str(",") }
+        write_comment(mut h, cs[k])
+    }
+    h.out.push_str("]")
+}
+
+priv fn write_comment(mut h: plasma.web.Html, c: hn.Comment) {
+    h.out.push_str("{\"id\":")
+    h.json_u64(c.id)
+    h.out.push_str(",\"level\":")
+    h.json_u64(c.level)
+    match c.user {
+        .Some(u) => {
+            h.out.push_str(",\"user\":\"")
+            h.json_chars(u)
+            h.out.push_str("\",\"time\":")
+        }
+        .None => h.out.push_str(",\"user\":null,\"time\":"),
+    }
+    h.json_u64(c.time)
+    h.out.push_str(",\"time_ago\":\"")
+    h.json_chars(c.time_ago)
+    h.out.push_str("\",\"content\":\"")
+    h.json_chars(c.content)
+    // No replies: left out, as the reader takes none for it.
+    if c.comments.len() != 0 {
+        h.out.push_str("\",\"comments\":")
+        write_comments(mut h, c.comments)
+        h.out.push_str("}")
+    } else {
+        h.out.push_str("\"}")
+    }
+}
+
+pub fn hn.write_stories(mut h: plasma.web.Html, v: [hn.Story]) {
+    h.out.push_str("[")
+    for k in 0..v.len() {
+        if k != 0 { h.out.push_str(",") }
+        hn.write_story(mut h, v[k])
+    }
+    h.out.push_str("]")
+}
+
+pub fn hn.write_user(mut h: plasma.web.Html, u: hn.User) {
+    h.out.push_str("{\"id\":\"")
+    h.json_chars(u.id)
+    h.out.push_str("\",\"created\":")
+    h.json_u64(u.created)
+    h.out.push_str(",\"karma\":")
+    h.json_i64(u.karma)
+    h.out.push_str(",\"about\":\"")
+    h.json_chars(u.about)
+    h.out.push_str("\"}")
 }

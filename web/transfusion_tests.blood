@@ -1,0 +1,36 @@
+namespace plasma.web.tests
+
+test "a transfusion payload is a script that its data cannot end" {
+    let h = plasma.web.Html.new(0)
+    h.transfusion_begin("/api/item/1?x=\"&")
+    h.json_str("a</script>b</ScRiPt c<!--d</p>")
+    h.transfusion_end()
+    assert h.finish() == "<script type=\"application/json\" data-transfusion=\"/api/item/1?x=&quot;&amp;\">\"a<\\/script>b<\\/ScRiPt c\\u003c!--d</p>\"</script>"
+}
+
+test "the gathered payloads are taken by key, once" {
+    let t = plasma.web.Transfusion.read("{\"a\":[1, {\"k\": \"}\"}],\"b\":{\"x\":\"y\\\"\"} , \"c\": 7}")
+    let .Some(j) = t.take("b") else { assert false; return }
+    assert j.object()
+    let k = j.key(["x"])
+    assert k == 0 && j.string() == "y\"" && !j.more(125) && j.end()
+    assert t.take("b") is .None
+    let .Some(c) = t.take("c") else { assert false; return }
+    assert c.u64() == 7 && c.end()
+    assert t.take("d") is .None
+    let none = plasma.web.Transfusion.read("")
+    assert none.take("a") is .None
+}
+
+test "json_str reads back every ASCII byte, and long runs between escapes" {
+    let b = std.text.Builder.new()
+    for c in 0..128u32 { let _ = b.push_scalar(c) }
+    b.push_str("</script</SCRIPT<!--<x>\"\\ é")
+    for _k in 0..40u64 { b.push_str("0123456789abcdef<p>\"") }
+    let s = b.finish()
+    let h = plasma.web.Html.new(0)
+    h.json_str(s)
+    let text = h.finish()
+    let j = plasma.web.Json.new(move text)
+    assert j.string() == s && j.end()
+}

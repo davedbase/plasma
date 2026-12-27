@@ -89,7 +89,7 @@ priv fn Dom.put(mut d: Dom, s: str) {
 
 priv fn Dom.put_u64(mut d: Dom, n: u64) {
     let at = d.text.len()
-    d.text.push_u64(n)
+    plasma.web.push_u64(mut d.text, n)
     d.ops.push(at.to_u32())
     d.ops.push((d.text.len() - at).to_u32())
 }
@@ -208,11 +208,11 @@ pub fn Dom.remove_attr(mut d: Dom, slot: u32, name: str) {
 /// nothing reactive in it: begin, write to the answer, end. The HTML goes
 /// straight into the frame's text, with no copy.
 pub fn Dom.html_begin(mut d: Dom) -> plasma.web.Html {
-    plasma.web.Html { out: std.mem.take(mut d.text) }
+    plasma.web.Html.over(std.mem.take(mut d.text))
 }
 
 pub fn Dom.html_end(mut d: Dom, slot: u32, at: u64, move h: plasma.web.Html) {
-    let plasma.web.Html { out } = move h
+    let out = plasma.web.Html.into_out(move h)
     d.text = move out
     if d.claiming { return }
     d.ops.push(OP_HTML)

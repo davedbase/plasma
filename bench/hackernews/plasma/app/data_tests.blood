@@ -42,3 +42,48 @@ test "the reader's strings and failures" {
     assert hn.read_stories("[") == .None
     assert hn.read_user("{\"id\": \"u\", \"karma\": -3}") == .Some(hn.User { id: "u", karma: -3 })
 }
+
+/// Written, then read: the same data, and nothing that would end a script
+/// or open a comment in it.
+priv fn safe(s: str) -> bool {
+    let n = std.text.len(s)
+    for i in 0..n {
+        if std.text.byte(s, i) == 60 && i + 1 < n {
+            if std.text.byte(s, i + 1) == 33 { return false }
+            if i + 8 <= n && std.text.byte(s, i + 1) == 47 && std.text.byte(s, i + 2) | 32 == 115 && std.text.byte(s, i + 3) | 32 == 99 { return false }
+        }
+    }
+    true
+}
+
+test "the writer's data reads back the same" {
+    provide { std.sys.Host } {
+    let news = hn.read_stories(fixture("news-1.json")?) ?? []
+    let h = plasma.web.Html.new(0)
+    hn.write_stories(mut h, news)
+    let text = h.finish()
+    assert safe(text)
+    assert hn.read_stories(move text) == .Some(news)
+    let story = hn.read_story(fixture("story-30186326.json")?)
+    let .Some(s) = story else { assert false; return }
+    let h = plasma.web.Html.new(0)
+    hn.write_story(mut h, s)
+    let text = h.finish()
+    assert safe(text)
+    assert hn.read_story(move text) == .Some(s)
+    let user = hn.read_user(fixture("user-lxm.json")?)
+    let .Some(u) = user else { assert false; return }
+    let h = plasma.web.Html.new(0)
+    hn.write_user(mut h, u)
+    assert hn.read_user(h.finish()) == .Some(u)
+    }
+}
+
+test "the writer's strings" {
+    let s = hn.Story { id: 1, title: "a\"b\\c\n\t\r\u{1}\u{1f}</script></SCRIPT ></p><!-- <p> é😀<", time_ago: "x", kind: "job", comments: [hn.Comment { id: 2 }] }
+    let h = plasma.web.Html.new(0)
+    hn.write_story(mut h, s)
+    let text = h.finish()
+    assert safe(text)
+    assert hn.read_story(move text) == .Some(s)
+}

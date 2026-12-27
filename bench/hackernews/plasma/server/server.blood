@@ -3,7 +3,10 @@ namespace hn.server
 // The server: the fixtures decoded once (`hn_load`, as the example's server
 // imports them once), then each request's page written and handed to JS in
 // parts as it is ready (`hn_emit`): the head and the header first, then the
-// route's view, as a streamed response sends them.
+// route's view, as a streamed response sends them. After the view comes the
+// data it was rendered from, as a Transfusion payload (web/transfusion.blood, keyed
+// by the route's API path, as Solid's seroval payload is keyed by query):
+// the client hydrates its components from it.
 
 pub extern service Out {
     fn emit(bytes: [u8]) = "hn_emit"
@@ -45,7 +48,7 @@ pub fn hn_load(handle: u64, which: u32, json: [u8]) -> u32 {
 // The Wasm's fetch and compile start first: a script after a stylesheet
 // would wait for it.
 priv const HEAD: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><script>window.__plasmaModule=WebAssembly.compileStreaming(fetch(\"/assets/client.wasm\"))</script><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>"
-priv const TAIL: str = "</div><script src=\"/assets/client.js\"></script></body></html>"
+priv const TAIL: str = "<script src=\"/assets/client.js\"></script></body></html>"
 
 /// The page for `path`: answers its HTTP status.
 @export("hn_render")
@@ -66,18 +69,47 @@ pub fn hn_render(handle: u64, path: [u8]) -> u32 {
         hn.server.Out.emit(h.bytes())
         let first = h.len()
         h.clear()
+        // The view, then the data it was rendered from.
         match r {
             .Stories { kind, page } => {
                 let none: Vec<hn.Story> = []
-                hn.stories_view(mut h, kind, page, if kind == "top" && page == 1 { s.news } else { none })
+                let stories = if kind == "top" && page == 1 { s.news } else { none }
+                hn.stories_view(mut h, kind, page, stories)
+                h.raw("</div>")
+                h.transfusion_begin(hn.api(r))
+                hn.write_stories(mut h, stories)
+                h.transfusion_end()
             }
             .Story { id } => {
-                if id == "${s.story.id}" { hn.story_view(mut h, s.story) } else { status = 404 }
+                let want = std.text.Builder.new()
+                plasma.web.push_u64(mut want, s.story.id)
+                if id == want.to_str() {
+                    hn.story_view(mut h, s.story)
+                    h.raw("</div>")
+                    h.transfusion_begin(hn.api(r))
+                    hn.write_story(mut h, s.story)
+                    h.transfusion_end()
+                } else {
+                    h.raw("</div>")
+                    status = 404
+                }
             }
             .User { id } => {
-                if id == s.user.id { hn.user_view(mut h, s.user) } else { status = 404 }
+                if id == s.user.id {
+                    hn.user_view(mut h, s.user)
+                    h.raw("</div>")
+                    h.transfusion_begin(hn.api(r))
+                    hn.write_user(mut h, s.user)
+                    h.transfusion_end()
+                } else {
+                    h.raw("</div>")
+                    status = 404
+                }
             }
-            .NotFound => status = 404,
+            .NotFound => {
+                h.raw("</div>")
+                status = 404
+            }
         }
         h.raw(TAIL)
         hn.server.Out.emit(h.bytes())
