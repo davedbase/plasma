@@ -10,7 +10,7 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 |---|---|
 | `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal; async memos with the transactions that hold a flush until its async lands; optimistic memos and actions; stores, projections and reconcile; error and loading boundaries. Same semantics as `@solidjs/signals` |
 | `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
-| `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`) and Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`); `web/js/plasma-web.js` is its JS half |
+| `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`) Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
 | `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration (see its README) |
 | `bench/hackernews/` | Stage 3: Solid's hackernews example against the same app on Plasma (server, hydration, client navigation; see its README) |
@@ -68,7 +68,7 @@ Wasm can't touch the DOM, so an update writes a frame: op words, plus the text t
 
 To hydrate, the app runs as it would to render, with `dom.hydrate(root)` first: each stamp then claims the server's next node instead of cloning, and finds its holes by the same paths. So the server's HTML needs no hydration keys, only the templates' shapes. Writes and inserts are dropped until `dom.hydrated()`; handlers and effects are kept. `bench/web/dom/plasma/app.blood` and `bench/web/hydrate/plasma/app.blood` are the worked examples.
 
-What the server's render read goes in the page with it, so the client's components start from the same data: see [Transfusion](#transfusion) below.
+What the server's render read goes in the page with it, so the client's components start from the same data: see [Transfusion](#transfusion) below. A page whose data is slow streams, with the fallback first: see [Streaming](#streaming).
 
 A region can be written as HTML with the same `Html` writers the server uses: `dom.html_begin()` answers an `Html` writing straight into the frame's text, and `dom.html_end(slot, at, h)` sets it as the element's `innerHTML`. Claiming it afterwards (`dom.hydrate(slot)`, the stamps, `dom.hydrated()`) builds its components over what was just written, as hydration does over the server's markup. `bench/hackernews/plasma/client/client.blood` hydrates its whole component tree from the page's Transfusion payload, and draws each navigated view and each changed region that way.
 
@@ -145,6 +145,51 @@ On Solid's hackernews example (`bench/hackernews`), with the story page's 1,406 
 - **Bytes:** the user page sends 0.6 KB, against Solid's 47.1 KB. That page shows four fields; Solid's query returns the API's whole record, 15,000 submitted-item ids included, and seroval sends all of it. On the story page, the comment text is in the page twice, in the markup and in the payload. Compressed in one go, the page is 214.9 KB against Solid's 238.2 KB. As streamed through brotli q4, the encoder doesn't reach copies about 700 KB apart, and it is 247.3 KB against Solid's 238.2 KB.
 
 `bench/hackernews/browser.mjs` checks the result is live. After hydration, Wasm holds every story and comment row. Going back to a page uses its own payload without fetching. Rows are released when their view goes, and a hover preload is the fetch its click then uses.
+
+## Streaming
+
+`web/stream.blood` streams a page with loading boundaries, as Solid's `renderToStream` does with `<Loading>`. When a route's data is slow, the server sends the shell at once, with the boundary's fallback where its content goes. When the data comes, the content follows in the same response, with its Transfusion payload. A client that hydrated around the fallback is told (`$pfh`) and hydrates the content from its data; one that hydrates later finds the page whole. Until then the boundary's marker, `<template id="pl-ID">`, is in the page, which is how a client knows the page is still pending.
+
+A boundary streams in one of two ways:
+
+- **Out of order**, as Solid streams. The page goes on to its end after the fallback, and the content comes later in a `<template>`, which a script puts in the fallback's place. `h.pending_begin(id)` and `h.pending_end(id)` go around the fallback; `h.fill_begin(id)`, the content, `h.fill_end()`, the payload and `h.fill_swap(id, first)` follow.
+- **In place**, for a boundary with nothing after it but the page's closing tags. The shell stops after the fallback, and the page goes on from there, in order, when the data comes. `h.pending_place(id)` goes before the fallback; `h.resume(id, first)`, the content, the rest of the page, the payload and `h.resumed(id)` follow.
+
+Out of order, nothing of the content shows until all of it has come. Then the browser lays all of it out at once. In place, the browser parses the content into the page, and paints the first screen while the rest is still coming, as it does an unstreamed page. While it streams, the parser is still writing into the boundary's parent, so the client must not change it: a link clicked before the content has come is left to the browser. Out of order, the client can navigate at once, and content that comes for a view already gone is dropped.
+
+The hackernews server streams its view in place when the data is slow (`bench/hackernews/plasma/server/server.blood`):
+
+```
+// The shell: the page up to the view, then the fallback, then the client.
+h.pending_place("p0")
+h.raw("<div class=\"news-list-nav\">Loading...</div>")
+h.raw("<script src=\"/assets/client.js\"></script>")
+// ...the response stays open; when the data comes:
+h.resume("p0", true)
+hn.story_view(mut h, story)
+h.raw("</div>")
+h.transfusion_begin(key)
+hn.write_story(mut h, story)
+h.transfusion_end()
+h.resumed("p0")
+h.raw("</body></html>")
+```
+
+### What it costs, measured
+
+On Solid's hackernews example, with both servers taking 100 ms to get a page's data (`node browser.mjs --latency 100`, warm loads, medians of 10). The story page has 1,406 comments:
+
+| Story page | Solid | Plasma, in place | Plasma, out of order |
+|---|---|---|---|
+| First contentful paint (the fallback) | 40 ms | 36 ms | 36 ms |
+| Largest contentful paint (the view) | 344 ms | **144 ms** | 324 ms |
+| Hydrated | 392 ms | 319 ms | 165 ms |
+| Sent, brotli | 291.8 KB | 247.8 KB | 246.6 KB |
+
+- **In place**, the view paints 2.4× sooner than Solid's. Out of order, Plasma hydrates sooner but paints when Solid does: the browser lays the view out only after the script that swapped it in, hydration included. Either way the page is done at about 320 ms. In place, its content shows 180 ms sooner.
+- **Cold** (new profile): the story's view paints at 184 ms against Solid's 396 ms, and hydrates at 382 ms against 457 ms.
+- **The smaller pages** paint and hydrate within a few ms of their data: feed 120 ms against 128 ms (largest paint), user 120 against 124.
+- **Bytes:** streaming makes Solid's story page 54 KB larger than its unstreamed one (238.2 KB). Plasma's is the same size either way.
 
 ## Check and test
 

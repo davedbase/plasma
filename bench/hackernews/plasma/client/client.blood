@@ -39,7 +39,8 @@ pub enum Val {
 pub enum Kind {
     /// Nav link `k` (its slot): marked while it is the current path's.
     Active { k: u32, slot: u32 }
-    /// Memo: the shown data's kind (0 a feed, 1 a story, 2 a user, 3 none).
+    /// Memo: the shown data's kind (0 a feed, 1 a story, 2 a user, 3 none,
+    /// 4 not come yet).
     RouteKind
     /// The page's view, made for the route's kind.
     Page
@@ -61,6 +62,8 @@ pub enum Kind {
 pub enum Data {
     @std.Default(default)
     Missing
+    /// Streamed, not come yet: the view's place has its fallback.
+    Pending
     Stories(Vec<hn.Story>)
     Story(hn.Story)
     User(hn.User)
@@ -91,6 +94,8 @@ pub struct State {
     gens: u64
     /// The navigation waiting for its data ("": none).
     pending: str
+    /// The key a streamed page's view waits for ("": none).
+    streaming: str
     pending_route: hn.Route
     pending_nav: u64
     // The views' and rows' shapes, for claims.
@@ -124,6 +129,7 @@ impl plasma.App<Val, State> for Kind {
                     .Story(_) => .Num(1),
                     .User(_) => .Num(2),
                     .Missing => .Num(3),
+                    .Pending => .Num(4),
                 }
             }
             .Page => {
@@ -185,12 +191,13 @@ priv fn entry_of(s: State, g: u64) -> u64 {
 }
 
 /// `key`'s newest entry if it may be shown now (the cache's length if
-/// not): fresh, or kept, going back or forward.
+/// not): fresh, or kept, going back or forward. A streamed view's entry
+/// before its data comes is not one.
 priv fn fresh(s: State, key: str, native: bool, now: u32) -> u64 {
     let n = s.cache.len()
     let best = n
     for i in 0..n {
-        if s.cache[i].key == key && (best == n || s.cache[i].gen > s.cache[best].gen) { best = i }
+        if s.cache[i].key == key && !(s.cache[i].data is .Pending) && (best == n || s.cache[i].gen > s.cache[best].gen) { best = i }
     }
     if best == n { return n }
     let age = if now > s.cache[best].stamp { now - s.cache[best].stamp } else { 0 }
@@ -265,7 +272,7 @@ priv fn build_page(mut rt: plasma.Runtime<Kind, Val, State>) {
                 }
                 .Story(s) => hn.story_view(mut h, s),
                 .User(u) => hn.user_view(mut h, u),
-                .Missing => {}
+                _ => {}
             }
         }
         rt.state.dom.html_end(page, at, move h)
@@ -405,14 +412,15 @@ priv fn nav_of(p: str) -> u64 {
 
 /// Hydrate the server's page for `path` in the body, from the page's
 /// Transfusion payloads (`transfusion`, as plasma-web.js gathers them);
-/// `now` is the page's clock. Answers the app's handle.
+/// `pending`: the page is streamed and its view has not come (`hn_fill`
+/// hydrates it). `now` is the page's clock. Answers the app's handle.
 @export("hn_hydrate")
-pub fn hn_hydrate(path: [u8], transfusion: [u8], now: u32) -> u64 {
+pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 {
     let none = plasma.web.Tpl { id: 0, slots: 0 }
     let state = State {
         dom: plasma.web.Dom.new(), current: plasma.Id { index: 0, generation: 0 }, view: plasma.Id { index: 0, generation: 0 },
         kind: plasma.Id { index: 0, generation: 0 }, page: 0, route: .NotFound, shown: 0, cache: [], gens: 0,
-        pending: "", pending_route: .NotFound, pending_nav: 5,
+        pending: "", pending_route: .NotFound, pending_nav: 5, streaming: "",
         feed: none, item: none, story: none, leaf: none, parent: none, user: none,
     }
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
@@ -420,7 +428,11 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], now: u32) -> u64 {
     let r = hn.route(p)
     let key = hn.api(r)
     let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(transfusion))
-    let data = match tf.take(key) { .Some(j) => data_from(shape_of(key), move j), .None => Data.Missing }
+    let data = match tf.take(key) {
+        .Some(j) => data_from(shape_of(key), move j),
+        .None => if pending == 1 { Data.Pending } else { Data.Missing },
+    }
+    if data is .Pending { rt.state.streaming = key.clone() }
     let i = store(mut rt.state, move key, now, move data)
     rt.state.shown = rt.state.cache[i].gen
     rt.state.route = move r
@@ -452,6 +464,35 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], now: u32) -> u64 {
     rt.state.dom.hydrated()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
     std.hot.box_new<App>(App { rt })
+}
+
+/// A streamed page's view has come: the server's fill put it in the page,
+/// and its payload is in `transfusion`. Into the cache; and if the page
+/// still shows the fallback, its view is hydrated over what the fill put in.
+@export("hn_fill")
+pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let key = std.mem.take(mut app.rt.state.streaming)
+    if key != "" {
+        let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(transfusion))
+        let data = match tf.take(key) { .Some(j) => data_from(shape_of(key), move j), .None => Data.Missing }
+        let i = entry_of(app.rt.state, app.rt.state.shown)
+        let waiting = i < app.rt.state.cache.len() && app.rt.state.cache[i].data is .Pending
+        let k = store(mut app.rt.state, move key, now, move data)
+        if waiting {
+            // As the first hydration: the view claims the page's children.
+            let g = app.rt.state.cache[k].gen
+            app.rt.state.shown = g
+            let page = app.rt.state.page
+            app.rt.state.dom.hydrate(page)
+            let v = app.rt.state.view
+            app.rt.set(v, .Num(g))
+            app.rt.flush()
+            app.rt.state.dom.hydrated()
+            provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+        }
+    }
+    std.hot.box_put<App>(handle, move app)
 }
 
 /// Go to `path` (client.js has put it in the history; `native`: by back or

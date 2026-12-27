@@ -188,11 +188,17 @@ export function createHost(root) {
  * The page's Transfusion payloads (web/transfusion.blood), gathered into
  * one JSON object for Wasm, `{"key": value, ...}`, as UTF-16 text: each
  * payload's script holds its value as the server wrote it, so nothing is
- * parsed here.
+ * parsed here. With `seen` (a Set), payloads gathered before are left out
+ * and the new ones added to it: a streamed page's later payloads (see
+ * web/stream.blood) are gathered as they come.
  */
-export function transfusion(root = document) {
+export function transfusion(root = document, seen) {
   const parts = [];
   for (const s of root.querySelectorAll("script[data-transfusion]")) {
+    if (seen) {
+      if (seen.has(s)) continue;
+      seen.add(s);
+    }
     parts.push(JSON.stringify(s.dataset.transfusion) + ":" + s.text);
   }
   return parts.length ? "{" + parts.join(",") + "}" : "";

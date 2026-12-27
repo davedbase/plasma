@@ -4,6 +4,13 @@
 // written in Wasm (server/server.blood) from the same fixtures.
 //
 //   PORT=3006 node server.mjs [server.wasm]
+//
+// `HN_LATENCY` (ms, default 0): how long the data takes to come, as the
+// network would take it (Solid's server waits the same, in its data source).
+// With it, a page is streamed: its shell with the view's fallback at once,
+// and the view with its data when the data comes. `HN_STREAM=swap` streams
+// the view out of order, as Solid does, instead of in place
+// (web/stream.blood).
 import { createServer } from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -47,14 +54,30 @@ const fixtures = path.join(here, "..", "fixtures");
   if (!withBytes(readFileSync(path.join(fixtures, name)), (at, len) => x.hn_load(handle, which, at, len))) throw new Error(`${name} did not decode`);
 });
 const enc = new TextEncoder();
-/** The page for `url`: its status and its parts, in order. */
-export function render(url) {
+/** The page for `url`: its status and its parts, in order. `pending`: its
+ * data has not come, so the view's place has its fallback (see `fill`):
+ * "place" to stream the view in place, "swap" out of order. */
+export function render(url, pending = "") {
   parts = [];
-  const status = withBytes(enc.encode(url), (at, len) => x.hn_render(handle, at, len));
+  const status = withBytes(enc.encode(url), (at, len) => x.hn_render(handle, at, len, MODES[pending]));
   const out = parts;
   parts = null;
   return { status, parts: out };
 }
+
+/** The rest of a page `render` sent pending: the view, its data, and what
+ * puts it in the fallback's place. */
+export function fill(url, pending) {
+  parts = [];
+  withBytes(enc.encode(url), (at, len) => x.hn_fill(handle, at, len, MODES[pending]));
+  const out = parts;
+  parts = null;
+  return out;
+}
+const MODES = { "": 0, place: 1, swap: 2 };
+const LATENCY = Number(process.env.HN_LATENCY || 0);
+const STREAM = LATENCY > 0 ? (process.env.HN_STREAM === "swap" ? "swap" : "place") : "";
+const later = (f) => (LATENCY ? setTimeout(f, LATENCY) : f());
 
 // ----- HTTP ---------------------------------------------------------------------------
 
@@ -109,23 +132,34 @@ if (main) {
       return res.end(content);
     }
     if (url.startsWith("/api/")) {
-      const data = api[url];
-      res.statusCode = data ? 200 : 404;
-      res.setHeader("Content-Type", "application/json");
-      const out = encoder(req, res) ?? res;
-      out.end(data ?? '{"error":"no fixture"}');
+      later(() => {
+        const data = api[url];
+        res.statusCode = data ? 200 : 404;
+        res.setHeader("Content-Type", "application/json");
+        const out = encoder(req, res) ?? res;
+        out.end(data ?? '{"error":"no fixture"}');
+      });
       return;
     }
     try {
-      const { status, parts } = render(url);
+      const { status, parts } = render(url, STREAM);
       res.statusCode = status;
       res.setHeader("Content-Type", "text/html");
       const out = encoder(req, res) ?? res;
-      for (const p of parts) {
-        out.write(p);
-        if (out !== res) out.flush();
-      }
-      out.end();
+      const send = (ps) => {
+        for (const p of ps) {
+          out.write(p);
+          if (out !== res) out.flush();
+        }
+      };
+      send(parts);
+      // A route with data was sent pending: its view follows when the data comes.
+      if (STREAM && status === 200) {
+        later(() => {
+          send(fill(url, STREAM));
+          out.end();
+        });
+      } else out.end();
     } catch (e) {
       console.error(e);
       res.statusCode = 500;

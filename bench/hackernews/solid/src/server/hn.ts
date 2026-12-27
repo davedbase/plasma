@@ -37,7 +37,14 @@ const fixtures: Record<string, unknown> = {
   "user/lxm": userLxm
 };
 
+// `HN_LATENCY` (ms, default 0): how long the data takes to come, as the
+// network would take it. Both apps' servers wait the same before answering a
+// request for data, so streaming has something to stream.
+const LATENCY = Number(process.env.HN_LATENCY || 0);
+const later = () => (LATENCY ? new Promise((ok) => setTimeout(ok, LATENCY)) : undefined);
+
 async function fetchAPI(path: string) {
+  await later();
   return fixtures[path] ?? { error: `no fixture for ${path}` };
 }
 
@@ -48,7 +55,10 @@ export async function getStories(type: StoryTypes, page: number): Promise<StoryD
 }
 
 export async function getStory(id: string): Promise<StoryDefinition> {
-  if (id === CACHED_STORY_ID) return cachedStory as unknown as StoryDefinition;
+  if (id === CACHED_STORY_ID) {
+    await later();
+    return cachedStory as unknown as StoryDefinition;
+  }
   return fetchAPI(`item/${id}`);
 }
 

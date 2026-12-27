@@ -1,7 +1,11 @@
 // The hackernews client's loader and router. The Wasm compiles while the
 // page parses (`__plasmaModule`, started by a script in the head); this
 // script, at the end of the body, hydrates once it is ready, from the
-// page's Transfusion payload. From then on it intercepts the app's links
+// page's Transfusion payload. A streamed page whose view has not come yet
+// hydrates around its fallback, and hydrates the view when its content
+// and data are in (`$pfh`, web/stream.blood); until then, if the view
+// streams in place, the parser is still writing into the page, so a link
+// is left to the browser. From then on it intercepts the app's links
 // and the history, and preloads a link's data on hover, focus or touch, as
 // Solid's router does with the example's `intentPreload`; Wasm
 // (client/client.blood) routes, caches data and draws views.
@@ -63,8 +67,14 @@ window.__plasmaModule.then((module) => {
   const t0 = performance.now();
   x = new WebAssembly.Instance(module, host.imports).exports;
   host.attach(x, () => {});
-  app = withStr(here(), (p, n) => withStr(transfusion(), (q, m) => x.hn_hydrate(p, n, q, m, now())));
-  window.__hydrated = { ready: t0, call: performance.now() - t0, done: performance.now() };
+  const seen = new Set();
+  const pending = !!document.getElementById("pl-p0");
+  app = withStr(here(), (p, n) => withStr(transfusion(document, seen), (q, m) => x.hn_hydrate(p, n, q, m, pending ? 1 : 0, now())));
+  window.__hydrated = { ready: t0, call: performance.now() - t0, done: performance.now(), pending };
+  self.$pfh = () => {
+    withStr(transfusion(document, seen), (q, m) => x.hn_fill(app, q, m, now()));
+    window.__hydrated.filled = performance.now();
+  };
   // For bench/hackernews/browser.mjs's checks: the nodes Wasm holds.
   window.__plasmaNodes = host.nodes;
 
@@ -73,6 +83,7 @@ window.__plasmaModule.then((module) => {
     const a = anchor(e);
     if (!a) return;
     const path = a.pathname + a.search;
+    if (document.querySelector("template[id='pl-p0'][data-place]")) return;
     if (path === here()) return e.preventDefault();
     if (!go(path, true)) return;
     e.preventDefault();

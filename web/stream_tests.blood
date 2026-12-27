@@ -1,0 +1,44 @@
+namespace plasma.web.tests
+
+test "a boundary streams out of order: its fallback, then its content and the swap" {
+    let h = plasma.web.Html.new(0)
+    h.raw("<div>")
+    h.pending_begin("p0")
+    h.raw("<p>Loading</p>")
+    h.pending_end("p0")
+    h.raw("</div>")
+    assert h.finish() == "<div><template id=\"pl-p0\"></template><p>Loading</p><!--pl-p0--></div>"
+    let h = plasma.web.Html.new(0)
+    h.fill_begin("p0")
+    h.raw("<main></main>")
+    h.fill_end()
+    h.fill_swap("p0", false)
+    assert h.finish() == "<template id=\"p0\"><main></main></template><script>$$pf(\"p0\")</script>"
+}
+
+test "a boundary streams in place: its fallback, then the page from there" {
+    let h = plasma.web.Html.new(0)
+    h.raw("<div>")
+    h.pending_place("p0")
+    h.raw("<p>Loading</p>")
+    assert h.finish() == "<div><template id=\"pl-p0\" data-place></template><p>Loading</p>"
+    let h = plasma.web.Html.new(0)
+    h.resume("p0", false)
+    h.raw("<main></main></div>")
+    h.resumed("p0")
+    assert h.finish() == "<script>$$pr(\"p0\")</script><main></main></div><script>$$pd(\"p0\")</script>"
+}
+
+test "the first streamed boundary defines the scripts" {
+    for place in [false, true] {
+        let h = plasma.web.Html.new(0)
+        if place { h.resume("p1", true) } else { h.fill_swap("p1", true) }
+        let s = h.finish()
+        let n = std.text.len(s)
+        let head = "<script>function $$pd(k,t)"
+        let tail = if place { "$$pr(\"p1\")</script>" } else { "$$pf(\"p1\")</script>" }
+        assert n > 400
+        assert s[0..(std.text.len(head))] == head
+        assert s[(n - std.text.len(tail))..n] == tail
+    }
+}

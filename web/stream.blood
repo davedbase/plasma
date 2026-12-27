@@ -1,0 +1,103 @@
+namespace plasma.web
+
+// Streaming with loading boundaries (Solid's `renderToStream`). A part of
+// the page whose data has not come yet is sent as its fallback, and the
+// browser paints the page so far. When the data comes, the part's content
+// follows in the same response, with the data it was rendered from (a
+// Transfusion payload). A client that has hydrated by then is told of it
+// (`$pfh`) and hydrates the content with its data; one that hydrates later
+// finds the page whole. Either way, the boundary's marker (`pl-ID`) is in
+// the page until its content and data are: the client tells a pending
+// page by it.
+//
+// Out of order, as Solid streams: the page goes on to its end after the
+// fallback, and the content comes in a `<template>`, which a script puts in
+// the fallback's place. Nothing of it shows until all of it has come; then
+// the browser lays all of it out at once.
+//
+//   shell:  ...<template id="pl-ID"></template>fallback<!--pl-ID-->...
+//   later:  <template id="ID">content</template>payload<script>$pf("ID")</script>
+//
+// In place, for a boundary with nothing after it but the page's ends: the
+// shell stops after the fallback (and anything written after it, such as
+// the client's script), and the content goes on from there when it comes,
+// in order, so the browser paints it as it parses it, as it would an
+// unstreamed page. While it streams, the parser is still writing into the
+// boundary's parent: a client must not put anything else there.
+//
+//   shell:  ...<template id="pl-ID" data-place></template>fallback<script src>
+//   later:  <script>$pr("ID")</script>content</div>...payload<script>$pd("ID")</script>
+//
+// A boundary's id is letters, digits, `-` and `_`: it goes in an attribute,
+// a comment and a script as it is.
+
+/// Start a boundary's fallback, out of order (`id`: see above).
+pub fn Html.pending_begin(mut h: Html, id: str) {
+    h.out.push_str("<template id=\"pl-")
+    h.out.push_str(id)
+    h.out.push_str("\"></template>")
+}
+
+/// End a boundary's fallback, out of order.
+pub fn Html.pending_end(mut h: Html, id: str) {
+    h.out.push_str("<!--pl-")
+    h.out.push_str(id)
+    h.out.push_str("-->")
+}
+
+/// Start a boundary's fallback, to resume in place: the fallback, and
+/// anything the shell writes after it, goes when the page resumes.
+pub fn Html.pending_place(mut h: Html, id: str) {
+    h.out.push_str("<template id=\"pl-")
+    h.out.push_str(id)
+    h.out.push_str("\" data-place></template>")
+}
+
+/// Start a boundary's content, out of order, when its data has come.
+pub fn Html.fill_begin(mut h: Html, id: str) {
+    h.out.push_str("<template id=\"")
+    h.out.push_str(id)
+    h.out.push_str("\">")
+}
+
+/// End a boundary's content, out of order. Its data's payload goes next,
+/// then `fill_swap`.
+pub fn Html.fill_end(mut h: Html) {
+    h.out.push_str("</template>")
+}
+
+/// Put boundary `id`'s content in its fallback's place. The page's first
+/// streamed boundary defines the scripts (`define`).
+pub fn Html.fill_swap(mut h: Html, id: str, define: bool) {
+    h.out.push_str("<script>")
+    if define { h.out.push_str(FILL) }
+    h.out.push_str("$$pf(\"")
+    h.out.push_str(id)
+    h.out.push_str("\")</script>")
+}
+
+/// Resume the page in place: boundary `id`'s fallback goes, and its
+/// content follows, then the rest of the page, its data's payload, and
+/// `resumed`. `define`: as `fill_swap`'s.
+pub fn Html.resume(mut h: Html, id: str, define: bool) {
+    h.out.push_str("<script>")
+    if define { h.out.push_str(FILL) }
+    h.out.push_str("$$pr(\"")
+    h.out.push_str(id)
+    h.out.push_str("\")</script>")
+}
+
+/// Boundary `id`, resumed in place, has its content and data.
+pub fn Html.resumed(mut h: Html, id: str) {
+    h.out.push_str("<script>$$pd(\"")
+    h.out.push_str(id)
+    h.out.push_str("\")</script>")
+}
+
+// `$pf(id)`, out of order: the fallback and its markers go, the content
+// takes their place, and the template goes. If the fallback is gone (the
+// client navigated away before the content came), only the template goes.
+// `$pr(id)`, in place: what follows the marker goes, to the script itself.
+// `$pd(id)`: the marker goes, the id is listed in `$pfd`, and `$pfh`, if
+// the client has set it, hears of it.
+priv const FILL: str = "function $$pd(k,t){(t=document.getElementById(\"pl-\"+k))&&t.remove();(self.$$pfd=self.$$pfd||[]).push(k);self.$$pfh&&self.$$pfh(k)}function $$pf(k,t,o,n){t=document.getElementById(k);o=document.getElementById(\"pl-\"+k);if(o){for(;o&&!(o.nodeType==8&&o.nodeValue==\"pl-\"+k);)n=o.nextSibling,o.remove(),o=n;o&&o.replaceWith(t.content)}t.remove();$$pd(k)}function $$pr(k,s,o,n){s=document.currentScript;o=document.getElementById(\"pl-\"+k);if(o)for(o=o.nextSibling;o&&o!=s;)n=o.nextSibling,o.remove(),o=n;s.remove()}"
