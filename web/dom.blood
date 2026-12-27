@@ -16,7 +16,17 @@ namespace plasma.web
 // the same paths to its holes, so the server's HTML needs no hydration
 // keys, only the templates' shapes. The server wrote the text and
 // attributes, so writes and inserts are dropped until `hydrated`; handlers
-// still go on.
+// still go on. What the server did not write (a portal's content, which
+// Solid renders on the client only) is made with claiming paused
+// (`pause_claim`).
+//
+// Events are delegated (one listener per name on the document, walking up
+// from the target as Solid does) or, for those Solid does not delegate
+// (`blur`, `change`, `submit`...), put on the node. A handler is a number
+// the app's dispatch export gets, with its data number, the fields its
+// event asked for (`event_with`: the node's value, its checked state, the
+// key), and answers flags: `PREVENT` (preventDefault) and `STOP` (no
+// handler above it runs).
 
 pub const NONE: u32 = 4294967295
 
@@ -35,7 +45,38 @@ priv const OP_EVENT: u32 = 11
 priv const OP_RELEASE: u32 = 12
 priv const OP_CLAIM: u32 = 13
 priv const OP_HTML: u32 = 14
+priv const OP_PROP: u32 = 15
+priv const OP_PROP_FLAG: u32 = 16
+priv const OP_TOGGLE: u32 = 17
+priv const OP_STYLE: u32 = 18
+priv const OP_DEL_STYLE: u32 = 19
+priv const OP_CALL: u32 = 20
+priv const OP_ELEMENT: u32 = 21
+priv const OP_TEXT_NODE: u32 = 22
+priv const OP_PORTAL: u32 = 23
+priv const OP_REMOVE_RANGE: u32 = 24
+priv const OP_FIND: u32 = 25
+priv const OP_CLAIM_NODE: u32 = 26
 
+/// What an event hands its handler, besides its data number (`event_with`):
+/// each asked-for field in order, as text with a NUL after it (read them
+/// with `plasma.web.Pieces`).
+/// The handling node's `value`.
+pub const FIELD_VALUE: u32 = 1
+/// The handling node's `checked`: "1" or "0".
+pub const FIELD_CHECKED: u32 = 2
+/// The event's `key`.
+pub const FIELD_KEY: u32 = 3
+
+/// A handler's answer: call `preventDefault`.
+pub const PREVENT: u32 = 1
+/// A handler's answer: no handler further up runs (Solid's `stopPropagation`).
+pub const STOP: u32 = 2
+
+/// An element's namespace, for `element`.
+pub const HTML_NS: u32 = 0
+pub const SVG_NS: u32 = 1
+pub const MATHML_NS: u32 = 2
 /// A template: its number, and how many slots a stamp of it takes (its
 /// root and one per hole).
 @derive(Copy, Default)
@@ -248,12 +289,25 @@ pub fn Dom.clear(mut d: Dom, slot: u32) {
 }
 
 /// Delegate event `name` (once per name): answers its number for `handler`.
-pub fn Dom.event(mut d: Dom, name: str) -> u32 {
+pub fn Dom.event(mut d: Dom, name: str) -> u32 { d.event_as(name, false, []) }
+
+/// Delegate event `name`, its handlers given `fields` (`FIELD_*`, in order).
+pub fn Dom.event_with(mut d: Dom, name: str, fields: [u32]) -> u32 { d.event_as(name, false, fields) }
+
+/// Event `name` on each node that handles it, not delegated: for events
+/// that do not bubble, or that Solid does not delegate (`blur`, `focus`,
+/// `change`, `submit`, `scroll`...).
+pub fn Dom.event_direct(mut d: Dom, name: str, fields: [u32]) -> u32 { d.event_as(name, true, fields) }
+
+priv fn Dom.event_as(mut d: Dom, name: str, direct: bool, fields: [u32]) -> u32 {
     let id = d.events
     d.events += 1
     d.ops.push(OP_EVENT)
     d.ops.push(id)
     d.put(name)
+    d.ops.push(if direct { 1 } else { 0 })
+    d.ops.push(fields.len().to_u32())
+    for k in 0..fields.len() { d.ops.push(fields[k]) }
     id
 }
 
@@ -267,6 +321,155 @@ pub fn Dom.handler(mut d: Dom, slot: u32, event: u32, handler: u32, data: u32) {
     d.ops.push(handler)
     d.ops.push(data)
 }
+
+/// `slot` no longer handles `event`.
+pub fn Dom.unhandle(mut d: Dom, slot: u32, event: u32) { d.handler(slot, event, NONE, 0) }
+
+// ----- properties, classes, styles ---------------------------------------------------
+
+/// A property (Solid's `prop:name`, and `value` on an input, a textarea or
+/// a select, which set it as Solid's `setProperty` does).
+pub fn Dom.set_prop(mut d: Dom, slot: u32, name: str, value: str) {
+    if d.claiming { return }
+    d.ops.push(OP_PROP)
+    d.ops.push(slot)
+    d.put(name)
+    d.put(value)
+}
+
+/// A boolean property (`checked`, `selected`, `disabled`, `hidden`...).
+pub fn Dom.set_flag(mut d: Dom, slot: u32, name: str, on: bool) {
+    if d.claiming { return }
+    d.ops.push(OP_PROP_FLAG)
+    d.ops.push(slot)
+    d.put(name)
+    d.ops.push(if on { 1 } else { 0 })
+}
+
+/// One class on or off (Solid's `class={{ name: on }}`, `classList.toggle`).
+pub fn Dom.toggle_class(mut d: Dom, slot: u32, name: str, on: bool) {
+    if d.claiming { return }
+    d.ops.push(OP_TOGGLE)
+    d.ops.push(slot)
+    d.put(name)
+    d.ops.push(if on { 1 } else { 0 })
+}
+
+/// One style property (Solid's `style={{ name: value }}`: `setProperty`).
+pub fn Dom.set_style(mut d: Dom, slot: u32, name: str, value: str) {
+    if d.claiming { return }
+    d.ops.push(OP_STYLE)
+    d.ops.push(slot)
+    d.put(name)
+    d.put(value)
+}
+
+pub fn Dom.remove_style(mut d: Dom, slot: u32, name: str) {
+    if d.claiming { return }
+    d.ops.push(OP_DEL_STYLE)
+    d.ops.push(slot)
+    d.put(name)
+}
+
+/// Call a method of the node with no arguments (`focus`, `blur`, `select`,
+/// `click`, `showModal`...), as a ref's code would. Not dropped while
+/// hydrating: a ref runs then too.
+pub fn Dom.call(mut d: Dom, slot: u32, method: str) {
+    d.ops.push(OP_CALL)
+    d.ops.push(slot)
+    d.put(method)
+}
+
+// ----- nodes without a template ---------------------------------------------------
+
+/// A new element (`createElement`, or in `ns`'s namespace): answers its
+/// slot. Hydrating, it claims the claim parent's next child instead, as
+/// Solid's `<Dynamic>` claims its element.
+pub fn Dom.element(mut d: Dom, tag: str, ns: u32) -> u32 {
+    let slot = d.alloc(1)
+    if d.claiming {
+        d.ops.push(OP_CLAIM_NODE)
+        d.ops.push(slot)
+        d.ops.push(d.claim_parent)
+        return slot
+    }
+    d.ops.push(OP_ELEMENT)
+    d.ops.push(slot)
+    d.put(tag)
+    d.ops.push(ns)
+    slot
+}
+
+/// A new text node: answers its slot (hydrating, it claims the next child).
+pub fn Dom.text_node(mut d: Dom, s: str) -> u32 {
+    let slot = d.alloc(1)
+    if d.claiming {
+        d.ops.push(OP_CLAIM_NODE)
+        d.ops.push(slot)
+        d.ops.push(d.claim_parent)
+        return slot
+    }
+    d.ops.push(OP_TEXT_NODE)
+    d.ops.push(slot)
+    d.put(s)
+    slot
+}
+
+/// The first element matching a CSS selector in the document (a portal's
+/// mount): answers its slot, which holds `null` if none matches. Free it
+/// with `release(slot, 1)`.
+pub fn Dom.find(mut d: Dom, selector: str) -> u32 {
+    let slot = d.alloc(1)
+    d.ops.push(OP_FIND)
+    d.ops.push(slot)
+    d.put(selector)
+    slot
+}
+
+// ----- portals -----------------------------------------------------------------------
+
+/// A portal (Solid's `<Portal>`): its content lives in `mount`, between two
+/// markers, and its events go on, past the markers' parent, to `host`
+/// (where the portal is in the component tree) as Solid's do.
+@derive(Copy, Default)
+pub struct Portal {
+    pub mount: u32 = 0
+    /// The markers: insert the content before `end`.
+    pub start: u32 = 0
+    pub end: u32 = 0
+}
+
+/// Open a portal at the end of `mount`, its events going on to `host`.
+/// Made while hydrating too: Solid renders a portal on the client only, so
+/// its content is made, with claiming paused (`pause_claim`).
+pub fn Dom.portal(mut d: Dom, mount: u32, host: u32) -> Portal {
+    let start = d.alloc(2)
+    d.ops.push(OP_PORTAL)
+    d.ops.push(start)
+    d.ops.push(mount)
+    d.ops.push(host)
+    Portal { mount, start, end: start + 1 }
+}
+
+/// Close a portal: its markers and everything between them leave the
+/// mount, and the markers' slots are freed. The content's owner is the
+/// caller's to dispose, and its slots to release.
+pub fn Dom.portal_close(mut d: Dom, p: Portal) {
+    d.ops.push(OP_REMOVE_RANGE)
+    d.ops.push(p.start)
+    d.ops.push(p.end)
+    d.release(p.start, 2)
+}
+
+/// Make what the server did not write while hydrating: until
+/// `resume_claim(answer)`, stamps clone and writes go on.
+pub fn Dom.pause_claim(mut d: Dom) -> bool {
+    let was = d.claiming
+    d.claiming = false
+    was
+}
+
+pub fn Dom.resume_claim(mut d: Dom, was: bool) { d.claiming = was }
 
 // ----- the frame -----------------------------------------------------------------
 

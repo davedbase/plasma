@@ -15,7 +15,7 @@ Solid 2.0's runtime in Blood, compiled to WebAssembly, measured directly against
 
 ## Status (2026-12-27)
 
-Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them, its client hydrated from the page's data since "Stage 3 with data", and its pages streamed with a loading boundary since "Streaming". Transfusion is measured against seroval since "Transfusion against seroval", and the story's payload leaves out what its markup holds since "What the markup holds".
+Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them, its client hydrated from the page's data since "Stage 3 with data", and its pages streamed with a loading boundary since "Streaming". Transfusion is measured against seroval since "Transfusion against seroval", and the story's payload leaves out what its markup holds since "What the markup holds". The DOM host has forms, spreads, Dynamic and portals since "Stage 5".
 
 - Stage 1 synchronous core done: signals, memos, render and user effects, owners, cleanups, disposal, release of unowned memos.
 - Stage 1 async, first part, done: async memos (`async_memo`, `ask`, `answer`, `is_pending`, `ready`) and transactions. A flush that makes async pending holds its whole update until the answer lands; superseded answers are ignored; landings apply this flush's runs first, then the held ones; creation holds too. Readers of a new flight go pending without a re-run (Solid's status propagation); dependencies are trimmed only when a pass's value commits (effect: at its apply; staged memo: at its commit; unchanged pass: when the flush commits). Not built yet: `latest`/`isPending` over a boundary, stage 3. Stage 2 below.
@@ -41,7 +41,7 @@ Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them
 - How the DOM host keeps the browser's work Solid's: one import call per frame; a stamp is one op whatever its holes (paths walked in JS, as Solid's compiled code does); runs of new nodes go in through one fragment (create 10k 0.98×); connected nodes move with `moveBefore`, as Solid's do; emptying a list that is all of its parent is one `textContent = ""`, and so is replacing every row, followed by one insert. Wasm can't see `nextSibling`, so `reconcile` works from the two orders it knows: common ends, then the longest run already in order stays, and each other node is inserted before the next node in its final place. That is two moves for swap rows, as in Solid (`web/dom_tests.blood` replays the ops on a model).
 - **Hydration** (`bench/web/hydrate`): the server-rendering probe page, 1,000 rows, each app hydrating its own server's page in a fresh page load (Solid's with hydration keys, Plasma's without). Both write nothing to the DOM (a MutationObserver checks), and a later selection moves the class on both. The hydrate call, making the data and claiming the page: Solid 11.9 ms, Plasma 2.1 ms (**0.18×**). End to end it differs in kind. Solid's client is a synchronous script at the end of the body, so it hydrates by 33 ms and paints at 72 ms. Plasma's Wasm compile result arrives as a task, which the browser runs only after rendering the parsed page, so it hydrates at 62 ms and paints at 68 ms. Painted and hydrated comes to 68 ms for Plasma against 72 ms for Solid. Fetching the bytes early doesn't help: every async result waits for that render. Only Wasm inlined in the HTML would hydrate before the first paint.
 - **Size**, brotli: the hydrating client is 1.2 KB of JS plus 25.0 KB of Wasm, against Solid's 22.8 KB bundle. `uses_async` took the Wasm from 34.7 KB (130 KB raw) to 25.0 KB (78.5 KB raw), because a sync-only app's build now leaves the async layer out. What's left is mostly compiler-made buffer copy and drop code (`__blood_buf_cow_*`, `__blood_drop_*`), `std.Map` (the list's key index) and the core.
-- Not built yet: the DOM host's portals, spreads, dynamic components and event fields. There is no template compiler: templates and their hole paths are written by hand, in the shape Solid's compiler gives.
+- Not built yet (built since, in "Stage 5"): the DOM host's portals, spreads, dynamic components and event fields. There is no template compiler: templates and their hole paths are written by hand, in the shape Solid's compiler gives.
 
 ## Stage 3: Solid's hackernews example (2026-12-27)
 
@@ -134,7 +134,7 @@ Solid's server streams a `<Loading>` whose data is not ready: the shell with its
 The story's payload sent each comment's content again, right after the markup that shows it: 474 KB of its 603 KB.
 
 - **The server:** `hn.write_story_held` leaves the field out of the story page's payload.
-- **The client:** it takes the content from the comments' nodes instead (`innerHTML` of each `li.comment`'s text `div`, walked by the view's shape in the payload's order), NUL-separated through `withParts`. `hn_held` fills the story's cache entry with `hn.fill_held` and `plasma.web.Held` (web/transfusion.blood), checking one piece per comment.
+- **The client:** it takes the content from the comments' nodes instead (`innerHTML` of each `li.comment`'s text `div`, walked by the view's shape in the payload's order), NUL-separated through `withParts`. `hn_held` fills the story's cache entry with `hn.fill_held` and `plasma.web.Pieces` (web/transfusion.blood), checking one piece per comment.
 - **When:** first tried in the hydrate call, which went from 5.2 ms to 10.2 ms. The cold `innerHTML` pass over 1,406 comments is 4–11 ms (median about 6.5; 2.9 ms warm), encoding 1.0 ms, Wasm about 1 ms. Hydration needs none of it: it claims rows by the tree's shape, and only showing the story again from the cache needs the text. So `client.js` gives it once the page is idle (`requestIdleCallback`), or before the first navigation (click or popstate) if that comes first. In streaming, it is given after `hn_fill`.
 - **Kept safe:**
   - `State.held` names the entry (by generation) and is filled only while that entry is the one shown, so the DOM's comments are its own.
@@ -152,6 +152,35 @@ The story's payload sent each comment's content again, right after the markup th
   - At 100 ms latency in place: LCP 144 against 328, hydrated 236 (was 319) against 374. Out of order: hydrated 145 (was 165), LCP 296. Cold in place: LCP 172 (was 184) against 396, hydrated 332 (was 382) against 452.
   - Side-by-side reference (bench/transfusion, Transfusion alone): serialize 334 µs, Chrome read 2.0 ms return and 2.6 ms first visit, against 9.0 ms and 10.9 ms for the full payload.
 - **The `\uXXXX` escapes** cost 8.4 KB as streamed while the content was in the payload, because they split brotli's matches between the two copies. With one copy, they cost only their own bytes.
+
+## Stage 5: the rest of the DOM host (2026-12-27)
+
+What Solid's web runtime has beyond templates, lists and clicks, checked against Solid 2.0.4 on one page (`bench/web/features`, 27 steps with real input, the same on both).
+
+- **Events.**
+  - `Dom.event_with(name, fields)` declares what a handler gets: the handling node's `value`, its `checked`, the event's `key`. JS builds them into one NUL-separated string, and the app passes it into Wasm (`withStr`, now exported by plasma-web.js) and reads it with `plasma.web.Pieces` (`Held` renamed: it is the reader for any NUL-separated text from JS).
+  - A handler answers flags, `PREVENT` and `STOP`. JS calls `preventDefault`, or stops the walk up.
+  - `Dom.event_direct` puts a listener on each node, for events Solid does not delegate (`change`, `blur`, `submit`...). The listener is put on once per node and reads the node's handler when the event comes, so changing or removing a handler is only a property write (`Dom.unhandle` sets it to `NONE`).
+  - The `EVENT` op now carries a direct flag and the field list. Every app was rebuilt.
+- **Writes:**
+  - `set_prop` (Solid's `prop:` and an input's `value`, set as a property);
+  - `set_flag` (`checked`, `disabled`...);
+  - `toggle_class` (a class object's keys);
+  - `set_style` and `remove_style` (a style object's);
+  - `call(slot, method)` (a ref's `focus()`; kept while hydrating, as a ref runs then too).
+  - Each is dropped while hydrating, as Solid's `isHydrating` checks drop them.
+- **Nodes without a template:**
+  - `element(tag, ns)` (Dynamic's tag) and `text_node`; while hydrating, each claims the claim parent's next child (`CLAIM_NODE`), as Solid's `<Dynamic>` claims its element.
+  - `find(selector)` gives a node from the document (a portal's mount).
+- **Spreads** (`web/spread.blood`): `Prop` is a tagged prop (attribute, class, class toggle, style, property, flag, handler). `Dom.spread(slot, prev, next)` takes off what went and puts on what is new or changed, as Solid's `assign` does. Like Solid, when no style prop is left the `style` attribute goes whole, and so does `class`. The first check caught `style=""` left behind.
+- **`Swap`** (`web/swap.blood`): `<Show>`, `<Switch>` and `<Dynamic>`. One thing is shown at a time, built for a key under its own owner, and disposed when the key changes. `Dom.place(parent, before, swap)` moves the DOM, as `reconcile` does for `List`.
+- **Portals:** `Dom.portal(mount, host)` puts two empty text markers at the end of the mount, and the content goes in before the end one. Both markers carry `$$host`, the portal's place in the tree, and so does each node inserted before a node that has one. The delegated walk goes `node.$$host || node.parentNode`, so a click inside reaches its section's handler, as Solid's `_$host` walk does. `portal_close` removes the markers and everything between them (`REMOVE_RANGE`). Solid renders a portal on the client only, so while hydrating its content is made with claiming paused (`pause_claim`/`resume_claim`).
+- **Checks.**
+  - Unit tests (`web/host_tests.blood`, 6): a spread's ops and texts in every case, event layouts, the writes, what hydration drops or keeps, a portal's ops, and a `Swap` over a runtime whose cleanups log.
+  - The feature page. A mutation check: with the link's handler not answering `PREVENT`, the hash differs.
+  - Every existing check passes: the DOM lab, hydration, hackernews (`check.mjs`, `browser.mjs`) and 79 native tests.
+  - The DOM lab after the dispatch and insert changes, with A/A copies (3×10 runs): 0.90× Solid's time (Plasma's copy 0.90×, Solid's 1.01×), against 0.88× before. A first run without the copies showed "update every 10th" at 1.10×; with them it is 0.96× (its copy 0.99×), so that was noise.
+- Not built: a select's `value` picking among several options (`multiple`); namespaced attributes (`xlink:`); `<Portal useShadow>`. A node moved out of a portal into the main tree keeps its `$$host`.
 
 ## Design notes
 

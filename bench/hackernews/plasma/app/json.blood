@@ -214,12 +214,12 @@ priv fn write_comment(mut h: plasma.web.Html, c: hn.Comment, held: bool) {
 /// (`write_story_held`), from what the page's markup holds: one piece per
 /// comment, in the payload's order (a comment, then its replies). False if
 /// there is not one piece for each.
-pub fn hn.fill_held(mut s: hn.Story, move held: plasma.web.Held) -> bool {
+pub fn hn.fill_held(mut s: hn.Story, move held: plasma.web.Pieces) -> bool {
     let h = move held
     fill_comments(mut s.comments, mut h) && h.done()
 }
 
-priv fn fill_comments(mut cs: Vec<hn.Comment>, mut held: plasma.web.Held) -> bool {
+priv fn fill_comments(mut cs: Vec<hn.Comment>, mut held: plasma.web.Pieces) -> bool {
     for k in 0..cs.len() {
         match held.next() {
             .Some(t) => cs[k].content = move t,

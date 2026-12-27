@@ -1,0 +1,74 @@
+namespace plasma.web
+
+// A region that shows one thing at a time (Solid's `<Show>`, `<Switch>`
+// and `<Dynamic>`): what it shows is built for a key, under an owner of its
+// own, and kept while the key stays. A new key disposes the old owner and
+// builds again. As with `List`, `update` maps and the caller moves the
+// DOM: `Dom.place(parent, before, swap)` takes `dead` out and puts `nodes`
+// in. While hydrating, `build` claims the server's nodes instead, and the
+// place writes nothing.
+
+pub struct Swap {
+    /// The owner the shown thing's owner hangs under.
+    owner: plasma.Id
+    current: plasma.Id
+    key: u64
+    showing: bool
+    /// What it shows: its top nodes, in order.
+    pub nodes: Vec<u32>
+    /// The top nodes of what the last update disposed.
+    pub dead: Vec<u32>
+}
+
+/// An empty region whose content belongs to the running owner.
+pub fn Swap.new<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) -> Swap {
+    let owner = rt.root { _rt, move o => o }
+    Swap { owner, current: plasma.Id { index: 0, generation: 0 }, key: 0, showing: false, nodes: [], dead: [] }
+}
+
+impl std.Default for Swap {
+    fn default() -> Swap {
+        Swap { owner: plasma.Id { index: 0, generation: 0 }, current: plasma.Id { index: 0, generation: 0 }, key: 0, showing: false, nodes: [], dead: [] }
+    }
+}
+
+/// Whether it shows something, and for which key.
+pub fn Swap.showing(s: Swap) -> bool { s.showing }
+pub fn Swap.key(s: Swap) -> u64 { s.key }
+
+/// Show what `build` makes for `key` (its top nodes): nothing to do if
+/// `key` is shown already (answers false). Untracked: `build` reads nothing
+/// for the caller.
+pub fn Swap.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut s: Swap, mut rt: plasma.Runtime<K, V, S>, key: u64, build: (mut plasma.Runtime<K, V, S>, u64) -> Vec<u32>) -> bool {
+    s.dead.clear()
+    if s.showing && s.key == key { return false }
+    if s.showing {
+        rt.dispose(s.current)
+        std.mem.swap(mut s.dead, mut s.nodes)
+    }
+    let scope = rt.enter_root(s.owner)
+    s.nodes = build(mut rt, key)
+    rt.leave(scope)
+    s.current = scope.root
+    s.key = key
+    s.showing = true
+    true
+}
+
+/// Show nothing (Solid's `<Show>` with its condition false and no
+/// fallback): answers false if it showed nothing already.
+pub fn Swap.hide<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut s: Swap, mut rt: plasma.Runtime<K, V, S>) -> bool {
+    s.dead.clear()
+    if !s.showing { return false }
+    rt.dispose(s.current)
+    std.mem.swap(mut s.dead, mut s.nodes)
+    s.showing = false
+    true
+}
+
+/// Move the DOM to what `s`'s last update left: its disposed nodes out of
+/// `parent`, and what it shows in before `before` (`NONE`: at the end).
+pub fn Dom.place(mut d: Dom, parent: u32, before: u32, s: Swap) {
+    for k in 0..s.dead.len() { d.remove(s.dead[k]) }
+    d.insert(parent, before, s.nodes)
+}

@@ -11,5 +11,7 @@ bench/js/results/
 bench/out/
 bench/web/ssr/out/
 bench/web/dom/solid/dist/
+bench/web/features/solid/dist/
+bench/web/todomvc/solid/dist/
 bench/web/hydrate/out/
 bench/hackernews/solid/dist/

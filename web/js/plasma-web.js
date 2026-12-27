@@ -4,35 +4,58 @@
 //
 //   const host = createHost(document.getElementById("main"));
 //   const { instance } = await WebAssembly.instantiate(bytes, host.imports);
-//   host.attach(instance.exports, (handler, data) => exports.app_event(app, handler, data));
+//   host.attach(instance.exports, (handler, data, fields, e) => exports.app_event(app, handler, data));
 //
 // Wasm calls `web_apply` at the end of each call into it, with its op words
 // and the text they name; nothing here calls back into Wasm while a frame
 // is applied.
+//
+// A handler's call gets its number, its data number, the fields its event
+// asked for (`Dom.event_with`: one string, each field followed by a NUL;
+// pass it to Wasm with `withStr`) and the event. What it answers is flags:
+// 1 calls `preventDefault`, 2 stops the walk up (no handler above runs).
 
 const TEMPLATE = 1, STAMP = 2, TEXT = 3, CLASS = 4, ATTR = 5, DEL_ATTR = 6, INSERTS = 7, REMOVE = 8, CLEAR = 9;
 const HANDLER = 10, EVENT = 11, RELEASE = 12, CLAIM = 13, HTML = 14;
+const PROP = 15, PROP_FLAG = 16, TOGGLE = 17, STYLE = 18, DEL_STYLE = 19, CALL = 20, ELEMENT = 21, TEXT_NODE = 22;
+const PORTAL = 23, REMOVE_RANGE = 24, FIND = 25, CLAIM_NODE = 26;
+const FIELD_VALUE = 1, FIELD_CHECKED = 2, FIELD_KEY = 3;
+const PREVENT = 1, STOP = 2;
+const NS = [null, "http://www.w3.org/2000/svg", "http://www.w3.org/1998/Math/MathML"];
+
+// The fields an event asked for, from the node that handles it.
+function fieldsOf(fields, e, node) {
+  if (fields.length === 0) return "";
+  let s = "";
+  for (let k = 0; k < fields.length; k++) {
+    const f = fields[k];
+    s += (f === FIELD_VALUE ? node.value ?? "" : f === FIELD_CHECKED ? (node.checked ? "1" : "0") : f === FIELD_KEY ? e.key ?? "" : "") + "\0";
+  }
+  return s;
+}
 const NONE = 0xffffffff;
 
 export function createHost(root) {
   const nodes = [root];
   const templates = []; // [element, hole paths]
-  const events = []; // event number -> its handler and data keys
+  const events = []; // event number (and a delegated one's name) -> [key, data key, fields, name, direct]
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   let exports, onEvent;
 
-  // Delegated: walk from the target to the mount root, as Solid does.
+  // Delegated: walk from the target to the mount root, as Solid does; from
+  // a portal's content, on from the portal's place in the tree (`$$host`).
   function dispatch(e) {
-    const [key, dataKey] = events[e.type];
+    const [key, dataKey, fields] = events[e.type];
     let node = e.target;
     while (node) {
       const h = node[key];
       if (h !== undefined && !node.disabled) {
-        onEvent(h, node[dataKey]);
-        if (e.cancelBubble) break;
+        const r = onEvent(h, node[dataKey], fieldsOf(fields, e, node), e);
+        if (r & PREVENT) e.preventDefault();
+        if (r & STOP || e.cancelBubble) break;
       }
       if (node === root) break;
-      node = node.parentNode;
+      node = node.$$host || node.parentNode;
     }
   }
 
@@ -113,8 +136,11 @@ export function createHost(root) {
           const count = ops[i + 3];
           i += 4;
           // A connected node moves (`moveBefore`, as Solid does); new nodes
-          // in a run go in together, in a fragment.
+          // in a run go in together, in a fragment. Into a portal (before
+          // one of its nodes), each takes the portal's host for events.
           const live = parent.isConnected && parent.moveBefore;
+          const host = before !== null ? before.$$host : undefined;
+          if (host !== undefined) for (let k = i; k < i + count; k++) nodes[ops[k]].$$host = host;
           if (count === 1) {
             const n = nodes[ops[i++]];
             live && n.isConnected ? parent.moveBefore(n, before) : parent.insertBefore(n, before);
@@ -148,20 +174,113 @@ export function createHost(root) {
           break;
         }
         case HANDLER: {
-          const [key, dataKey] = events[ops[i + 2]];
+          const [key, dataKey, fields, name, direct] = events[ops[i + 2]];
           const n = nodes[ops[i + 1]];
-          n[key] = ops[i + 3];
+          n[key] = ops[i + 3] === NONE ? undefined : ops[i + 3];
           n[dataKey] = ops[i + 4];
+          // Not delegated: a listener on the node, once, reading its
+          // handler when the event comes.
+          if (direct && n[key + "L"] === undefined) {
+            n.addEventListener(name, n[key + "L"] = (e) => {
+              const h = n[key];
+              if (h === undefined) return;
+              const r = onEvent(h, n[dataKey], fieldsOf(fields, e, n), e);
+              if (r & PREVENT) e.preventDefault();
+              if (r & STOP) e.stopPropagation();
+            });
+          }
           i += 5;
           break;
         }
         case EVENT: {
           const name = str(ops[i + 2], ops[i + 3]);
-          events[ops[i + 1]] = events[name] = ["$$" + name, "$$" + name + "Data"];
-          document.addEventListener(name, dispatch);
+          const direct = ops[i + 4] === 1;
+          const nf = ops[i + 5];
+          const fields = Array.from(ops.subarray(i + 6, i + 6 + nf));
+          const key = direct ? "$$" + name + "$" + ops[i + 1] : "$$" + name;
+          const ev = [key, key + "Data", fields, name, direct];
+          events[ops[i + 1]] = ev;
+          if (!direct) {
+            events[name] = ev;
+            document.addEventListener(name, dispatch);
+          }
+          i += 6 + nf;
+          break;
+        }
+        case PROP: {
+          // As Solid's setProperty: a select's value picks its option.
+          const n = nodes[ops[i + 1]];
+          n[str(ops[i + 2], ops[i + 3])] = str(ops[i + 4], ops[i + 5]);
+          i += 6;
+          break;
+        }
+        case PROP_FLAG:
+          nodes[ops[i + 1]][str(ops[i + 2], ops[i + 3])] = ops[i + 4] === 1;
+          i += 5;
+          break;
+        case TOGGLE:
+          nodes[ops[i + 1]].classList.toggle(str(ops[i + 2], ops[i + 3]), ops[i + 4] === 1);
+          i += 5;
+          break;
+        case STYLE:
+          nodes[ops[i + 1]].style.setProperty(str(ops[i + 2], ops[i + 3]), str(ops[i + 4], ops[i + 5]));
+          i += 6;
+          break;
+        case DEL_STYLE:
+          nodes[ops[i + 1]].style.removeProperty(str(ops[i + 2], ops[i + 3]));
+          i += 4;
+          break;
+        case CALL:
+          nodes[ops[i + 1]][str(ops[i + 2], ops[i + 3])]();
+          i += 4;
+          break;
+        case ELEMENT: {
+          const tag = str(ops[i + 2], ops[i + 3]);
+          const ns = NS[ops[i + 4]];
+          nodes[ops[i + 1]] = ns ? document.createElementNS(ns, tag) : document.createElement(tag);
+          i += 5;
+          break;
+        }
+        case TEXT_NODE:
+          nodes[ops[i + 1]] = document.createTextNode(str(ops[i + 2], ops[i + 3]));
+          i += 4;
+          break;
+        case CLAIM_NODE: {
+          const parent = nodes[ops[i + 2]];
+          const n = parent.$$next === undefined ? parent.firstChild : parent.$$next;
+          parent.$$next = n.nextSibling;
+          nodes[ops[i + 1]] = n;
+          i += 3;
+          break;
+        }
+        case PORTAL: {
+          // Two empty text nodes at the end of the mount; what goes in
+          // before the end one is the portal's content.
+          const start = document.createTextNode(""), end = document.createTextNode("");
+          const mount = nodes[ops[i + 2]];
+          start.$$host = end.$$host = nodes[ops[i + 3]];
+          mount.insertBefore(start, null);
+          mount.insertBefore(end, null);
+          nodes[ops[i + 1]] = start;
+          nodes[ops[i + 1] + 1] = end;
           i += 4;
           break;
         }
+        case REMOVE_RANGE: {
+          const end = nodes[ops[i + 2]];
+          for (let n = nodes[ops[i + 1]]; n; ) {
+            const next = n.nextSibling;
+            n.remove();
+            if (n === end) break;
+            n = next;
+          }
+          i += 3;
+          break;
+        }
+        case FIND:
+          nodes[ops[i + 1]] = document.querySelector(str(ops[i + 2], ops[i + 3]));
+          i += 4;
+          break;
         case RELEASE: {
           for (let s = ops[i + 1], end = s + ops[i + 2]; s < end; s++) nodes[s] = undefined;
           i += 3;
@@ -205,6 +324,20 @@ export function transfusion(root = document, seen) {
 }
 
 const encoder = new TextEncoder();
+
+/**
+ * A string into Wasm memory as UTF-8 for one call `f(at, len)`, then freed:
+ * an event's fields, a path.
+ */
+export function withStr(x, s, f) {
+  const cap = s.length * 3 || 1;
+  const at = x.blood_alloc(cap, 16) >>> 0;
+  try {
+    return f(at, encoder.encodeInto(s, new Uint8Array(x.memory.buffer, at, cap)).written);
+  } finally {
+    x.blood_free(at, cap);
+  }
+}
 
 /**
  * Strings into Wasm memory as UTF-8, each followed by a NUL (as

@@ -526,7 +526,7 @@ pub fn hn_held(handle: u64, held: [u8]) -> u32 {
         match move data {
             .Story(s) => {
                 let story = move s
-                let ok = g == app.rt.state.shown && hn.fill_held(mut story, plasma.web.Held.read(std.text.from_utf8_lossy(held)))
+                let ok = g == app.rt.state.shown && hn.fill_held(mut story, plasma.web.Pieces.read(std.text.from_utf8_lossy(held)))
                 app.rt.state.cache[i].data = Data.Story(story)
                 if ok { 1 } else { app.rt.state.cache[i].key = ""; 2 }
             }

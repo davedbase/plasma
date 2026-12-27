@@ -1,0 +1,206 @@
+namespace plasma.web.hostt
+
+// The DOM host's writes beyond templates: spreads, events with fields,
+// swaps, portals, and what hydration drops or keeps. Each checks the frame:
+// its ops in order, and the text they name.
+
+/// The op codes of a frame, in order.
+priv fn codes(ops: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        out.push(op)
+        if op == 1 {
+            let n = ops[i + 4].to_u64()
+            i += 5
+            for _ in 0..n { i += 1 + ops[i].to_u64() }
+        } else if op == 7 {
+            i += 4 + ops[i + 3].to_u64()
+        } else if op == 11 {
+            i += 6 + ops[i + 5].to_u64()
+        } else {
+            let len: u64 = match op {
+                2 => 3, 3 => 4, 4 => 4, 5 => 6, 6 => 4, 8 => 2, 9 => 2, 10 => 5, 12 => 3, 13 => 4, 14 => 4,
+                15 => 6, 16 => 5, 17 => 5, 18 => 6, 19 => 4, 20 => 4, 21 => 5, 22 => 4, 23 => 4, 24 => 3, 25 => 4, 26 => 3,
+                _ => { assert false; 1 }
+            }
+            i += len
+        }
+    }
+    out
+}
+
+test "a spread writes what is new or changed, and takes off what went" {
+    let d = plasma.web.Dom.new()
+    let click = d.event("click")
+    let _ = d.frame()
+    let a: Vec<plasma.web.Prop> = [
+        .Attr { name: "title", value: "a" },
+        .Class("box"),
+        .Style { name: "color", value: "red" },
+        .Toggle { name: "on", on: true },
+        .On { event: click, handler: 1, data: 7 },
+    ]
+    d.spread(5, [], a)
+    let (ops, text) = d.frame()
+    assert codes(ops) == [5, 4, 18, 17, 10]
+    assert text == "titleaboxcolorredon"
+    // The same bag again: nothing.
+    d.spread(5, a, a)
+    let (ops, _) = d.frame()
+    assert ops.len() == 0
+    let b: Vec<plasma.web.Prop> = [
+        .Attr { name: "title", value: "b" },
+        .Class("box"),
+        .Prop { name: "value", value: "x" },
+        .On { event: click, handler: 2, data: 7 },
+    ]
+    d.spread(5, a, b)
+    let (ops, text) = d.frame()
+    // Off: the style attribute whole (no style is left), the class toggle;
+    // on: the title, the value, the handler.
+    assert codes(ops) == [6, 17, 5, 15, 10]
+    assert ops[ops.len() - 2] == 2
+    assert text == "styleontitlebvaluex"
+    // All gone.
+    d.spread(5, b, [])
+    let (ops, text) = d.frame()
+    assert codes(ops) == [6, 6, 15, 10]
+    assert ops[ops.len() - 2] == plasma.web.NONE
+    assert text == "titleclassvalue"
+    // Some styles stay: the one that went is taken off alone.
+    d.spread(5, [.Style { name: "color", value: "red" }, .Style { name: "width", value: "1px" }], [.Style { name: "width", value: "1px" }])
+    let (ops, text) = d.frame()
+    assert codes(ops) == [19]
+    assert text == "color"
+}
+
+test "an event says its fields, and whether it is delegated" {
+    let d = plasma.web.Dom.new()
+    let input = d.event_with("input", [plasma.web.FIELD_VALUE])
+    let blur = d.event_direct("blur", [plasma.web.FIELD_VALUE, plasma.web.FIELD_KEY])
+    let (ops, text) = d.frame()
+    assert input == 0 && blur == 1
+    assert codes(ops) == [11, 11]
+    assert ops[4] == 0 && ops[5] == 1 && ops[6] == plasma.web.FIELD_VALUE
+    assert ops[11] == 1 && ops[12] == 2 && ops[14] == plasma.web.FIELD_KEY
+    assert text == "inputblur"
+    let p = plasma.web.Pieces.read("abc\0\0Enter\0")
+    assert p.next() == .Some("abc") && p.next() == .Some("") && p.next() == .Some("Enter") && p.next() is .None
+}
+
+test "properties, classes, styles and calls" {
+    let d = plasma.web.Dom.new()
+    d.set_prop(3, "value", "hi")
+    d.set_flag(3, "checked", true)
+    d.toggle_class(3, "done", false)
+    d.set_style(3, "width", "2px")
+    d.remove_style(3, "width")
+    d.call(3, "focus")
+    let (ops, text) = d.frame()
+    assert codes(ops) == [15, 16, 17, 18, 19, 20]
+    assert text == "valuehicheckeddonewidth2pxwidthfocus"
+}
+
+test "hydrating drops writes and inserts, keeps handlers and calls, and claims elements" {
+    let d = plasma.web.Dom.new()
+    let click = d.event("click")
+    let _ = d.frame()
+    d.hydrate(0)
+    let el = d.element("h2", plasma.web.HTML_NS)
+    d.set_prop(el, "value", "x")
+    d.set_flag(el, "hidden", true)
+    d.toggle_class(el, "a", true)
+    d.set_style(el, "color", "red")
+    d.spread(el, [], [.Attr { name: "title", value: "t" }, .On { event: click, handler: 4, data: 0 }])
+    d.insert(0, plasma.web.NONE, [el])
+    d.call(el, "focus")
+    let t = d.text_node("x")
+    let (ops, _) = d.frame()
+    assert codes(ops) == [26, 10, 20, 26]
+    assert ops[1] == el && ops[2] == 0 && ops[ops.len() - 2] == t
+    // Paused: what the server did not write is made.
+    let was = d.pause_claim()
+    let made = d.element("div", plasma.web.HTML_NS)
+    d.insert(0, plasma.web.NONE, [made])
+    d.resume_claim(was)
+    assert d.claiming
+    d.hydrated()
+    let (ops, _) = d.frame()
+    assert codes(ops) == [21, 7]
+}
+
+test "a portal: markers in its mount, content before the end one, all out when it closes" {
+    let d = plasma.web.Dom.new()
+    let body = d.find("body")
+    let p = d.portal(body, 0)
+    let el = d.element("div", plasma.web.HTML_NS)
+    d.insert(p.mount, p.end, [el])
+    let (ops, text) = d.frame()
+    assert codes(ops) == [25, 23, 21, 7]
+    assert text == "bodydiv"
+    assert ops[5] == p.start && ops[6] == body && ops[7] == 0
+    assert p.end == p.start + 1
+    d.portal_close(p)
+    d.release(el, 1)
+    let (ops, _) = d.frame()
+    assert codes(ops) == [24, 12, 12]
+    assert ops[1] == p.start && ops[2] == p.end
+}
+
+// ----- swaps, over a runtime whose cleanups log -----------------------------------
+
+priv enum K {
+    /// A row's cleanup: logs its number.
+    Gone(u64)
+}
+
+priv struct S {
+    dom: plasma.web.Dom
+    log: Vec<u64>
+}
+
+impl plasma.App<u64, S> for K {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<K, u64, S>) -> u64 { 0 }
+    fn apply(k: Self, mut rt: plasma.Runtime<K, u64, S>, value: u64) {}
+    fn clean(k: Self, mut rt: plasma.Runtime<K, u64, S>) {
+        match k { .Gone(n) => rt.state.log.push(n) }
+    }
+}
+
+priv fn build(mut rt: plasma.Runtime<K, u64, S>, key: u64) -> Vec<u32> {
+    let a = rt.state.dom.element("p", plasma.web.HTML_NS)
+    let b = rt.state.dom.element("p", plasma.web.HTML_NS)
+    rt.on_cleanup(.Gone(key))
+    [a, b]
+}
+
+test "a swap builds once per key, under its own owner, and disposes what it showed" {
+    let rt: plasma.Runtime<K, u64, S> = plasma.Runtime.new(S { dom: plasma.web.Dom.new(), log: [] })
+    let s = plasma.web.Swap.new(mut rt)
+    assert !s.showing()
+    assert s.update(mut rt, 1, build)
+    let first = s.nodes.clone()
+    assert first.len() == 2 && s.dead.len() == 0
+    rt.state.dom.place(0, plasma.web.NONE, s)
+    let (ops, _) = rt.state.dom.frame()
+    assert codes(ops) == [21, 21, 7]
+    // The same key: nothing.
+    assert !s.update(mut rt, 1, build)
+    assert rt.state.log.len() == 0
+    // Another: the first is disposed (its cleanup ran) and its nodes go.
+    assert s.update(mut rt, 2, build)
+    assert rt.state.log == [1]
+    assert s.dead == first && s.key() == 2
+    rt.state.dom.place(0, 9, s)
+    let (ops, _) = rt.state.dom.frame()
+    assert codes(ops) == [21, 21, 8, 8, 7]
+    assert ops[ops.len() - 4] == 9
+    // Hidden: disposed, nothing shown.
+    assert s.hide(mut rt)
+    assert rt.state.log == [1, 2]
+    assert !s.showing() && s.nodes.len() == 0 && s.dead.len() == 2
+    assert !s.hide(mut rt)
+}

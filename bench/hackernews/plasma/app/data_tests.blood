@@ -105,20 +105,20 @@ test "a story's page payload leaves out what its markup holds, and is filled fro
     held_of(mut b, s.comments)
     let pieces = b.finish()
     let filled = read.clone()
-    assert hn.fill_held(mut filled, plasma.web.Held.read(pieces.clone()))
+    assert hn.fill_held(mut filled, plasma.web.Pieces.read(pieces.clone()))
     assert filled == s
     // One piece short, or one over: not filled.
     let n = std.text.len(pieces)
     let cut = n - 1
     while cut > 0 && std.text.byte(pieces, cut - 1) != 0 { cut -= 1 }
     let short = read.clone()
-    assert !hn.fill_held(mut short, plasma.web.Held.read(pieces[0..cut].clone()))
+    assert !hn.fill_held(mut short, plasma.web.Pieces.read(pieces[0..cut].clone()))
     let over = read.clone()
     let more = std.text.Builder.from_str(pieces)
     more.push_str("x\0")
-    assert !hn.fill_held(mut over, plasma.web.Held.read(more.finish()))
+    assert !hn.fill_held(mut over, plasma.web.Pieces.read(more.finish()))
     let none = read.clone()
-    assert !hn.fill_held(mut none, plasma.web.Held.read(""))
+    assert !hn.fill_held(mut none, plasma.web.Pieces.read(""))
     }
 }
 
