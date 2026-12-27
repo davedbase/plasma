@@ -61,6 +61,10 @@ const PARKED: u32 = 8388608
 const BLOCKED: u32 = 16777216
 /// This run of an async memo asked.
 const ASKED: u32 = 33554432
+/// An optimistic memo (`rt.optimistic`).
+const OPTIMISTIC: u32 = 67108864
+/// An optimistic memo showing an action's value: its runs go to `truth`.
+const OVERRIDE: u32 = 134217728
 /// Nodes `dispose_children` cannot free in one step:
 /// DISPOSED | FREE | RECOMPUTING | EFFECT.
 const LONG: u32 = 8728
@@ -184,6 +188,19 @@ pub struct Runtime<K, V, S> {
     deferred_render: Vec<u32>
     deferred_user: Vec<u32>
     held_trims: Vec<u32>
+    /// Actions by handle: the transaction each holds open (NIL once done),
+    /// the slot's generation, and the free slots.
+    actions: Vec<u32>
+    action_gen: Vec<u32>
+    free_action: Vec<u32>
+    /// By node: an overridden optimistic memo's own last value.
+    truth: Vec<Option<V>>
+    /// By node: the transaction whose action overrides it, or NIL.
+    over_tx: Vec<u32>
+    /// Optimistic values to show at the next flush.
+    shows: Vec<Write<V>>
+    /// An action is done: the next flush has a landing to look for.
+    land_due: bool
     pub stats: Stats
     /// The app's own state, for applies and cleanups to change.
     pub state: S
@@ -197,7 +214,7 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
         txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], stats: Stats {}, state,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, stats: Stats {}, state,
     }
 }
 
@@ -543,7 +560,9 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
     let x = i.to_u64()
     let node = rt.nodes[x]
     let generation = node.generation
-    rt.nodes[x] = Node { flags: (node.flags & ~(STALE | IN_HEAP | DORMANT | BLOCKED | ASKED)) | RECOMPUTING, track: rt.version, deps_tail: NIL, ..node }
+    rt.nodes[x].flags = (node.flags & ~(STALE | IN_HEAP | DORMANT | BLOCKED | ASKED)) | RECOMPUTING
+    rt.nodes[x].track = rt.version
+    rt.nodes[x].deps_tail = NIL
     let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
     let prev_observer = rt.observer
     let prev_owner = rt.owner
@@ -968,6 +987,12 @@ priv struct Tx {
     user: Vec<u32>
     /// Effects that read a held node's committed value.
     reruns: Vec<u32>
+    /// Actions still running: the transaction lands only after them.
+    open: u32
+    /// Signals an action wrote: their readers learn at the landing.
+    writes: Vec<u32>
+    /// Optimistic memos its actions override.
+    overrides: Vec<u32>
 }
 
 /// An async memo: `kind`'s run asks with `rt.ask()`, and the memo is not
@@ -1042,6 +1067,8 @@ priv fn plasma.Runtime.grow_async<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u
         rt.staged.push(.None)
         rt.tx_of.push(NIL)
         rt.flight_of.push(NIL)
+        rt.truth.push(.None)
+        rt.over_tx.push(NIL)
     }
 }
 
@@ -1116,6 +1143,12 @@ priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq 
     let f = rt.nodes[x].flags
     let blocked = f & BLOCKED != 0
     let asked = f & ASKED != 0
+    if f & OVERRIDE != 0 && !blocked {
+        // Shown: the action's value. The memo's own value waits in `truth`.
+        rt.trim_tail(i)
+        rt.truth[x] = .Some(move value)
+        return
+    }
     // A re-run of a held computation joins its hold.
     if f & HELD != 0 { rt.join(rt.tx_of[x]) }
     let f = rt.nodes[x].flags
@@ -1231,7 +1264,7 @@ priv fn plasma.Runtime.new_tx<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> u32 {
         return t
     }
     let t = rt.txs.len().to_u32()
-    rt.txs.push(Tx { live: true, nodes: [], render: [], user: [], reruns: [] })
+    rt.txs.push(Tx { live: true, nodes: [], render: [], user: [], reruns: [], open: 0, writes: [], overrides: [] })
     t
 }
 
@@ -1267,6 +1300,9 @@ priv fn plasma.Runtime.merge<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, i
     for k in 0..user.len() { rt.txs[to].user.push(user[k]) }
     let reruns = std.mem.take(mut rt.txs[from].reruns)
     for k in 0..reruns.len() { rt.txs[to].reruns.push(reruns[k]) }
+    if rt.txs[from].open != 0 || !rt.txs[from].writes.is_empty() || !rt.txs[from].overrides.is_empty() {
+        rt.merge_actions(t, into)
+    }
     rt.txs[from].live = false
     rt.free_tx.push(t)
 }
@@ -1383,12 +1419,14 @@ priv fn plasma.Runtime.flush_async<K: plasma.App<V, S> + std.Storable, V: std.Eq
     loop {
         rt.sweep_dormant()
         rt.stage_writes()
+        if !rt.shows.is_empty() { rt.show_optimistic() }
         if rt.heap_len == 0 && rt.render_queue.is_empty() && rt.user_queue.is_empty() && rt.writes.is_empty()
-            && rt.stage_list.is_empty() && rt.flush_tx == NIL
+            && rt.stage_list.is_empty() && rt.flush_tx == NIL && !rt.land_due
         {
             break
         }
         rt.run_heap()
+        rt.land_due = false
         rt.seam()
         rt.run_effects()
         if !rt.deferred_render.is_empty() || !rt.deferred_user.is_empty() { rt.release_deferred() }
@@ -1429,6 +1467,7 @@ priv fn plasma.Runtime.release_deferred<K, V, S>(mut rt: plasma.Runtime<K, V, S>
 /// Whether something still waits in transaction `u`: a render effect it holds
 /// is not ready, or a flight it holds is read by one that is not.
 priv fn plasma.Runtime.tx_blocked<K, V, S>(rt: plasma.Runtime<K, V, S>, u: u32) -> bool {
+    if rt.txs[u.to_u64()].open != 0 { return true }
     let nodes = rt.txs[u.to_u64()].nodes
     for k in 0..nodes.len() {
         let n = nodes[k]
@@ -1480,6 +1519,7 @@ priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
     }
     // The held runs follow this flush's own; when a reader re-derives next
     // round they wait for it, ahead of that round's own runs.
+    if !rt.txs[ux].writes.is_empty() || !rt.txs[ux].overrides.is_empty() { rt.land_actions(u) }
     let render = std.mem.take(mut rt.txs[ux].render)
     let user = std.mem.take(mut rt.txs[ux].user)
     if frame {
@@ -1491,4 +1531,167 @@ priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
     }
     rt.txs[ux].live = false
     rt.free_tx.push(u)
+}
+
+// ----- optimistic values and actions ----------------------------------------
+//
+// An action is a transaction an app opens with `rt.action()` and closes with
+// `rt.action_done(a)`: what it writes with `rt.action_set` is held until the
+// action is done and nothing else in its transaction waits (async it started,
+// say), then lands as one. A write to an optimistic memo shows at once (from
+// the next flush) and stays until that landing; then the memo is its own
+// value again, re-derived on the landed world, and readers hear of it only if
+// that differs from what they were shown. Actions that override the same
+// memo, or write the same signal, are one transaction.
+
+/// An action under way, from `rt.action()`.
+@derive(Copy, Eq, Show)
+pub struct Action {
+    pub index: u32
+    pub generation: u32
+}
+
+/// A memo an action can override with `rt.action_set` (Solid's
+/// `createOptimistic` over a computation).
+pub fn plasma.Runtime.optimistic<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) -> Id {
+    rt.async_live += 1
+    let id = rt.memo(move kind)
+    let i = id.index
+    rt.grow_async(i)
+    rt.nodes[i.to_u64()].flags |= OPTIMISTIC
+    id
+}
+
+/// Open an action: its writes land together when it is done.
+pub fn plasma.Runtime.action<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> Action {
+    rt.async_live += 1
+    let t = rt.new_tx()
+    rt.txs[t.to_u64()].open += 1
+    if !rt.free_action.is_empty() {
+        let k = rt.free_action[rt.free_action.len() - 1]
+        rt.free_action.truncate(rt.free_action.len() - 1)
+        rt.actions[k.to_u64()] = t
+        return Action { index: k, generation: rt.action_gen[k.to_u64()] }
+    }
+    rt.actions.push(t)
+    rt.action_gen.push(0)
+    Action { index: (rt.actions.len() - 1).to_u32(), generation: 0 }
+}
+
+/// The transaction action `a` holds open, or NIL if it is done.
+priv fn plasma.Runtime.action_tx<K, V, S>(rt: plasma.Runtime<K, V, S>, a: Action) -> u32 {
+    let k = a.index.to_u64()
+    if k >= rt.actions.len() || rt.action_gen[k] != a.generation { return NIL }
+    rt.actions[k]
+}
+
+/// The action is done: its transaction lands at the next flush that finds
+/// nothing else in it waiting.
+pub fn plasma.Runtime.action_done<K, V, S>(mut rt: plasma.Runtime<K, V, S>, a: Action) {
+    let t = rt.action_tx(a)
+    if t == NIL { return }
+    let k = a.index.to_u64()
+    rt.actions[k] = NIL
+    rt.action_gen[k] = if rt.action_gen[k] == std.u32.MAX { 0 } else { rt.action_gen[k] + 1 }
+    rt.free_action.push(a.index)
+    rt.txs[t.to_u64()].open -= 1
+    rt.land_due = true
+}
+
+/// A write that is part of action `a`. To an optimistic memo: shown from the
+/// next flush until the action lands. To a signal: held until it lands.
+pub fn plasma.Runtime.action_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, a: Action, id: Id, move value: V) {
+    let i = rt.index(id)
+    let t = rt.action_tx(a)
+    if i == NIL || t == NIL { return }
+    rt.grow_async(i)
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    if f & OPTIMISTIC != 0 {
+        let o = rt.over_tx[x]
+        if o == NIL {
+            rt.over_tx[x] = t
+            rt.txs[t.to_u64()].overrides.push(i)
+        } else if o != t {
+            rt.merge(t, o)
+        }
+        rt.shows.push(Write { node: i, value: .Some(move value) })
+        return
+    }
+    if f & SIGNAL == 0 { return }
+    // A signal another transaction holds: the two are one.
+    let u = if f & HELD != 0 && rt.tx_of[x] != t { rt.merge(t, rt.tx_of[x]); rt.tx_of[x] } else { t }
+    if f & HELD == 0 {
+        rt.nodes[x].flags |= HELD | STAGED
+        rt.tx_of[x] = u
+        rt.txs[u.to_u64()].nodes.push(i)
+    }
+    rt.txs[u.to_u64()].writes.push(i)
+    rt.staged[x] = .Some(move value)
+}
+
+/// The start of a flush: optimistic values go on show, and their readers
+/// re-run.
+@cold
+priv fn plasma.Runtime.show_optimistic<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let shows = std.mem.take(mut rt.shows)
+    for k in 0..shows.len() {
+        let i = shows[k].node
+        let x = i.to_u64()
+        let .Some(v) = std.mem.replace(mut shows[k].value, .None) else { continue }
+        if rt.nodes[x].flags & (FREE | DISPOSED) != 0 || rt.over_tx[x] == NIL { continue }
+        if rt.nodes[x].flags & OVERRIDE == 0 {
+            // The memo's own value, for when the override ends.
+            rt.nodes[x].flags |= OVERRIDE
+            rt.truth[x] = .Some(rt.values[x].clone())
+        }
+        if rt.values[x] != v {
+            rt.values[x] = move v
+            rt.insert_subs(i)
+        }
+    }
+    shows.clear()
+    rt.shows = move shows
+}
+
+/// Action bookkeeping follows a merge of transaction `t` into `into`.
+@cold
+priv fn plasma.Runtime.merge_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, into: u32) {
+    let from = t.to_u64()
+    let to = into.to_u64()
+    rt.txs[to].open += rt.txs[from].open
+    rt.txs[from].open = 0
+    for k in 0..rt.actions.len() { if rt.actions[k] == t { rt.actions[k] = into } }
+    let writes = std.mem.take(mut rt.txs[from].writes)
+    for k in 0..writes.len() { rt.txs[to].writes.push(writes[k]) }
+    let overrides = std.mem.take(mut rt.txs[from].overrides)
+    for k in 0..overrides.len() {
+        let o = overrides[k]
+        if rt.over_tx[o.to_u64()] == t { rt.over_tx[o.to_u64()] = into }
+        rt.txs[to].overrides.push(o)
+    }
+}
+
+/// A landing's actions: the signals they wrote tell their readers (the
+/// values committed with the transaction's nodes), and each override ends,
+/// its memo re-derived on the landed world.
+@cold
+priv fn plasma.Runtime.land_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, u: u32) {
+    let ux = u.to_u64()
+    let writes = std.mem.take(mut rt.txs[ux].writes)
+    for k in 0..writes.len() {
+        let i = writes[k]
+        if rt.nodes[i.to_u64()].flags & FREE == 0 { rt.insert_subs(i) }
+    }
+    let overrides = std.mem.take(mut rt.txs[ux].overrides)
+    for k in 0..overrides.len() {
+        let i = overrides[k]
+        let x = i.to_u64()
+        if rt.over_tx[x] != u { continue }
+        rt.over_tx[x] = NIL
+        rt.truth[x] = .None
+        if rt.nodes[x].flags & (FREE | DISPOSED) != 0 { continue }
+        rt.nodes[x].flags &= ~OVERRIDE
+        rt.heap_insert(i)
+    }
 }
