@@ -48,6 +48,6 @@ blood test --engine vm --timeout 600   # without Clang; native needs Clang 16+
 Needs Clang 16+ and `wasm-ld`.
 
 ```sh
-blood build bench.plasma.root --emit cdylib --target wasm32-unknown-unknown -o bench/out/plasma_bench.wasm
+blood build bench.plasma.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/plasma_bench.wasm
 cd bench/js && npm ci && node driver.mjs ../out/plasma_bench.wasm
 ```
