@@ -1,0 +1,242 @@
+namespace plasma.bound
+
+// Error and loading boundaries, against what @solidjs/signals 2.0.4 does
+// with createErrorBoundary and createLoadingBoundary (probes of the same
+// programs).
+
+priv struct Log {
+    /// Applies: 1000 + v for the content's render effect, 2000 + v for the
+    /// boundary's reader, 3000 + v for an effect outside it.
+    applied: Vec<i64>
+    b: plasma.Boundary
+    /// The memo the content made.
+    m: plasma.Id
+    ticket: plasma.Ticket
+    /// `Once` throws while this is set.
+    fails: bool
+}
+
+@derive(Copy)
+priv enum Calc {
+    /// Throws when the signal is 1 or 3.
+    Src(plasma.Id)
+    /// Error content: makes `Src` and a render effect over it.
+    ErrContent(plasma.Id)
+    /// The error fallback: 900 + the digit of the error it shows.
+    ErrFallback
+    /// An async memo: asks; the answer is ten times the page.
+    Data(plasma.Id)
+    /// Loading content: a render effect over `Data`.
+    LoadContent(plasma.Id)
+    LoadFallback
+    /// A render effect over the content memo the content made.
+    R(plasma.Id)
+    /// The boundary's reader: the fallback's value, or (content showing)
+    /// the memo's.
+    Out
+    /// The boundary's reader: the fallback's value, or 0 (content showing).
+    OutPlain
+    /// A render effect outside the boundary.
+    Other(plasma.Id)
+    /// A render effect whose apply throws at 1 (4000 + v otherwise).
+    Throwing(plasma.Id)
+    /// Throws at 5 while `fails` is set.
+    Once(plasma.Id)
+    /// Content: `Throwing` over the signal, and `Once` with an effect over it.
+    MixContent(plasma.Id)
+    /// 900 + 11 for "apply1", + 55 for "once".
+    MixFallback
+}
+
+priv const SHOWS_CONTENT: i64 = -1
+
+impl plasma.App<i64, Log> for Calc {
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, Log>) -> i64 {
+        match k {
+            .Src(x) => {
+                let v = rt.get(x)
+                if v == 1 || v == 3 {
+                    rt.throw_error("bad${v}")
+                    return 0
+                }
+                v
+            }
+            .ErrContent(x) => {
+                let m = rt.memo(.Src(x))
+                rt.state.m = m
+                rt.render_effect(.R(m))
+                SHOWS_CONTENT
+            }
+            .ErrFallback => {
+                let e = rt.caught(rt.state.b)
+                if e == "bad1" { 901 } else if e == "bad3" { 903 } else { 900 }
+            }
+            .Data(page) => {
+                let v = rt.get(page)
+                rt.state.ticket = rt.ask()
+                v * 10
+            }
+            .LoadContent(data) => {
+                rt.state.m = data
+                rt.render_effect(.R(data))
+                SHOWS_CONTENT
+            }
+            .LoadFallback => 500,
+            .R(m) => rt.get(m),
+            .Out => {
+                let b = rt.state.b
+                let v = rt.boundary_show(b)
+                let m = rt.state.m
+                if v == SHOWS_CONTENT { rt.get(m) } else { v }
+            }
+            .OutPlain => {
+                let b = rt.state.b
+                let v = rt.boundary_show(b)
+                if v == SHOWS_CONTENT { 0 } else { v }
+            }
+            .Other(s) => rt.get(s),
+            .Throwing(s) => rt.get(s),
+            .Once(x) => {
+                let v = rt.get(x)
+                if v == 5 && rt.state.fails {
+                    rt.throw_error("once")
+                    return 0
+                }
+                v
+            }
+            .MixContent(x) => {
+                rt.render_effect(.Throwing(x))
+                let m = rt.memo(.Once(x))
+                rt.render_effect(.R(m))
+                rt.state.m = m
+                SHOWS_CONTENT
+            }
+            .MixFallback => {
+                let e = rt.caught(rt.state.b)
+                if e == "apply1" { 911 } else if e == "once" { 955 } else { 900 }
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, i64, Log>, value: i64) {
+        match k {
+            .R(_) => rt.state.applied.push(1000 + value),
+            .Out | .OutPlain => rt.state.applied.push(2000 + value),
+            .Other(_) => rt.state.applied.push(3000 + value),
+            .Throwing(_) => {
+                if value == 1 {
+                    rt.throw_error("apply${value}")
+                    return
+                }
+                rt.state.applied.push(4000 + value)
+            }
+            _ => {}
+        }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, i64, Log>) {}
+}
+
+priv fn rt_new() -> plasma.Runtime<Calc, i64, Log> {
+    plasma.Runtime.new<Calc, i64, Log>(Log {
+        applied: [], b: plasma.Boundary { index: 0 }, m: plasma.Id { index: 0, generation: 0 },
+        ticket: plasma.Ticket { index: std.u32.MAX }, fails: true,
+    })
+}
+
+test "an error boundary shows its fallback until what threw runs well again" {
+    let rt = rt_new()
+    let x = rt.signal(0)
+    rt.root { rt, move _owner =>
+        rt.state.b = rt.error_boundary(.ErrContent(x), .ErrFallback)
+        rt.render_effect(.Out)
+    }
+    rt.flush()
+    assert rt.state.applied == [1000, 2000]
+    rt.set(x, 1)
+    rt.flush()
+    // The content's effect does not apply what threw; the fallback shows.
+    assert rt.state.applied == [1000, 2000, 2901]
+    rt.set(x, 3)
+    rt.flush()
+    // Another error while it shows: the fallback hears of it.
+    assert rt.state.applied == [1000, 2000, 2901, 2903]
+    rt.set(x, 2)
+    rt.flush()
+    // Recovered: the content's effect first, then the boundary shows it.
+    assert rt.state.applied == [1000, 2000, 2901, 2903, 1002, 2002]
+    rt.set(x, 4)
+    rt.flush()
+    assert rt.state.applied == [1000, 2000, 2901, 2903, 1002, 2002, 1004, 2004]
+    assert rt.uncaught().len() == 0
+}
+
+test "a loading boundary shows its fallback until its content is ready once" {
+    let rt = rt_new()
+    let page = rt.signal(1)
+    let other = rt.signal(0)
+    rt.root { rt, move _owner =>
+        let data = rt.async_memo(.Data(page))
+        rt.state.b = rt.loading_boundary(.LoadContent(data), .LoadFallback)
+        rt.render_effect(.Out)
+        rt.render_effect(.Other(other))
+    }
+    rt.flush()
+    // Behind the fallback, what waits holds nothing outside it.
+    assert rt.state.applied == [2500, 3000]
+    rt.set(other, 1)
+    rt.flush()
+    assert rt.state.applied == [2500, 3000, 3001]
+    rt.answer(rt.state.ticket, 10)
+    rt.flush()
+    assert rt.state.applied == [2500, 3000, 3001, 1010, 2010]
+    // Shown once: a later wait holds the content as it was (a transaction),
+    // and what is outside goes on.
+    rt.set(page, 2)
+    rt.flush()
+    rt.set(other, 2)
+    rt.flush()
+    assert rt.state.applied == [2500, 3000, 3001, 1010, 2010, 3002]
+    rt.answer(rt.state.ticket, 20)
+    rt.flush()
+    assert rt.state.applied == [2500, 3000, 3001, 1010, 2010, 3002, 1020, 2020]
+}
+
+test "an effect whose apply throws shows the fallback; reset re-runs what threw" {
+    let rt = rt_new()
+    let x = rt.signal(0)
+    rt.root { rt, move _owner =>
+        rt.state.b = rt.error_boundary(.MixContent(x), .MixFallback)
+        rt.render_effect(.OutPlain)
+    }
+    rt.flush()
+    assert rt.state.applied == [4000, 1000, 2000]
+    rt.state.applied.clear()
+    rt.set(x, 1)
+    rt.flush()
+    // The other effects under it still apply.
+    assert rt.state.applied == [1001, 2911]
+    rt.state.applied.clear()
+    rt.set(x, 2)
+    rt.flush()
+    assert rt.state.applied.len() == 3 && rt.state.applied.contains(4002) && rt.state.applied.contains(1002) && rt.state.applied.contains(2000)
+    rt.state.applied.clear()
+    rt.set(x, 5)
+    rt.flush()
+    assert rt.state.applied == [4005, 2955]
+    rt.state.applied.clear()
+    rt.state.fails = false
+    rt.reset(rt.state.b)
+    rt.flush()
+    assert rt.state.applied == [1005, 2000]
+}
+
+test "an error no boundary catches is reported" {
+    let rt = rt_new()
+    let x = rt.signal(0)
+    let m = rt.memo(.Src(x))
+    rt.root { rt, move _owner => rt.render_effect(.R(m)) }
+    rt.flush()
+    rt.set(x, 1)
+    rt.flush()
+    assert rt.uncaught().len() >= 1 && rt.uncaught()[0] == "bad1"
+    assert rt.state.applied == [1000]
+}

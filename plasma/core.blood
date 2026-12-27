@@ -65,6 +65,16 @@ const ASKED: u32 = 33554432
 const OPTIMISTIC: u32 = 67108864
 /// An optimistic memo showing an action's value: its runs go to `truth`.
 const OVERRIDE: u32 = 134217728
+/// This run threw (or read something errored).
+const THROWN: u32 = 268435456
+/// Holds an error: its value is its last good one, and its readers take
+/// the error when they read it.
+const ERRORED: u32 = 536870912
+/// An owner that is a boundary.
+const BOUNDARY: u32 = 1073741824
+/// A boundary's output: what it reads under the boundary does not pass its
+/// status on.
+const CATCHER: u32 = 2147483648
 /// Nodes `dispose_children` cannot free in one step:
 /// DISPOSED | FREE | RECOMPUTING | EFFECT.
 const LONG: u32 = 8728
@@ -207,6 +217,14 @@ pub struct Runtime<K, V, S> {
     free_sobj: Vec<u32>
     /// By node: the store a projection writes, or NIL (grown on demand).
     proj: Vec<u32>
+    // Boundaries.
+    bounds: Vec<Bound<K>>
+    /// By node: the boundary a boundary owner or output is (grown on demand).
+    bound_of: Vec<u32>
+    /// By node: the error it holds (grown on demand).
+    errs: Vec<str>
+    /// Errors no boundary caught.
+    uncaught: Vec<str>
     pub stats: Stats
     /// The app's own state, for applies and cleanups to change.
     pub state: S
@@ -220,7 +238,7 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
         txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], stats: Stats {}, state,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], errs: [], uncaught: [], stats: Stats {}, state,
     }
 }
 
@@ -390,14 +408,14 @@ priv fn plasma.Runtime.prepare_read<K: plasma.App<V, S> + std.Storable, V: std.E
 /// The node's value, tracked by the running computation.
 pub fn plasma.Runtime.get<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> V {
     let i = rt.prepare_read(id)
-    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD) != 0 { return rt.read_slow(i) }
+    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD | ERRORED) != 0 { return rt.read_slow(i) }
     rt.values[i.to_u64()].clone()
 }
 
 /// Apply `f` to the node's value where it lies, tracked.
 pub fn plasma.Runtime.with<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S, R>(mut rt: plasma.Runtime<K, V, S>, id: Id, f: (view V) -> R) -> R {
     let i = rt.prepare_read(id)
-    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD) != 0 {
+    if rt.async_live != 0 && rt.nodes[i.to_u64()].flags & (STAGED | PENDING | HELD | ERRORED) != 0 {
         let v = rt.read_slow(i)
         return f(v)
     }
@@ -561,9 +579,9 @@ priv fn plasma.Runtime.release<K: plasma.App<V, S> + std.Storable, V: std.Eq + s
 // ----- the heap ---------------------------------------------------------------
 
 priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
-    rt.reset_owner(i)
-    rt.version = if rt.version == std.u32.MAX { 1 } else { rt.version + 1 }
     let x = i.to_u64()
+    if rt.nodes[x].first_child != NIL || rt.nodes[x].cleanups != NIL { rt.reset_owner(i) }
+    rt.version = if rt.version == std.u32.MAX { 1 } else { rt.version + 1 }
     let node = rt.nodes[x]
     let generation = node.generation
     rt.nodes[x].flags = (node.flags & ~(STALE | IN_HEAP | DORMANT | BLOCKED | ASKED)) | RECOMPUTING
@@ -792,8 +810,11 @@ priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.E
     rt.observer = prev_observer
     rt.owner = prev_owner
     rt.stats.applies += 1
-    if rt.nodes[x].generation == generation && rt.nodes[x].flags & (DISPOSED | FREE) == 0 {
+    let after = rt.nodes[x].flags
+    if rt.nodes[x].generation == generation && after & (DISPOSED | FREE) == 0 {
         rt.kinds[x] = .Some(move kind)
+        // Only `throw_error` sets it.
+        if after & THROWN != 0 { rt.apply_threw(e) }
     }
 }
 
@@ -1147,6 +1168,10 @@ priv fn plasma.Runtime.stage_write<K, V: std.Eq + std.Clone + std.Storable, S>(m
 priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V, first: bool) {
     let x = i.to_u64()
     let f = rt.nodes[x].flags
+    if f & (THROWN | ERRORED) != 0 {
+        if rt.settle_error(i, first) { return }
+        f = rt.nodes[x].flags
+    }
     let blocked = f & BLOCKED != 0
     let asked = f & ASKED != 0
     if f & OVERRIDE != 0 && !blocked {
@@ -1169,6 +1194,7 @@ priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq 
         if first { rt.nodes[x].flags |= UNINIT }
         if f & EFFECT != 0 {
             rt.nodes[x].flags |= PENDING
+            if rt.bounds.len() != 0 { rt.wait_under(i) }
             // A waiting observer holds the flush (or the mount).
             rt.join(NIL)
             rt.list_stage(i)
@@ -1192,6 +1218,7 @@ priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq 
     let was_pending = f & PENDING != 0
     rt.nodes[x].flags &= ~PENDING
     if f & EFFECT != 0 {
+        if was_pending && rt.bounds.len() != 0 { rt.unwait(i) }
         rt.stage(i, move value)
         rt.queue_effect(i)
         return
@@ -1230,6 +1257,7 @@ priv fn plasma.Runtime.read_slow<K, V: std.Clone, S>(mut rt: plasma.Runtime<K, V
     let x = i.to_u64()
     let f = rt.nodes[x].flags
     let r = rt.observer
+    if f & ERRORED != 0 { return rt.read_errored(i) }
     if f & HELD != 0 {
         if r == NIL { return rt.values[x].clone() }
         let t = rt.tx_of[x]
@@ -1474,13 +1502,13 @@ priv fn plasma.Runtime.release_deferred<K, V, S>(mut rt: plasma.Runtime<K, V, S>
 /// is not ready, or a flight it holds is read by one that is not.
 priv fn plasma.Runtime.tx_blocked<K, V, S>(rt: plasma.Runtime<K, V, S>, u: u32) -> bool {
     if rt.txs[u.to_u64()].open != 0 { return true }
-    let nodes = rt.txs[u.to_u64()].nodes
-    for k in 0..nodes.len() {
-        let n = nodes[k]
+    let ux = u.to_u64()
+    for k in 0..rt.txs[ux].nodes.len() {
+        let n = rt.txs[ux].nodes[k]
         let f = rt.nodes[n.to_u64()].flags
         if f & (FREE | DISPOSED) != 0 || rt.tx_of[n.to_u64()] != u || f & PENDING == 0 { continue }
         if f & EFFECT != 0 {
-            if f & RENDER != 0 { return true }
+            if f & RENDER != 0 && (rt.bounds.len() == 0 || !rt.behind_fallback(n)) { return true }
             continue
         }
         let l = rt.nodes[n.to_u64()].subs_head
@@ -2355,4 +2383,317 @@ priv fn plasma.Runtime.reconcile_keyed<K: plasma.App<V, S> + std.Storable, V: st
     rt.spare_slots = move old
     if m < n { rt.past_end(o, m) }
     if m != n { rt.reshaped(o) }
+}
+
+// ----- errors and boundaries ----------------------------------------------------
+//
+// Solid's error status and its `createErrorBoundary` and
+// `createLoadingBoundary`. A run throws with `rt.throw_error(msg)` (and
+// should return at once: its value is not used); a computation that reads
+// an errored one takes its error. The nearest error boundary above an
+// errored computation (by ownership) shows its fallback until nothing under
+// it is errored: a good run clears an error. A loading boundary shows its
+// fallback until its content has shown once, and what waits behind a
+// fallback holds no flush. Everything here runs on the async path.
+
+/// A boundary.
+@derive(Copy, Eq, Show)
+pub struct Boundary {
+    pub index: u32
+}
+
+priv struct Bound<K> {
+    loading: bool
+    /// The boundary's owner: what is under it is under the boundary.
+    owner: u32
+    /// The content memo, under `owner`.
+    content: u32
+    /// The output: the computation that calls `boundary_show`, or NIL.
+    output: u32
+    /// The fallback's computation, while it does not show (its memo has it
+    /// while it shows).
+    fallback_kind: Option<K>
+    /// The fallback memo while it shows, or NIL; under `fowner`, beside the
+    /// boundary.
+    fallback: u32
+    fowner: u32
+    /// What under it is errored (error) or waits (loading).
+    waits: Vec<u32>
+    /// The latest error caught.
+    error: str
+    /// Loading: the content has shown.
+    shown: bool
+}
+
+/// An error boundary: `content` computed under it, `fallback` shown instead
+/// while an error from under it is unhandled. Read it with a computation
+/// that returns `rt.boundary_show(b)`.
+pub fn plasma.Runtime.error_boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move content: K, move fallback: K) -> Boundary {
+    rt.boundary(false, move content, move fallback)
+}
+
+/// A loading boundary: `fallback` shown until `content`, and everything
+/// under it, has been ready once.
+pub fn plasma.Runtime.loading_boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move content: K, move fallback: K) -> Boundary {
+    rt.boundary(true, move content, move fallback)
+}
+
+priv fn plasma.Runtime.boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, loading: bool, move content: K, move fallback: K) -> Boundary {
+    rt.async_live += 1
+    let b = rt.bounds.len().to_u32()
+    let fowner = rt.alloc(ROOT, .None, std.Default.default<V>())
+    let owner = rt.alloc(ROOT | BOUNDARY, .None, std.Default.default<V>())
+    rt.bound_at(owner, b)
+    rt.bounds.push(Bound {
+        loading, owner, content: NIL, output: NIL, fallback_kind: .Some(move fallback), fallback: NIL, fowner,
+        waits: [], error: "", shown: false,
+    })
+    let prev_owner = rt.owner
+    let prev_observer = rt.observer
+    rt.owner = owner
+    rt.observer = NIL
+    let c = rt.memo(move content)
+    rt.owner = prev_owner
+    rt.observer = prev_observer
+    rt.bounds[b.to_u64()].content = rt.index(c)
+    Boundary { index: b }
+}
+
+priv fn plasma.Runtime.bound_at<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, b: u32) {
+    while rt.bound_of.len() <= i.to_u64() { rt.bound_of.push(NIL) }
+    rt.bound_of[i.to_u64()] = b
+}
+
+/// What a boundary shows: its content's value, or its fallback's. Call it
+/// from the computation that reads the boundary.
+pub fn plasma.Runtime.boundary_show<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, b: Boundary) -> V {
+    let o = rt.observer
+    if o != NIL {
+        rt.nodes[o.to_u64()].flags |= CATCHER
+        rt.bounds[b.index.to_u64()].output = o
+    }
+    let shown = rt.show_node(b.index)
+    if shown == NIL { return std.Default.default<V>() }
+    rt.read_node(shown)
+}
+
+/// The node boundary `b` shows now: its fallback (made once per show,
+/// beside the boundary) or its content.
+priv fn plasma.Runtime.show_node<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, b: u32) -> u32 {
+    let bx = b.to_u64()
+    let f = rt.bounds[bx].fallback
+    if rt.shows_fallback(b) {
+        if f != NIL { return f }
+        let taken = std.mem.replace(mut rt.bounds[bx].fallback_kind, .None)
+        let .Some(kind) = move taken else { return rt.bounds[bx].content }
+        let prev_owner = rt.owner
+        let prev_observer = rt.observer
+        rt.owner = rt.bounds[bx].fowner
+        rt.observer = NIL
+        let id = rt.memo(move kind)
+        rt.owner = prev_owner
+        rt.observer = prev_observer
+        let made = rt.index(id)
+        rt.bounds[bx].fallback = made
+        return made
+    }
+    if f != NIL {
+        rt.bounds[bx].fallback = NIL
+        rt.bounds[bx].fallback_kind = std.mem.replace(mut rt.kinds[f.to_u64()], .None)
+        rt.dispose_node(f, true)
+    }
+    if rt.bounds[bx].loading { rt.bounds[bx].shown = true }
+    rt.bounds[bx].content
+}
+
+/// `get` by index.
+priv fn plasma.Runtime.read_node<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) -> V {
+    let id = rt.id_of(i)
+    rt.get(id)
+}
+
+/// The latest error boundary `b` caught (for its fallback).
+pub fn plasma.Runtime.caught<K, V, S>(rt: plasma.Runtime<K, V, S>, b: Boundary) -> str {
+    rt.bounds[b.index.to_u64()].error.clone()
+}
+
+/// Errors no boundary caught, in order.
+pub fn plasma.Runtime.uncaught<K, V, S>(rt: plasma.Runtime<K, V, S>) -> Vec<str> {
+    rt.uncaught.clone()
+}
+
+/// Re-run what threw under error boundary `b` (at the next flush), so it
+/// can recover.
+pub fn plasma.Runtime.reset<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, b: Boundary) {
+    let bx = b.index.to_u64()
+    for k in 0..rt.bounds[bx].waits.len() {
+        let n = rt.bounds[bx].waits[k]
+        if rt.nodes[n.to_u64()].flags & (FREE | DISPOSED) == 0 { rt.heap_insert(n) }
+    }
+}
+
+priv fn plasma.Runtime.shows_fallback<K, V, S>(rt: plasma.Runtime<K, V, S>, b: u32) -> bool {
+    let bx = b.to_u64()
+    if !rt.bounds[bx].loading { return rt.bounds[bx].waits.len() != 0 }
+    if rt.bounds[bx].shown { return false }
+    if rt.bounds[bx].waits.len() != 0 { return true }
+    let c = rt.bounds[bx].content
+    c != NIL && rt.nodes[c.to_u64()].flags & PENDING != 0
+}
+
+/// Throw from the running computation (its compute, or an effect's apply).
+pub fn plasma.Runtime.throw_error<K, V, S>(mut rt: plasma.Runtime<K, V, S>, msg: str) {
+    let i = if rt.observer != NIL { rt.observer } else { rt.owner }
+    if i == NIL {
+        rt.uncaught.push(msg.clone())
+        return
+    }
+    rt.async_live += 1
+    rt.set_err(i, msg.clone())
+    rt.nodes[i.to_u64()].flags |= THROWN
+}
+
+priv fn plasma.Runtime.set_err<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move msg: str) {
+    while rt.errs.len() <= i.to_u64() { rt.errs.push("") }
+    rt.errs[i.to_u64()] = move msg
+}
+
+/// A read of errored `i`: the reader takes the error, and stops tracking,
+/// as Solid's throws at this read (a boundary's output does not).
+@cold
+priv fn plasma.Runtime.read_errored<K, V: std.Clone, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) -> V {
+    let r = rt.observer
+    if r != NIL && rt.nodes[r.to_u64()].flags & CATCHER == 0 {
+        rt.take_error(r, i)
+        rt.observer = NIL
+    }
+    rt.values[i.to_u64()].clone()
+}
+
+/// Reader `r` read errored `i`: it takes the error.
+@cold
+priv fn plasma.Runtime.take_error<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32, i: u32) {
+    let msg = if i.to_u64() < rt.errs.len() { rt.errs[i.to_u64()].clone() } else { "" }
+    rt.set_err(r, move msg)
+    rt.nodes[r.to_u64()].flags |= THROWN
+}
+
+/// The nearest boundary above `i` of the kind asked, or NIL.
+priv fn plasma.Runtime.boundary_above<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32, loading: bool) -> u32 {
+    let n = rt.nodes[i.to_u64()].parent
+    while n != NIL {
+        if rt.nodes[n.to_u64()].flags & BOUNDARY != 0 {
+            let b = rt.bound_of[n.to_u64()]
+            if rt.bounds[b.to_u64()].loading == loading { return b }
+        }
+        n = rt.nodes[n.to_u64()].parent
+    }
+    NIL
+}
+
+/// Whether `i` is behind a fallback that shows (it is not on screen).
+priv fn plasma.Runtime.behind_fallback<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    let n = rt.nodes[i.to_u64()].parent
+    while n != NIL {
+        if rt.nodes[n.to_u64()].flags & BOUNDARY != 0 && rt.shows_fallback(rt.bound_of[n.to_u64()]) { return true }
+        n = rt.nodes[n.to_u64()].parent
+    }
+    false
+}
+
+/// The output of boundary `b` decides again.
+priv fn plasma.Runtime.redraw<K, V, S>(mut rt: plasma.Runtime<K, V, S>, b: u32) {
+    let o = rt.bounds[b.to_u64()].output
+    if o != NIL && rt.nodes[o.to_u64()].flags & (FREE | DISPOSED) == 0 { rt.heap_insert(o) }
+}
+
+/// A run that threw, or a good run of an errored computation. Returns
+/// whether the run is settled here.
+@cold
+priv fn plasma.Runtime.settle_error<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, first: bool) -> bool {
+    let x = i.to_u64()
+    let f = rt.nodes[x].flags
+    if f & THROWN != 0 {
+        rt.trim_tail(i)
+        rt.nodes[x].flags = (f & ~(THROWN | BLOCKED | ASKED | PENDING)) | ERRORED
+        if first { rt.nodes[x].flags |= UNINIT }
+        rt.catch_error(i)
+        // Its readers take the error (an effect that threw does not apply).
+        if f & EFFECT == 0 { rt.insert_subs(i) }
+        return true
+    }
+    // A good run: the error clears, and the readers hear of it whatever the
+    // value.
+    rt.nodes[x].flags &= ~ERRORED
+    rt.forget_error(i)
+    if f & EFFECT == 0 { rt.insert_subs(i) }
+    false
+}
+
+/// Errored `i` goes to the nearest error boundary above it.
+priv fn plasma.Runtime.catch_error<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let msg = if i.to_u64() < rt.errs.len() { rt.errs[i.to_u64()].clone() } else { "" }
+    let b = rt.boundary_above(i, false)
+    if b == NIL {
+        rt.uncaught.push(move msg)
+        return
+    }
+    let bx = b.to_u64()
+    let was = rt.bounds[bx].waits.len()
+    if !rt.bounds[bx].waits.contains(i) { rt.bounds[bx].waits.push(i) }
+    rt.bounds[bx].error = move msg
+    if was == 0 {
+        rt.redraw(b)
+    } else {
+        // Already showing: the fallback hears of the new error.
+        let fb = rt.bounds[bx].fallback
+        if fb != NIL { rt.heap_insert(fb) }
+    }
+}
+
+/// `i` is not errored any more.
+priv fn plasma.Runtime.forget_error<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let b = rt.boundary_above(i, false)
+    if b == NIL { return }
+    rt.drop_wait(b, i)
+}
+
+priv fn plasma.Runtime.drop_wait<K, V, S>(mut rt: plasma.Runtime<K, V, S>, b: u32, i: u32) {
+    let bx = b.to_u64()
+    let n = rt.bounds[bx].waits.len()
+    for k in 0..n {
+        if rt.bounds[bx].waits[k] == i {
+            rt.bounds[bx].waits[k] = rt.bounds[bx].waits[n - 1]
+            rt.bounds[bx].waits.truncate(n - 1)
+            if n == 1 { rt.redraw(b) }
+            return
+        }
+    }
+}
+
+/// An effect's apply threw: the effect is errored until its compute runs
+/// well again.
+@cold
+priv fn plasma.Runtime.apply_threw<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) {
+    let x = e.to_u64()
+    rt.nodes[x].flags = (rt.nodes[x].flags & ~THROWN) | ERRORED
+    rt.catch_error(e)
+}
+
+/// A render effect is not ready: the nearest loading boundary above it that
+/// has not shown its content waits for it.
+@cold
+priv fn plasma.Runtime.wait_under<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) {
+    let b = rt.boundary_above(e, true)
+    if b == NIL || rt.bounds[b.to_u64()].shown { return }
+    let bx = b.to_u64()
+    if rt.bounds[bx].waits.contains(e) { return }
+    rt.bounds[bx].waits.push(e)
+    if rt.bounds[bx].waits.len() == 1 { rt.redraw(b) }
+}
+
+@cold
+priv fn plasma.Runtime.unwait<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) {
+    let b = rt.boundary_above(e, true)
+    if b != NIL { rt.drop_wait(b, e) }
 }
