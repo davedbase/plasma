@@ -37,6 +37,8 @@ const FREE: u32 = 8192
 const CANDIDATE: u32 = 16384
 /// A memo that treats every run as a change: Solid's `equals: false`.
 const UNEQUAL: u32 = 32768
+/// A node with a computation among its owners: `heap_insert` keeps it above them.
+const UNDER_COMPUTED: u32 = 65536
 /// Nodes `dispose_children` cannot free in one step:
 /// DISPOSED | FREE | RECOMPUTING | EFFECT.
 const LONG: u32 = 8728
@@ -117,6 +119,9 @@ pub struct Runtime<K, V, S> {
     links: Vec<Link>
     free_link: u32
     writes: Vec<Write<V>>
+    /// Emptied buffers kept for reuse, so flushes do not allocate.
+    spare_writes: Vec<Write<V>>
+    spare_queue: Vec<u32>
     cleanups: Vec<Cleanup<K>>
     free_cleanup: u32
     observer: u32
@@ -142,7 +147,7 @@ pub struct Runtime<K, V, S> {
 pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
     plasma.Runtime<K, V, S> {
         nodes: [], kinds: [], values: [], free_node: NIL, links: [], free_link: NIL,
-        writes: [], cleanups: [], free_cleanup: NIL, observer: NIL, owner: NIL, version: 0,
+        writes: [], spare_writes: [], spare_queue: [], cleanups: [], free_cleanup: NIL, observer: NIL, owner: NIL, version: 0,
         buckets: [], heap_max: 0, heap_len: 0, heap_cursor: 0, restart_from: std.u64.MAX,
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, stats: Stats {}, state,
@@ -155,13 +160,15 @@ priv fn plasma.Runtime.alloc<K, V, S>(mut rt: plasma.Runtime<K, V, S>, flags: u3
     let parent = rt.owner
     let height: u32 = 0
     let next_sibling = NIL
+    let under: u32 = 0
     if parent != NIL {
         let p = rt.nodes[parent.to_u64()]
         height = if p.flags & COMPUTED != 0 { p.height + 1 } else { p.height }
         next_sibling = p.first_child
+        if p.flags & (COMPUTED | UNDER_COMPUTED) != 0 { under = UNDER_COMPUTED }
     }
     let fresh = Node {
-        generation: 0, flags, height, track: 0, deps_head: NIL, deps_tail: NIL, subs_head: NIL,
+        generation: 0, flags: flags | under, height, track: 0, deps_head: NIL, deps_tail: NIL, subs_head: NIL,
         subs_tail: NIL, parent, first_child: NIL, next_sibling, prev_sibling: NIL, cleanups: NIL,
         write: NIL,
     }
@@ -489,7 +496,8 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         return
     }
     rt.kinds[x] = .Some(move kind)
-    rt.trim_deps(i)
+    let tail = rt.nodes[x].deps_tail
+    if (if tail == NIL { rt.nodes[x].deps_head } else { rt.links[tail.to_u64()].next_dep }) != NIL { rt.trim_deps(i) }
     rt.nodes[x].flags &= ~RECOMPUTING
     // An effect applies after every run of its compute, as in Solid (its
     // compute's value is not compared); a memo only when it changed.
@@ -517,8 +525,10 @@ priv fn plasma.Runtime.insert_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: 
 priv fn plasma.Runtime.heap_insert<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: u32) {
     let flags = rt.nodes[s.to_u64()].flags
     if flags & (RECOMPUTING | DISPOSED | IN_HEAP) != 0 { return }
-    let oh = rt.computed_owner_height(s)
-    if oh != NIL && oh >= rt.nodes[s.to_u64()].height { rt.raise_height(s, oh + 1) }
+    if flags & UNDER_COMPUTED != 0 {
+        let oh = rt.computed_owner_height(s)
+        if oh != NIL && oh >= rt.nodes[s.to_u64()].height { rt.raise_height(s, oh + 1) }
+    }
     rt.nodes[s.to_u64()].flags = (flags & ~CHECK) | IN_HEAP | DIRTY
     if rt.heap_marked { rt.mark_subs(s) }
     rt.push_bucket(s)
@@ -657,24 +667,30 @@ priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.E
 }
 
 priv fn plasma.Runtime.run_effects<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
-    let render = std.mem.take(mut rt.render_queue)
-    for e in render { rt.apply_effect(e, true) }
-    let user = std.mem.take(mut rt.user_queue)
-    for e in user { rt.apply_effect(e, true) }
+    let render = std.mem.replace(mut rt.render_queue, std.mem.take(mut rt.spare_queue))
+    for k in 0..render.len() { rt.apply_effect(render[k], true) }
+    render.clear()
+    let user = std.mem.replace(mut rt.user_queue, move render)
+    for k in 0..user.len() { rt.apply_effect(user[k], true) }
+    user.clear()
+    rt.spare_queue = move user
 }
 
 priv fn plasma.Runtime.commit_writes<K, V: std.Eq + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
-    let writes = std.mem.take(mut rt.writes)
-    for w in move writes {
-        let x = w.node.to_u64()
+    let writes = std.mem.replace(mut rt.writes, std.mem.take(mut rt.spare_writes))
+    for k in 0..writes.len() {
+        let node = writes[k].node
+        let x = node.to_u64()
         if rt.nodes[x].flags & (SIGNAL | FREE) != SIGNAL { continue }
         rt.nodes[x].write = NIL
-        let .Some(value) = move w.value else { continue }
+        let .Some(value) = std.mem.replace(mut writes[k].value, .None) else { continue }
         if rt.values[x] != value {
             rt.values[x] = move value
-            rt.insert_subs(w.node)
+            rt.insert_subs(node)
         }
     }
+    writes.clear()
+    rt.spare_writes = move writes
 }
 
 const MAX_ROUNDS: u64 = 100000
@@ -707,7 +723,7 @@ priv fn plasma.Runtime.reset_owner<K: plasma.App<V, S> + std.Storable, V: std.Eq
     let first = rt.nodes[i.to_u64()].first_child
     rt.nodes[i.to_u64()].first_child = NIL
     if first != NIL { rt.dispose_children(first) }
-    rt.run_cleanups(i)
+    if rt.nodes[i.to_u64()].cleanups != NIL { rt.run_cleanups(i) }
 }
 
 priv fn plasma.Runtime.run_cleanups<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
