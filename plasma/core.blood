@@ -775,10 +775,10 @@ priv fn plasma.Runtime.dispose_node<K: plasma.App<V, S> + std.Storable, V: std.E
     rt.nodes[x].flags |= DISPOSED
     let first = rt.nodes[x].first_child
     rt.nodes[x].first_child = NIL
-    rt.dispose_children(first)
-    rt.run_cleanups(i)
+    if first != NIL { rt.dispose_children(first) }
+    if rt.nodes[x].cleanups != NIL { rt.run_cleanups(i) }
     rt.nodes[x].deps_tail = NIL
-    rt.trim_deps(i)
+    if rt.nodes[x].deps_head != NIL { rt.trim_deps(i) }
     let l = rt.nodes[x].subs_head
     rt.nodes[x].subs_head = NIL
     rt.nodes[x].subs_tail = NIL

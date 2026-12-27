@@ -17,8 +17,8 @@ Solid 2.0's runtime in Blood, compiled to WebAssembly, measured directly against
 
 - Stage 1 synchronous core done: signals, memos, render and user effects, owners, cleanups, disposal, release of unowned memos.
 - Tests pass on the Blood interpreter (`blood test --engine vm --timeout 600`): a differential test over 300 random programs, 9 semantics tests, and all 18 workloads matching Solid's checksums. Run the workloads one per test: all 18 in one test stops the interpreter (trap 7).
-- **Measured (2026-12-26, Node 24, full LTO):** Plasma takes 0.20× Solid's time (geometric mean over the 18 workloads), every checksum matching. Range: 0.10× (kairo:avoidable) to 0.53× (createOwners); creation is the weakest group (0.23–0.53×), kairo the strongest (0.10–0.14×). First run, before the hot-path work below and without full LTO: 0.25×.
-- Hot-path work so far: flushes reuse the write and effect-queue buffers instead of allocating; recompute skips `run_cleanups`/`trim_deps` when there is nothing to do; `heap_insert` walks the owner chain only for nodes under a computation (`UNDER_COMPUTED`). Tried and dropped: forcing `get` inline (no change), an intrusive heap list through the nodes (6% more instructions).
+- **Measured (2026-12-26, Node 24, full LTO):** Plasma takes 0.20× Solid's time (geometric mean over the 18 workloads), every checksum matching. Range: 0.10× (kairo:avoidable) to 0.53× (createOwners, about 0.43× after the dispose fix below); creation is the weakest group, kairo the strongest (0.10–0.14×). First run, before the hot-path work below and without full LTO: 0.25×.
+- Hot-path work so far: flushes reuse the write and effect-queue buffers instead of allocating; recompute skips `run_cleanups`/`trim_deps` when there is nothing to do; `heap_insert` walks the owner chain only for nodes under a computation (`UNDER_COMPUTED`); `dispose_node` skips children, cleanups and dependencies a node does not have (createOwners 18% faster). Tried and dropped: forcing `get` inline (no change), an intrusive heap list through the nodes (6% more instructions).
 - Not built yet: the async layer, stores, everything in stages 2 and 3.
 
 ## Design notes
