@@ -13,6 +13,10 @@
 //     walks on from a portal's place in the tree.
 //   - A handler that calls preventDefault (a link that does not navigate)
 //     and one that stops propagation (its section's handler does not run).
+//   - Selects: a value whose option comes later, a `multiple` select's
+//     value (a list), kept until its options come or the user changes it, a
+//     `multiple` set on a select whose markup marks two options selected,
+//     and an `xlink:href`.
 import { createSignal, For, Show } from "solid-js";
 import { render, Dynamic, Portal } from "@solidjs/web";
 
@@ -22,6 +26,8 @@ const log = (s) => window.__log.push(s);
 const A = (props) => <em class="a">A {props.label}</em>;
 const B = (props) => <strong class="b">B {props.label}</strong>;
 const TAGS = ["h1", "h2", "button"];
+const MANY = [["b", "d"], ["a", "c"], ["a", "e"]];
+const letter = (n) => String.fromCharCode(97 + n);
 const BAGS = [
   { title: "a", "data-x": "1", class: "s1", style: { color: "red" } },
   { title: "b", "aria-label": "lbl", class: "s2" },
@@ -38,6 +44,12 @@ function App() {
   const [bag, setBag] = createSignal(0);
   const [open, setOpen] = createSignal(false);
   const [n, setN] = createSignal(0);
+  const [pick] = createSignal("c");
+  const [opts, setOpts] = createSignal(["a", "b"]);
+  const [many, setMany] = createSignal(0);
+  const [mopts, setMopts] = createSignal(["a", "b", "c"]);
+  const [multi, setMulti] = createSignal(true);
+  const [href, setHref] = createSignal("#one");
   return (
     <>
       <section class="form">
@@ -142,6 +154,25 @@ function App() {
         >
           stop
         </button>
+      </section>
+      <section class="select">
+        <select class="pick" value={pick()}>
+          <For each={opts()}>{(o) => <option value={o}>{o}</option>}</For>
+        </select>
+        <button class="more" onClick={() => setOpts([...opts(), letter(opts().length)])}>more</button>
+        <select class="many" multiple value={MANY[many()]}>
+          <For each={mopts()}>{(o) => <option value={o}>{o}</option>}</For>
+        </select>
+        <button class="more-many" onClick={() => setMopts([...mopts(), letter(mopts().length)])}>more many</button>
+        <button class="toggle" onClick={() => setMany((many() + 1) % 3)}>toggle</button>
+        <select class="multi" multiple={multi()}>
+          <option value="x" selected>x</option>
+          <option value="y">y</option>
+          <option value="z" selected>z</option>
+        </select>
+        <button class="multi-on" onClick={() => setMulti(!multi())}>multi</button>
+        <svg class="icon"><use xlink:href={href()} /></svg>
+        <button class="href" onClick={() => setHref(href() === "#one" ? "#two" : "#one")}>href</button>
       </section>
     </>
   );

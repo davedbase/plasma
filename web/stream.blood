@@ -155,6 +155,22 @@ pub struct StreamScripts {
 
 pub fn StreamScripts.new() -> StreamScripts { StreamScripts { fill: false, nested: false, nest: false, fallback: false } }
 
+/// Boundary `id`'s content (written with `fill_begin` and `fill_end`) uses
+/// the stylesheets at `hrefs`: it goes in only once they have loaded (or
+/// failed to), as Solid's does. Write it after the content and before what
+/// puts it in (`fill_show`, `reveal_steps`). Solid counts the loads in a
+/// script (`$dfs`, `$dfc`); here the browser waits: a script the parser
+/// meets after a stylesheet's link runs only once the stylesheet has
+/// loaded. Later scripts wait too, as Solid's later swaps do. A stylesheet
+/// the page's head already has need not be listed.
+pub fn Html.fill_styles(mut h: Html, hrefs: [str]) {
+    for i in 0..hrefs.len() {
+        h.out.push_str("<link rel=\"stylesheet\" href=\"")
+        h.attr_value(hrefs[i])
+        h.out.push_str("\">")
+    }
+}
+
 /// The page has written a boundary's fallback inside another's content
 /// (between `fill_begin` and `fill_end`).
 pub fn StreamScripts.nested(mut s: StreamScripts) { s.nested = true }
@@ -170,14 +186,22 @@ priv fn Html.define(mut h: Html, mut s: StreamScripts) {
     }
 }
 
+// Content `ids`, shown together.
+priv fn Html.put_in(mut h: Html, ids: [str]) {
+    for k in 0..ids.len() {
+        h.out.push_str("$$pf(\"")
+        h.out.push_str(ids[k])
+        h.out.push_str("\");")
+    }
+}
+
 /// Put boundary `id`'s content (`fill_begin`, `fill_end`) in its
 /// fallback's place, defining what the page needs of the scripts.
 pub fn Html.fill_show(mut h: Html, id: str, mut s: StreamScripts) {
     h.out.push_str("<script>")
     h.define(mut s)
-    h.out.push_str("$$pf(\"")
-    h.out.push_str(id)
-    h.out.push_str("\")</script>")
+    h.put_in([id.clone()])
+    h.out.push_str("</script>")
 }
 
 /// What a group shows now, in one script: each content held for it put
@@ -189,11 +213,7 @@ pub fn Html.reveal_steps(mut h: Html, steps: [RevealStep], mut s: StreamScripts)
     h.define(mut s)
     for i in 0..steps.len() {
         match steps[i] {
-            .Content(ids) => for k in 0..ids.len() {
-                h.out.push_str("$$pf(\"")
-                h.out.push_str(ids[k])
-                h.out.push_str("\");")
-            },
+            .Content(ids) => h.put_in(ids),
             .Fallbacks(ids) => {
                 if !s.fallback {
                     h.out.push_str(FALLBACK)

@@ -1,0 +1,375 @@
+namespace plasma.revealt
+
+// The runtime's <Reveal> (`rt.reveal`) against @solidjs/signals 2.0.4's
+// `createRevealOrder` over `createLoadingBoundary`: the same programs, what
+// the root shows after the first flush and after each answer, in every
+// order of the answers. Each row is a probe of Solid's (`spec order: states`,
+// `/` between states). A spec is a list of boundaries and groups:
+// `S(...)`, `SC(...)`, `T(...)`, `N(...)` are groups (sequential, collapsed,
+// together, natural), a letter a loading boundary whose content waits for
+// that letter's data, and `b[...]` what b's content holds. `~a` is a's
+// fallback, `a(...)` its content.
+
+priv const SOLID: [str; 138] = [
+    "a,b[c] abc: ~a | ~b / a(A) | ~b / a(A) | b(B~c) / a(A) | b(Bc(C))",
+    "a,b[c] acb: ~a | ~b / a(A) | ~b / a(A) | ~b / a(A) | b(Bc(C))",
+    "a,b[c] bac: ~a | ~b / ~a | b(B~c) / a(A) | b(B~c) / a(A) | b(Bc(C))",
+    "a,b[c] bca: ~a | ~b / ~a | b(B~c) / ~a | b(Bc(C)) / a(A) | b(Bc(C))",
+    "a,b[c] cab: ~a | ~b / ~a | ~b / a(A) | ~b / a(A) | b(Bc(C))",
+    "a,b[c] cba: ~a | ~b / ~a | ~b / ~a | b(Bc(C)) / a(A) | b(Bc(C))",
+    "S(a,b[c]) abc: ~a ~b / a(A) ~b / a(A) b(B~c) / a(A) b(Bc(C))",
+    "S(a,b[c]) acb: ~a ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C))",
+    "S(a,b[c]) bac: ~a ~b / ~a ~b / a(A) b(B~c) / a(A) b(Bc(C))",
+    "S(a,b[c]) bca: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C))",
+    "S(a,b[c]) cab: ~a ~b / ~a ~b / a(A) ~b / a(A) b(Bc(C))",
+    "S(a,b[c]) cba: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C))",
+    "SC(a,b,c) abc: ~a   / a(A) ~b  / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "SC(a,b,c) acb: ~a   / a(A) ~b  / a(A) ~b  / a(A) b(B) c(C)",
+    "SC(a,b,c) bac: ~a   / ~a   / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "SC(a,b,c) bca: ~a   / ~a   / ~a   / a(A) b(B) c(C)",
+    "SC(a,b,c) cab: ~a   / ~a   / a(A) ~b  / a(A) b(B) c(C)",
+    "SC(a,b,c) cba: ~a   / ~a   / ~a   / a(A) b(B) c(C)",
+    "T(a,b[c]) abc: ~a ~b / ~a ~b / a(A) b(B~c) / a(A) b(Bc(C))",
+    "T(a,b[c]) acb: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C))",
+    "T(a,b[c]) bac: ~a ~b / ~a ~b / a(A) b(B~c) / a(A) b(Bc(C))",
+    "T(a,b[c]) bca: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C))",
+    "T(a,b[c]) cab: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C))",
+    "T(a,b[c]) cba: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C))",
+    "N(a,b[c]) abc: ~a ~b / a(A) ~b / a(A) b(B~c) / a(A) b(Bc(C))",
+    "N(a,b[c]) acb: ~a ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C))",
+    "N(a,b[c]) bac: ~a ~b / ~a b(B~c) / a(A) b(B~c) / a(A) b(Bc(C))",
+    "N(a,b[c]) bca: ~a ~b / ~a b(B~c) / ~a b(Bc(C)) / a(A) b(Bc(C))",
+    "N(a,b[c]) cab: ~a ~b / ~a ~b / a(A) ~b / a(A) b(Bc(C))",
+    "N(a,b[c]) cba: ~a ~b / ~a ~b / ~a b(Bc(C)) / a(A) b(Bc(C))",
+    "S(a,T(b,c)) abc: ~a ~b ~c / a(A) ~b ~c / a(A) ~b ~c / a(A) b(B) c(C)",
+    "S(a,T(b,c)) acb: ~a ~b ~c / a(A) ~b ~c / a(A) ~b ~c / a(A) b(B) c(C)",
+    "S(a,T(b,c)) bac: ~a ~b ~c / ~a ~b ~c / a(A) ~b ~c / a(A) b(B) c(C)",
+    "S(a,T(b,c)) bca: ~a ~b ~c / ~a ~b ~c / ~a ~b ~c / a(A) b(B) c(C)",
+    "S(a,T(b,c)) cab: ~a ~b ~c / ~a ~b ~c / a(A) ~b ~c / a(A) b(B) c(C)",
+    "S(a,T(b,c)) cba: ~a ~b ~c / ~a ~b ~c / ~a ~b ~c / a(A) b(B) c(C)",
+    "SC(a,S(b,c)) abc: ~a   / a(A) ~b ~c / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "SC(a,S(b,c)) acb: ~a   / a(A) ~b ~c / a(A) ~b ~c / a(A) b(B) c(C)",
+    "SC(a,S(b,c)) bac: ~a   / ~a   / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "SC(a,S(b,c)) bca: ~a   / ~a   / ~a   / a(A) b(B) c(C)",
+    "SC(a,S(b,c)) cab: ~a   / ~a   / a(A) ~b ~c / a(A) b(B) c(C)",
+    "SC(a,S(b,c)) cba: ~a   / ~a   / ~a   / a(A) b(B) c(C)",
+    "N(a,SC(b,c)) abc: ~a ~b  / a(A) ~b  / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "N(a,SC(b,c)) acb: ~a ~b  / a(A) ~b  / a(A) ~b  / a(A) b(B) c(C)",
+    "N(a,SC(b,c)) bac: ~a ~b  / ~a b(B) ~c / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "N(a,SC(b,c)) bca: ~a ~b  / ~a b(B) ~c / ~a b(B) c(C) / a(A) b(B) c(C)",
+    "N(a,SC(b,c)) cab: ~a ~b  / ~a ~b  / a(A) ~b  / a(A) b(B) c(C)",
+    "N(a,SC(b,c)) cba: ~a ~b  / ~a ~b  / ~a b(B) c(C) / a(A) b(B) c(C)",
+    "T(a,SC(b,c,d)) abcd: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) abdc: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) ~c  / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) acbd: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) acdb: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) adbc: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) adcb: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) bacd: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) badc: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) ~c  / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) bcad: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) bcda: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) bdac: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) bdca: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) cabd: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) cadb: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) cbad: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) cbda: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) cdab: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) cdba: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) dabc: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) dacb: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) dbac: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) ~c  / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) dbca: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) dcab: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "T(a,SC(b,c,d)) dcba: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "a[S(b,c)] abc: ~a / a(A~b ~c) / a(Ab(B) ~c) / a(Ab(B) c(C))",
+    "a[S(b,c)] acb: ~a / a(A~b ~c) / a(A~b ~c) / a(Ab(B) c(C))",
+    "a[S(b,c)] bac: ~a / ~a / a(Ab(B) ~c) / a(Ab(B) c(C))",
+    "a[S(b,c)] bca: ~a / ~a / ~a / a(Ab(B) c(C))",
+    "a[S(b,c)] cab: ~a / ~a / a(A~b ~c) / a(Ab(B) c(C))",
+    "a[S(b,c)] cba: ~a / ~a / ~a / a(Ab(B) c(C))",
+    "S(a[b],c) abc: ~a ~c / a(A~b) ~c / a(Ab(B)) ~c / a(Ab(B)) c(C)",
+    "S(a[b],c) acb: ~a ~c / a(A~b) ~c / a(A~b) c(C) / a(Ab(B)) c(C)",
+    "S(a[b],c) bac: ~a ~c / ~a ~c / a(Ab(B)) ~c / a(Ab(B)) c(C)",
+    "S(a[b],c) bca: ~a ~c / ~a ~c / ~a ~c / a(Ab(B)) c(C)",
+    "S(a[b],c) cab: ~a ~c / ~a ~c / a(A~b) c(C) / a(Ab(B)) c(C)",
+    "S(a[b],c) cba: ~a ~c / ~a ~c / ~a ~c / a(Ab(B)) c(C)",
+    "S(a,N(b,c)) abc: ~a ~b ~c / a(A) ~b ~c / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "S(a,N(b,c)) acb: ~a ~b ~c / a(A) ~b ~c / a(A) ~b c(C) / a(A) b(B) c(C)",
+    "S(a,N(b,c)) bac: ~a ~b ~c / ~a ~b ~c / a(A) b(B) ~c / a(A) b(B) c(C)",
+    "S(a,N(b,c)) bca: ~a ~b ~c / ~a ~b ~c / ~a ~b ~c / a(A) b(B) c(C)",
+    "S(a,N(b,c)) cab: ~a ~b ~c / ~a ~b ~c / a(A) ~b c(C) / a(A) b(B) c(C)",
+    "S(a,N(b,c)) cba: ~a ~b ~c / ~a ~b ~c / ~a ~b ~c / a(A) b(B) c(C)",
+    "S(a,S(T(b,c),d)) abcd: ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) abdc: ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) acbd: ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) acdb: ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) adbc: ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) adcb: ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) bacd: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) badc: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) bcad: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) bcda: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) bdac: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) bdca: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) cabd: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) cadb: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) cbad: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) cbda: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) cdab: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) cdba: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) dabc: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) dacb: ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) dbac: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) dbca: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) dcab: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,S(T(b,c),d)) dcba: ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / ~a ~b ~c ~d / a(A) b(B) c(C) d(D)",
+    "S(a,b[SC(c,d)]) abcd: ~a ~b / a(A) ~b / a(A) b(B~c ) / a(A) b(Bc(C) ~d) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) abdc: ~a ~b / a(A) ~b / a(A) b(B~c ) / a(A) b(B~c ) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) acbd: ~a ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C) ~d) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) acdb: ~a ~b / a(A) ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) adbc: ~a ~b / a(A) ~b / a(A) ~b / a(A) b(B~c ) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) adcb: ~a ~b / a(A) ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) bacd: ~a ~b / ~a ~b / a(A) b(B~c ) / a(A) b(Bc(C) ~d) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) badc: ~a ~b / ~a ~b / a(A) b(B~c ) / a(A) b(B~c ) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) bcad: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) ~d) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) bcda: ~a ~b / ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) bdac: ~a ~b / ~a ~b / ~a ~b / a(A) b(B~c ) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) bdca: ~a ~b / ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) cabd: ~a ~b / ~a ~b / a(A) ~b / a(A) b(Bc(C) ~d) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) cadb: ~a ~b / ~a ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) cbad: ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) ~d) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) cbda: ~a ~b / ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) cdab: ~a ~b / ~a ~b / ~a ~b / a(A) ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) cdba: ~a ~b / ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) dabc: ~a ~b / ~a ~b / a(A) ~b / a(A) b(B~c ) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) dacb: ~a ~b / ~a ~b / a(A) ~b / a(A) ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) dbac: ~a ~b / ~a ~b / ~a ~b / a(A) b(B~c ) / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) dbca: ~a ~b / ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) dcab: ~a ~b / ~a ~b / ~a ~b / a(A) ~b / a(A) b(Bc(C) d(D))",
+    "S(a,b[SC(c,d)]) dcba: ~a ~b / ~a ~b / ~a ~b / ~a ~b / a(A) b(Bc(C) d(D))",
+]
+
+priv struct SNode {
+    /// 0 a boundary; 1 S, 2 SC, 3 T, 4 N.
+    kind: u32
+    name: str
+    kids: Vec<u32>
+    b: plasma.Boundary
+    data: plasma.Id
+    view: plasma.Id
+    out: plasma.Id
+    ticket: plasma.Ticket
+}
+
+priv struct St {
+    nodes: Vec<SNode>
+    top: Vec<u32>
+    log: Vec<str>
+}
+
+@derive(Copy)
+priv enum Calc {
+    Data(u32)
+    Content(u32)
+    R(plasma.Id)
+    View(u32)
+    Fallback(u32)
+    Out(u32)
+    Top
+}
+
+priv const CONTENT: str = "@"
+
+priv fn show(mut rt: plasma.Runtime<Calc, str, St>, n: u32) -> str {
+    let x = n.to_u64()
+    if rt.state.nodes[x].kind == 0 {
+        let o = rt.state.nodes[x].out
+        return rt.get(o)
+    }
+    let kids = rt.state.nodes[x].kids.clone()
+    let out = ""
+    for k in 0..kids.len() {
+        let s = show(mut rt, kids[k])
+        out = if k == 0 { s } else { "${out} ${s}" }
+    }
+    out
+}
+
+impl plasma.App<str, St> for Calc {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, str, St>) -> str {
+        match k {
+            .Data(n) => {
+                rt.state.nodes[n.to_u64()].ticket = rt.ask()
+                ""
+            }
+            .Content(n) => {
+                let d = rt.async_memo(.Data(n))
+                rt.state.nodes[n.to_u64()].data = d
+                rt.render_effect(.R(d))
+                let kids = rt.state.nodes[n.to_u64()].kids.clone()
+                build_list(mut rt, kids)
+                rt.state.nodes[n.to_u64()].view = rt.memo(.View(n))
+                CONTENT
+            }
+            .R(m) => rt.get(m),
+            .View(n) => {
+                let d = rt.state.nodes[n.to_u64()].data
+                let v = rt.get(d)
+                let kids = rt.state.nodes[n.to_u64()].kids.clone()
+                let inner = ""
+                for k in 0..kids.len() { inner = "${inner}${show(mut rt, kids[k])}" }
+                "${rt.state.nodes[n.to_u64()].name}(${v}${inner})"
+            }
+            .Fallback(n) => "~${rt.state.nodes[n.to_u64()].name}",
+            .Out(n) => {
+                let b = rt.state.nodes[n.to_u64()].b
+                let v = rt.boundary_show(b)
+                if v == CONTENT {
+                    let m = rt.state.nodes[n.to_u64()].view
+                    return rt.get(m)
+                }
+                v
+            }
+            .Top => {
+                let top = rt.state.top.clone()
+                let out = ""
+                for k in 0..top.len() {
+                    let s = show(mut rt, top[k])
+                    out = if k == 0 { s } else { "${out} | ${s}" }
+                }
+                out
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, str, St>, value: str) {
+        match k {
+            .Top => rt.state.log.push(value.clone()),
+            _ => {}
+        }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, str, St>) {}
+}
+
+priv fn build_list(mut rt: plasma.Runtime<Calc, str, St>, list: Vec<u32>) {
+    for i in 0..list.len() { build(mut rt, list[i]) }
+}
+
+priv fn build(mut rt: plasma.Runtime<Calc, str, St>, n: u32) {
+    let x = n.to_u64()
+    let kind = rt.state.nodes[x].kind
+    if kind == 0 {
+        rt.state.nodes[x].b = rt.loading_boundary(.Content(n), .Fallback(n))
+        rt.state.nodes[x].out = rt.memo(.Out(n))
+        return
+    }
+    let order: plasma.RevealOrder = if kind == 3 { .Together } else if kind == 4 { .Natural } else { .Sequential }
+    let kids = rt.state.nodes[x].kids.clone()
+    rt.reveal(order, kind == 2) { rt, move _owner => build_list(mut rt, kids) }
+}
+
+// ----- the spec ---------------------------------------------------------------------
+
+priv fn parse_list(s: str, mut at: u64, mut nodes: Vec<SNode>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while at < std.text.len(s) {
+        let c = std.text.byte(s, at)
+        if c == 41 || c == 93 { break }
+        if c == 44 {
+            at += 1
+            continue
+        }
+        out.push(parse_item(s, mut at, mut nodes))
+    }
+    out
+}
+
+priv fn snode(kind: u32, name: str, kids: Vec<u32>) -> SNode {
+    let none = plasma.Id { index: 0, generation: 0 }
+    SNode { kind, name: name.clone(), kids: kids.clone(), b: plasma.Boundary { index: 0 }, data: none, view: none, out: none, ticket: plasma.Ticket { index: std.u32.MAX } }
+}
+
+priv fn parse_item(s: str, mut at: u64, mut nodes: Vec<SNode>) -> u32 {
+    let c = std.text.byte(s, at)
+    if c >= 97 && c <= 122 {
+        let name = s[at..(at + 1)]
+        at += 1
+        let kids: Vec<u32> = []
+        if at < std.text.len(s) && std.text.byte(s, at) == 91 {
+            at += 1
+            kids = parse_list(s, mut at, mut nodes)
+            at += 1
+        }
+        nodes.push(snode(0, name.clone(), kids))
+        return (nodes.len() - 1).to_u32()
+    }
+    let kind: u32 = if c == 84 { 3 } else if c == 78 { 4 } else { 1 }
+    at += 1
+    if std.text.byte(s, at) == 67 {
+        kind = 2
+        at += 1
+    }
+    at += 1
+    let kids = parse_list(s, mut at, mut nodes)
+    at += 1
+    nodes.push(snode(kind, "", kids))
+    (nodes.len() - 1).to_u32()
+}
+
+// What Plasma shows for `spec`, its data coming in `order`.
+priv fn run_spec(spec: str, order: str) -> str {
+    let nodes: Vec<SNode> = []
+    let at: u64 = 0
+    let top = parse_list(spec, mut at, mut nodes)
+    let rt = plasma.Runtime.new<Calc, str, St>(St { nodes, top: top.clone(), log: [] })
+    rt.root { rt, move _owner =>
+        build_list(mut rt, top)
+        rt.render_effect(.Top)
+    }
+    rt.flush()
+    let out = rt.state.log[rt.state.log.len() - 1].clone()
+    for i in 0..std.text.len(order) {
+        let name = order[i..(i + 1)]
+        for k in 0..rt.state.nodes.len() {
+            if rt.state.nodes[k].kind == 0 && rt.state.nodes[k].name == name {
+                let t = rt.state.nodes[k].ticket
+                rt.answer(t, name.upper())
+            }
+        }
+        rt.flush()
+        out = "${out} / ${rt.state.log[rt.state.log.len() - 1]}"
+    }
+    out
+}
+
+// Every row of Solid's for `spec`: how many differ.
+priv fn differ(spec: str) -> u64 {
+    let bad: u64 = 0
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let sp = std.text.find_sub_in(row, 0, std.text.len(row), " ") ?? 0
+        if row[0..sp] != spec { continue }
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), ": ") ?? 0
+        let order = row[(sp + 1)..colon]
+        let want = row[(colon + 2)..std.text.len(row)]
+        if run_spec(spec, order) != want { bad += 1 }
+    }
+    bad
+}
+
+test "reveal a,b[c], as Solid's" { assert differ("a,b[c]") == 0 }
+test "reveal S(a,b[c]), as Solid's" { assert differ("S(a,b[c])") == 0 }
+test "reveal SC(a,b,c), as Solid's" { assert differ("SC(a,b,c)") == 0 }
+test "reveal T(a,b[c]), as Solid's" { assert differ("T(a,b[c])") == 0 }
+test "reveal N(a,b[c]), as Solid's" { assert differ("N(a,b[c])") == 0 }
+test "reveal S(a,T(b,c)), as Solid's" { assert differ("S(a,T(b,c))") == 0 }
+test "reveal SC(a,S(b,c)), as Solid's" { assert differ("SC(a,S(b,c))") == 0 }
+test "reveal N(a,SC(b,c)), as Solid's" { assert differ("N(a,SC(b,c))") == 0 }
+test "reveal T(a,SC(b,c,d)), as Solid's" { assert differ("T(a,SC(b,c,d))") == 0 }
+test "reveal a[S(b,c)], as Solid's" { assert differ("a[S(b,c)]") == 0 }
+test "reveal S(a[b],c), as Solid's" { assert differ("S(a[b],c)") == 0 }
+test "reveal S(a,N(b,c)), as Solid's" { assert differ("S(a,N(b,c))") == 0 }
+test "reveal S(a,S(T(b,c),d)), as Solid's" { assert differ("S(a,S(T(b,c),d))") == 0 }
+test "reveal S(a,b[SC(c,d)]), as Solid's" { assert differ("S(a,b[SC(c,d)])") == 0 }

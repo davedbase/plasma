@@ -47,6 +47,12 @@ pub enum Kind {
     /// Cleanups: free a stamp's slots; close a portal.
     Release { first: u32, count: u32 }
     ClosePortal { p: plasma.web.Portal, modal: u32 }
+    /// The `<For>` over a select's options (0: the pick, 1: the many).
+    Opts { which: u64 }
+    /// The selects section's props, in one effect as Solid's compiler groups
+    /// them: the two values (set again on every run), `multiple` and the
+    /// `xlink:href`.
+    SelectProps
 }
 
 pub struct State {
@@ -61,6 +67,11 @@ pub struct State {
     bag: plasma.Id
     open: plasma.Id
     n: plasma.Id
+    opts_n: plasma.Id
+    mopts_n: plasma.Id
+    many_k: plasma.Id
+    multi_on: plasma.Id
+    href_on: plasma.Id
     // The list.
     items: Vec<str>
     ids: Vec<u64>
@@ -85,6 +96,16 @@ pub struct State {
     spread_div: u32
     portal_section: u32
     modal_root: u32
+    // The selects: theirs and the `<use>`'s slots, the option lists, and
+    // the `multiple` and `xlink:href` last set (2: none yet).
+    pick_sel: u32
+    many_sel: u32
+    multi_sel: u32
+    icon: u32
+    opt_lists: Vec<plasma.web.List>
+    opt: plasma.web.Tpl
+    last_multi: u64
+    last_href: u64
     // Templates and events.
     item: plasma.web.Tpl
     a: plasma.web.Tpl
@@ -111,6 +132,17 @@ priv const AGREE: u32 = 12
 priv const FLAGS: u32 = 13
 priv const LINK: u32 = 14
 priv const STOP: u32 = 15
+priv const MORE: u32 = 16
+priv const MORE_MANY: u32 = 17
+priv const TOGGLE: u32 = 18
+priv const MULTI: u32 = 19
+priv const HREF: u32 = 20
+
+priv const LETTERS: [str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"]
+
+priv fn many_of(k: u64) -> Vec<str> {
+    if k == 0 { ["b", "d"] } else if k == 1 { ["a", "c"] } else { ["a", "e"] }
+}
 
 priv fn num(v: Val) -> u64 { match v { .Num(n) => n, _ => 0 } }
 priv fn text(v: Val) -> str { match v { .Text(s) => s.clone(), _ => "" } }
@@ -172,6 +204,18 @@ impl plasma.App<Val, State> for Kind {
             .Inside { .. } => { let s = rt.state.n; rt.get(s) }
             .Release { .. } => .Nil,
             .ClosePortal { .. } => .Nil,
+            .Opts { which } => {
+                let s = if which == 0 { rt.state.opts_n } else { rt.state.mopts_n }
+                let n = num(rt.get(s))
+                update_opts(mut rt, which, n)
+                .Nil
+            }
+            .SelectProps => {
+                let k = rt.state.many_k
+                let m = rt.state.multi_on
+                let h = rt.state.href_on
+                .Num(num(rt.get(k)) + 4 * num(rt.get(m)) + 8 * num(rt.get(h)))
+            }
         }
     }
     fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
@@ -221,6 +265,25 @@ impl plasma.App<Val, State> for Kind {
                 rt.state.bag_props = move next
             }
             .Inside { slot } => rt.state.dom.set_text_u64(slot, num(value)),
+            .SelectProps => {
+                let v = num(value)
+                let pick = rt.state.pick_sel
+                let many = rt.state.many_sel
+                rt.state.dom.set_prop(pick, "value", "c")
+                rt.state.dom.set_select_values(many, many_of(v % 4))
+                let multi = (v / 4) % 2
+                if multi != rt.state.last_multi {
+                    let sel = rt.state.multi_sel
+                    if multi == 1 { rt.state.dom.set_attr(sel, "multiple", "") } else { rt.state.dom.remove_attr(sel, "multiple") }
+                    rt.state.last_multi = multi
+                }
+                let href = v / 8
+                if href != rt.state.last_href {
+                    let icon = rt.state.icon
+                    rt.state.dom.set_attr_ns(icon, plasma.web.NS_XLINK, "xlink:href", if href == 1 { "#two" } else { "#one" })
+                    rt.state.last_href = href
+                }
+            }
             _ => {}
         }
     }
@@ -294,6 +357,26 @@ priv fn build_item(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u
     let s = rt.state.items[index].clone()
     rt.state.dom.set_text(li.text, s)
     li.root
+}
+
+/// The `<For>` over a select's `n` options, a, b, c...
+priv fn update_opts(mut rt: plasma.Runtime<Kind, Val, State>, which: u64, n: u64) {
+    let keys: Vec<u64> = []
+    for k in 0..n { keys.push(k) }
+    let list = std.mem.take(mut rt.state.opt_lists[which])
+    list.update(mut rt, keys, build_opt)
+    let sel = if which == 0 { rt.state.pick_sel } else { rt.state.many_sel }
+    rt.state.dom.reconcile(sel, list.last, list.nodes, plasma.web.NONE, true)
+    let slots = rt.state.opt.slots
+    for k in 0..list.dead.len() { rt.state.dom.release(list.dead[k], slots) }
+    rt.state.opt_lists[which] = move list
+}
+
+priv fn build_opt(mut rt: plasma.Runtime<Kind, Val, State>, key: u64, _index: u64) -> u32 {
+    let o = Opt.stamp(mut rt.state.dom, rt.state.opt)
+    rt.state.dom.set_text(o.label, LETTERS[key])
+    rt.state.dom.set_prop(o.opt, "value", LETTERS[key])
+    o.root
 }
 
 // ----- handlers ---------------------------------------------------------------------
@@ -373,6 +456,21 @@ priv fn on_event(mut rt: plasma.Runtime<Kind, Val, State>, handler: u32, move fi
     } else if handler == STOP {
         log("stop")
         return plasma.web.STOP
+    } else if handler == MORE {
+        let s = rt.state.opts_n
+        bump(mut rt, s, 1, 8)
+    } else if handler == MORE_MANY {
+        let s = rt.state.mopts_n
+        bump(mut rt, s, 1, 8)
+    } else if handler == TOGGLE {
+        let s = rt.state.many_k
+        bump(mut rt, s, 1, 3)
+    } else if handler == MULTI {
+        let s = rt.state.multi_on
+        bump(mut rt, s, 1, 2)
+    } else if handler == HREF {
+        let s = rt.state.href_on
+        bump(mut rt, s, 1, 2)
     }
     0
 }
@@ -388,6 +486,8 @@ priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
     let spread = Spread.template(mut d)
     let portal = PortalSection.template(mut d)
     let flags = Flags.template(mut d)
+    let selects = Selects.template(mut d)
+    rt.state.opt = Opt.template(mut d)
     rt.state.item = Item.template(mut d)
     rt.state.a = CompA.template(mut d)
     rt.state.b = CompB.template(mut d)
@@ -426,8 +526,18 @@ priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
     d.handler(g.root, click, FLAGS, 0)
     d.handler(g.link, click, LINK, 0)
     d.handler(g.stop, click, STOP, 0)
+    let e = Selects.stamp(mut d, selects)
+    rt.state.pick_sel = e.pick
+    rt.state.many_sel = e.many
+    rt.state.multi_sel = e.multi
+    rt.state.icon = e.icon
+    d.handler(e.more, click, MORE, 0)
+    d.handler(e.more_many, click, MORE_MANY, 0)
+    d.handler(e.toggle, click, TOGGLE, 0)
+    d.handler(e.multi_on, click, MULTI, 0)
+    d.handler(e.href, click, HREF, 0)
     rt.state.modal_root = d.find("#modal-root")
-    d.insert(plasma.web.ROOT, plasma.web.NONE, [f.root, y.root, s.root, p.root, g.root])
+    d.insert(plasma.web.ROOT, plasma.web.NONE, [f.root, y.root, s.root, p.root, g.root, e.root])
     rt.state.dom = move d
     rt.state.name = rt.signal(.Text(""))
     rt.state.agree = rt.signal(.Num(0))
@@ -438,6 +548,12 @@ priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
     rt.state.bag = rt.signal(.Num(0))
     rt.state.open = rt.signal(.Num(0))
     rt.state.n = rt.signal(.Num(0))
+    rt.state.opts_n = rt.signal(.Num(2))
+    rt.state.mopts_n = rt.signal(.Num(3))
+    rt.state.many_k = rt.signal(.Num(0))
+    rt.state.multi_on = rt.signal(.Num(1))
+    rt.state.href_on = rt.signal(.Num(0))
+    rt.state.opt_lists = [plasma.web.List.new(mut rt), plasma.web.List.new(mut rt)]
     rt.state.list = plasma.web.List.new(mut rt)
     rt.state.dyn_tag = plasma.web.Swap.new(mut rt)
     rt.state.dyn_comp = plasma.web.Swap.new(mut rt)
@@ -449,6 +565,9 @@ priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
     rt.render_effect(Kind.Comp)
     rt.render_effect(Kind.Bag)
     rt.render_effect(Kind.Open)
+    rt.render_effect(Kind.Opts { which: 0 })
+    rt.render_effect(Kind.Opts { which: 1 })
+    rt.render_effect(Kind.SelectProps)
 }
 
 pub struct App {
@@ -462,11 +581,12 @@ pub fn app_start() -> u64 {
     let t = plasma.web.Tpl { id: 0, slots: 0 }
     let state = State {
         dom: plasma.web.Dom.new(),
-        name: none(), agree: none(), items_sig: none(), tag: none(), count: none(), comp: none(), bag: none(), open: none(), n: none(),
+        name: none(), agree: none(), items_sig: none(), tag: none(), count: none(), comp: none(), bag: none(), open: none(), n: none(), opts_n: none(), mopts_n: none(), many_k: none(), multi_on: none(), href_on: none(),
         items: [], ids: [], next_id: 1, list: std.Default.default<plasma.web.List>(),
         dyn_tag: std.Default.default<plasma.web.Swap>(), dyn_comp: std.Default.default<plasma.web.Swap>(), portal: std.Default.default<plasma.web.Swap>(),
         dyn_props: [], bag_props: [],
         input: 0, echo: 0, checkbox: 0, status: 0, status_text: 0, ul: 0, clear: 0, dyn_section: 0, swap_button: 0, spread_div: 0, portal_section: 0, modal_root: 0,
+        pick_sel: 0, many_sel: 0, multi_sel: 0, icon: 0, opt_lists: [], opt: t, last_multi: 2, last_href: 2,
         item: t, a: t, b: t, modal: t, click: 0,
     }
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)

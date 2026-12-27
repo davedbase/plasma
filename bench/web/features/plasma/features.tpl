@@ -62,3 +62,22 @@ template Flags {
         <button class="stop" ref={stop}>stop</button>
     </section>
 }
+
+/// The selects, and an SVG `<use>` with an `xlink:href`.
+template Selects {
+    <section class="select">
+        <select class="pick" ref={pick}></select>
+        <button class="more" ref={more}>more</button>
+        <select class="many" multiple ref={many}></select>
+        <button class="more-many" ref={more_many}>more many</button>
+        <button class="toggle" ref={toggle}>toggle</button>
+        <select class="multi" ref={multi}><option value="x" selected>x</option><option value="y">y</option><option value="z" selected>z</option></select>
+        <button class="multi-on" ref={multi_on}>multi</button>
+        <svg class="icon"><use ref={icon}></use></svg>
+        <button class="href" ref={href}>href</button>
+    </section>
+}
+
+template Opt {
+    <option ref={opt}>{label}</option>
+}

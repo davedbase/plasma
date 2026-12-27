@@ -31,9 +31,58 @@ const TEMPLATE = 1, STAMP = 2, TEXT = 3, CLASS = 4, ATTR = 5, DEL_ATTR = 6, INSE
 const HANDLER = 10, EVENT = 11, RELEASE = 12, CLAIM = 13, HTML = 14;
 const PROP = 15, PROP_FLAG = 16, TOGGLE = 17, STYLE = 18, DEL_STYLE = 19, CALL = 20, ELEMENT = 21, TEXT_NODE = 22;
 const PORTAL = 23, REMOVE_RANGE = 24, FIND = 25, CLAIM_NODE = 26, CLAIM_AT = 27;
+const ATTR_NS = 28, DEL_ATTR_NS = 29, SELECT_VALUES = 30;
 const FIELD_VALUE = 1, FIELD_CHECKED = 2, FIELD_KEY = 3;
 const PREVENT = 1, STOP = 2;
 const NS = [null, "http://www.w3.org/2000/svg", "http://www.w3.org/1998/Math/MathML"];
+const ATTR_NAMESPACES = [null, "http://www.w3.org/1999/xlink", "http://www.w3.org/XML/1998/namespace"];
+
+// A select's value, as Solid's `writeSelectValue`: a string picks its
+// option, a list (`multiple`) selects each option whose value is in it. A
+// value that has not found all its options is kept (`$$v`) and tried again
+// in a microtask and whenever options go into the select, until it has; a
+// list also stops at the user's first change.
+let selects = false;
+function selectValue(n, v) {
+  selects = true;
+  const had = n.$$v && n.$$v.map, has = v.map;
+  if (has) had || n.addEventListener("change", selectChange, true);
+  else had && n.removeEventListener("change", selectChange, true);
+  n.$$v = v;
+  applySelect(n);
+  queueMicrotask(() => applySelect(n));
+}
+function selectChange(e) {
+  (e = e.currentTarget || e).$$v = null;
+  e.removeEventListener("change", selectChange, true);
+}
+function applySelect(p) {
+  const v = p.$$v;
+  if (v == null) return;
+  if (v.map) {
+    const o = [...p.options];
+    for (let i = 0; i < o.length; i++) o[i].selected = v.some((x) => x == o[i].value);
+    v.every((x) => o.some((el) => el.value == x)) && selectChange(p);
+  } else {
+    p.value = v;
+    if (p.selectedIndex > -1 && p.value == v) p.$$v = null;
+  }
+}
+// Options went into `p` (or into an optgroup of it).
+function selectInsert(p) {
+  if (p.$$v != null) applySelect(p);
+  else if (p.localName === "optgroup" && (p = p.parentNode) && p.$$v != null) applySelect(p);
+}
+// `multiple` set on a select, the first time: the options marked selected
+// in its markup are all selected (a single select kept only one of them).
+function multipleSet(n) {
+  if (n.localName !== "select") return;
+  if (!n.$$multiple) {
+    const o = n.options;
+    for (let i = 0; i < o.length; i++) if (o[i].defaultSelected) o[i].selected = true;
+  }
+  n.$$multiple = true;
+}
 
 // A claimed text hole the server's markup has no node for (its value was
 // empty): an empty one, made where the template has it, before `at` (the
@@ -232,14 +281,37 @@ export function createHost(root) {
           nodes[ops[i + 1]].setAttribute("class", str(ops[i + 2], ops[i + 3]));
           i += 4;
           break;
-        case ATTR:
-          nodes[ops[i + 1]].setAttribute(str(ops[i + 2], ops[i + 3]), str(ops[i + 4], ops[i + 5]));
+        case ATTR: {
+          const n = nodes[ops[i + 1]], name = str(ops[i + 2], ops[i + 3]);
+          n.setAttribute(name, str(ops[i + 4], ops[i + 5]));
+          if (name === "multiple") multipleSet(n);
           i += 6;
           break;
-        case DEL_ATTR:
-          nodes[ops[i + 1]].removeAttribute(str(ops[i + 2], ops[i + 3]));
+        }
+        case DEL_ATTR: {
+          const n = nodes[ops[i + 1]], name = str(ops[i + 2], ops[i + 3]);
+          n.removeAttribute(name);
+          if (name === "multiple" && n.localName === "select") n.$$multiple = true;
           i += 4;
           break;
+        }
+        case ATTR_NS:
+          nodes[ops[i + 1]].setAttributeNS(ATTR_NAMESPACES[ops[i + 2]], str(ops[i + 3], ops[i + 4]), str(ops[i + 5], ops[i + 6]));
+          i += 7;
+          break;
+        case DEL_ATTR_NS: {
+          const name = str(ops[i + 3], ops[i + 4]);
+          nodes[ops[i + 1]].removeAttributeNS(ATTR_NAMESPACES[ops[i + 2]], name.slice(name.indexOf(":") + 1));
+          i += 5;
+          break;
+        }
+        case SELECT_VALUES: {
+          const n = nodes[ops[i + 1]], count = ops[i + 2], vs = [];
+          i += 3;
+          for (let k = 0; k < count; k++, i += 2) vs.push(str(ops[i], ops[i + 1]));
+          selectValue(n, vs);
+          break;
+        }
         case INSERTS: {
           const parent = nodes[ops[i + 1]];
           const before = ops[i + 2] === NONE ? null : nodes[ops[i + 2]];
@@ -265,6 +337,7 @@ export function createHost(root) {
             }
             if (fragment) parent.insertBefore(fragment, before);
           }
+          if (selects) selectInsert(parent);
           break;
         }
         case REMOVE:
@@ -319,8 +392,9 @@ export function createHost(root) {
         }
         case PROP: {
           // As Solid's setProperty: a select's value picks its option.
-          const n = nodes[ops[i + 1]];
-          n[str(ops[i + 2], ops[i + 3])] = str(ops[i + 4], ops[i + 5]);
+          const n = nodes[ops[i + 1]], name = str(ops[i + 2], ops[i + 3]), v = str(ops[i + 4], ops[i + 5]);
+          if (name === "value" && n.localName === "select") selectValue(n, v);
+          else n[name] = v;
           i += 6;
           break;
         }

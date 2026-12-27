@@ -66,6 +66,14 @@ priv const OP_REMOVE_RANGE: u32 = 24
 priv const OP_FIND: u32 = 25
 priv const OP_CLAIM_NODE: u32 = 26
 priv const OP_CLAIM_AT: u32 = 27
+priv const OP_ATTR_NS: u32 = 28
+priv const OP_DEL_ATTR_NS: u32 = 29
+priv const OP_SELECT_VALUES: u32 = 30
+
+/// An attribute's namespace, for `set_attr_ns` (Solid's `Namespaces`: a
+/// prefix of the name, `xlink:href`, `xml:lang`).
+pub const NS_XLINK: u32 = 1
+pub const NS_XML: u32 = 2
 
 /// What an event hands its handler, besides its data number (`event_with`):
 /// each asked-for field in order, as text with a NUL after it (read them
@@ -256,6 +264,39 @@ pub fn Dom.set_attr(mut d: Dom, slot: u32, name: str, value: str) {
     d.ops.push(slot)
     d.put(name)
     d.put(value)
+}
+
+/// A namespaced attribute (`xlink:href`), as Solid's `setAttributeNS`:
+/// `ns` is `NS_XLINK` or `NS_XML`, and `name` keeps its prefix.
+pub fn Dom.set_attr_ns(mut d: Dom, slot: u32, ns: u32, name: str, value: str) {
+    if d.claiming { return }
+    d.ops.push(OP_ATTR_NS)
+    d.ops.push(slot)
+    d.ops.push(ns)
+    d.put(name)
+    d.put(value)
+}
+
+/// Take off a namespaced attribute (`name` with its prefix).
+pub fn Dom.remove_attr_ns(mut d: Dom, slot: u32, ns: u32, name: str) {
+    if d.claiming { return }
+    d.ops.push(OP_DEL_ATTR_NS)
+    d.ops.push(slot)
+    d.ops.push(ns)
+    d.put(name)
+}
+
+/// A `<select multiple>`'s value, as Solid's: the options whose values are
+/// in `values` are selected, and the others not. Options that come later
+/// are picked as they come, until the user changes the selection or every
+/// value has found its option. (A single select's value is
+/// `set_prop(slot, "value", v)`, which waits for its option the same way.)
+pub fn Dom.set_select_values(mut d: Dom, slot: u32, values: [str]) {
+    if d.claiming { return }
+    d.ops.push(OP_SELECT_VALUES)
+    d.ops.push(slot)
+    d.ops.push(values.len().to_u32())
+    for i in 0..values.len() { d.put(values[i]) }
 }
 
 pub fn Dom.remove_attr(mut d: Dom, slot: u32, name: str) {

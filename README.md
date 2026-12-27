@@ -130,6 +130,9 @@ Solid's web runtime does more than templates, lists and clicks. The host has the
 | a ref's `el.focus()` | `dom.call(slot, "focus")` |
 | `{...props}` | `dom.spread(slot, prev, next)` over `[plasma.web.Prop]`: what went is taken off, what changed is put on |
 | `<Show>`, `<Switch>`, `<Dynamic component={...}>` | `plasma.web.Swap`: one thing at a time, built for a key under its own owner, disposed when the key changes; `dom.element(tag, ns)` for a tag name |
+| `<select value={v}>`, `<select multiple value={[...]}>` | `dom.set_prop(slot, "value", v)`, `dom.set_select_values(slot, values)`: as Solid's, a value whose options are not all there yet waits for them, until they come or (`multiple`) the user changes the selection |
+| `multiple={...}` on a select | `dom.set_attr(slot, "multiple", "")`: the first time, every option its markup marks selected is selected |
+| `xlink:href={...}` | `dom.set_attr_ns(slot, NS_XLINK, "xlink:href", v)` (`NS_XML` for `xml:`) |
 | `<Portal mount={...}>` | `dom.portal(mount, host)`: its content goes between two markers in the mount, and its delegated events go on to `host`, as Solid's go on from the portal's place in the tree |
 
 - **Events during a frame:** removing a focused element fires `focusout`, and a `focus()` call fires `focusin`. An event like this, fired while a frame is being applied, has its fields taken at once, and its handler runs in a microtask after the call into Wasm returns. Wasm is never re-entered.
@@ -357,9 +360,13 @@ let _ = r.resolved("a")
 h.reveal_steps(r.take_steps(), mut scripts)
 ```
 
+A content that uses stylesheets shows only once they have loaded, as Solid's does with stylesheets registered in a boundary (`useHead`, a route's assets): `h.fill_styles(hrefs)` after the content writes their links. Solid counts the loads in a script. Here the browser does it, since a script the parser meets after a stylesheet's link runs only once the stylesheet has loaded. Later scripts wait too, as Solid's later swaps do.
+
+The client has `<Reveal>` too: `rt.reveal(order, collapsed) { rt, owner => ... }` runs its body under a group, and the loading boundaries made in it show in that order (Solid's `createRevealOrder`). It is checked against Solid's on the same 138 programs as the stream (`plasma/reveal_tests.blood`).
+
 A boundary in no group is put in with `h.fill_show(id, mut scripts)`. `scripts`, a `plasma.web.StreamScripts`, records which of the page's scripts it has sent. A boundary written inside another's content is marked with `scripts.nested()`. Its content can come while its place is still in a held template, and the page then waits to put it in, as Solid's does.
 
-- **Checked against Solid 2** (`bench/web/stream/check.mjs`). 14 pages of groups and nested boundaries are each streamed by both servers to headless Chrome, with their data coming in every order (138 runs). After the shell and after each piece of data, the page shows the same on both. Breaking any of eleven rules fails the check. Among them: a group held by its parent, the hidden fallbacks, and content waiting for its place.
+- **Checked against Solid 2** (`bench/web/stream/check.mjs`). 18 pages of groups, nested boundaries and stylesheets are each streamed by both servers to headless Chrome, with their data and stylesheets coming in every order (198 runs). After the shell and after each piece of data, the page shows the same on both. Breaking any of eleven rules fails the check. Among them: a group held by its parent, the hidden fallbacks, and content waiting for its place.
 - **Scripts.** A page gets only the scripts it uses: 500 bytes (198 brotli) for boundaries alone, and 1,222 (355) with nested boundaries and hidden fallbacks. Solid's page carries all ten of its functions, 1,611 bytes (592), whatever it uses.
 
 ### What it costs, measured

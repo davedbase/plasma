@@ -307,3 +307,76 @@ pub fn Flags.stamp(mut d: plasma.web.Dom, tpl: plasma.web.Tpl) -> Flags { Flags.
 pub fn Flags.write(mut h: plasma.web.Html) {
     h.raw("<section class=\"flags\"><a class=\"link\" href=\"#moved\">link</a><button class=\"stop\">stop</button></section>")
 }
+
+/// The selects, and an SVG `<use>` with an `xlink:href`.
+///
+/// The slots of a stamped `Selects` (`Selects.at`, `Selects.stamp`): `root` is its element.
+@derive(Copy, Default)
+pub struct Selects {
+    pub root: u32
+    pub pick: u32
+    pub more: u32
+    pub many: u32
+    pub more_many: u32
+    pub toggle: u32
+    pub multi: u32
+    pub multi_on: u32
+    pub icon: u32
+    pub href: u32
+}
+
+/// `Selects`'s template, in the shape `Selects.write` writes (once per `Dom`).
+pub fn Selects.template(mut d: plasma.web.Dom) -> plasma.web.Tpl {
+    d.template(
+        "<section class=\"select\"><select class=\"pick\"></select><button class=\"more\">more</button><select class=\"many\" multiple></select><button class=\"more-many\">more many</button><button class=\"toggle\">toggle</button><select class=\"multi\"><option value=\"x\" selected>x</option><option value=\"y\">y</option><option value=\"z\" selected>z</option></select><button class=\"multi-on\">multi</button><svg class=\"icon\"><use></use></svg><button class=\"href\">href</button></section>",
+        [[0], [1], [2], [3], [4], [5], [6], [7, 0], [8]],
+    )
+}
+
+/// The slots of the stamp whose first slot is `s`.
+@inline(always)
+pub fn Selects.at(s: u32) -> Selects {
+    Selects { root: s, pick: s + 1, more: s + 2, many: s + 3, more_many: s + 4, toggle: s + 5, multi: s + 6, multi_on: s + 7, icon: s + 8, href: s + 9 }
+}
+
+/// Stamp `tpl` (`Selects.template`'s), or claim the server's markup while hydrating.
+@inline(always)
+pub fn Selects.stamp(mut d: plasma.web.Dom, tpl: plasma.web.Tpl) -> Selects { Selects.at(d.stamp(tpl)) }
+
+/// `Selects`'s markup on the server.
+pub fn Selects.write(mut h: plasma.web.Html) {
+    h.raw("<section class=\"select\"><select class=\"pick\"></select><button class=\"more\">more</button><select class=\"many\" multiple></select><button class=\"more-many\">more many</button><button class=\"toggle\">toggle</button><select class=\"multi\"><option value=\"x\" selected>x</option><option value=\"y\">y</option><option value=\"z\" selected>z</option></select><button class=\"multi-on\">multi</button><svg class=\"icon\"><use></use></svg><button class=\"href\">href</button></section>")
+}
+
+/// The slots of a stamped `Opt` (`Opt.at`, `Opt.stamp`): `root` is its element.
+@derive(Copy, Default)
+pub struct Opt {
+    pub root: u32
+    pub opt: u32
+    pub label: u32
+}
+
+/// `Opt`'s template, in the shape `Opt.write` writes (once per `Dom`).
+pub fn Opt.template(mut d: plasma.web.Dom) -> plasma.web.Tpl {
+    d.template(
+        "<option> </option>",
+        [[0]],
+    )
+}
+
+/// The slots of the stamp whose first slot is `s`.
+@inline(always)
+pub fn Opt.at(s: u32) -> Opt {
+    Opt { root: s, opt: s, label: s + 1 }
+}
+
+/// Stamp `tpl` (`Opt.template`'s), or claim the server's markup while hydrating.
+@inline(always)
+pub fn Opt.stamp(mut d: plasma.web.Dom, tpl: plasma.web.Tpl) -> Opt { Opt.at(d.stamp(tpl)) }
+
+/// `Opt`'s markup on the server.
+pub fn Opt.write(mut h: plasma.web.Html, label: str) {
+    h.raw("<option>")
+    h.text(label)
+    h.raw("</option>")
+}
