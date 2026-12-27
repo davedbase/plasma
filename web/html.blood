@@ -1,0 +1,77 @@
+namespace plasma.web
+
+// Server rendering: a page is written into an `Html` buffer, as Solid's
+// compiled server templates join their static parts with escaped values.
+// Static parts go in with `raw`; text and attribute values are escaped as
+// Solid escapes them (`&` and `<` in text; `&`, `"` and `<` in attributes).
+
+/// HTML being written.
+pub struct Html {
+    pub out: str
+}
+
+/// An empty buffer with room for `capacity` bytes.
+pub fn Html.new(capacity: u64) -> Html {
+    Html { out: std.text.with_capacity(capacity) }
+}
+
+/// Static markup, as is.
+@inline(always)
+pub fn Html.raw(mut h: Html, s: str) {
+    std.text.push(mut h.out, s)
+}
+
+/// A number as text.
+@inline(always)
+pub fn Html.int(mut h: Html, n: i64) {
+    std.text.push_i64(mut h.out, n)
+}
+
+/// Text content, escaped.
+pub fn Html.text(mut h: Html, s: str) {
+    let n = std.text.len(s)
+    let from: u64 = 0
+    for i in 0..n {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 60 {
+            if from < i { std.text.push(mut h.out, s[from..i]) }
+            std.text.push(mut h.out, if b == 38 { "&amp;" } else { "&lt;" })
+            from = i + 1
+        }
+    }
+    if from == 0 {
+        std.text.push(mut h.out, s)
+    } else if from < n {
+        std.text.push(mut h.out, s[from..n])
+    }
+}
+
+/// An attribute value, escaped (without the quotes).
+pub fn Html.attr_value(mut h: Html, s: str) {
+    let n = std.text.len(s)
+    let from: u64 = 0
+    for i in 0..n {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 34 || b == 60 {
+            if from < i { std.text.push(mut h.out, s[from..i]) }
+            std.text.push(mut h.out, if b == 38 { "&amp;" } else if b == 34 { "&quot;" } else { "&lt;" })
+            from = i + 1
+        }
+    }
+    if from == 0 {
+        std.text.push(mut h.out, s)
+    } else if from < n {
+        std.text.push(mut h.out, s[from..n])
+    }
+}
+
+/// ` name="value"`, or nothing for no value (Solid leaves out an
+/// attribute whose value is undefined).
+pub fn Html.attr(mut h: Html, name: str, value: Option<str>) {
+    let .Some(v) = value else { return }
+    std.text.push(mut h.out, " ")
+    std.text.push(mut h.out, name)
+    std.text.push(mut h.out, "=\"")
+    h.attr_value(v)
+    std.text.push(mut h.out, "\"")
+}

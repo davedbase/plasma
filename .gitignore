@@ -9,3 +9,4 @@
 node_modules/
 bench/js/results/
 bench/out/
+bench/web/ssr/out/

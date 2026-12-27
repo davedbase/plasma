@@ -1,0 +1,11 @@
+/// The server-rendering probe page on Plasma, as Wasm exports for
+/// bench/web/ssr/plasma.mjs.
+Package {
+    name: "bench-ssr"
+    src: "."
+    entry: "bench.ssr.root"
+    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../../web" } }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["ssr_*"] }
+}
