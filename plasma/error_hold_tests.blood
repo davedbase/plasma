@@ -1,0 +1,221 @@
+namespace plasma.errorholdt
+
+// Effects under a boundary while its fallback shows, against
+// @solidjs/signals 2.0.4 (bench/oracle/error-hold.mjs): what each step
+// applies. Under an error boundary: a user effect U and a render effect R
+// over x, and a memo m that throws while y is odd; `inner` adds a user
+// effect V over x and m, `outer` a user effect W over x outside the
+// boundary, `after` a user effect Z over the boundary's reader outside it.
+// `load` is a loading boundary instead, whose content waits for
+// data d (answered by step a), with W outside it. The boundary's reader
+// logs `[c<m>]` (`[c<d>]`) or `[fb]`. Steps: x (x + 1), y (y + 1), b (both
+// at once), a (answer d). Each row is `variant steps : applies / applies`.
+
+priv const SOLID: [str; 6] = [
+    "plain xyxxyxyxxy : R1 [c0] U1 / R2 U2 / [fb] /  /  / R4 [c2] U4 / R5 U5 / [fb] /  /  / R7 [c4] U7",
+    "inner xyxxyxyxxy : R1 [c0] U1 V1,0 / R2 U2 V2,0 / [fb] /  /  / R4 [c2] V4,2 U4 / R5 U5 V5,2 / [fb] /  /  / R7 [c4] V7,4 U7",
+    "outer xyxxyxyxxy : R1 [c0] U1 W1 / R2 W2 U2 / [fb] / W3 / W4 / R4 [c2] U4 / R5 W5 U5 / [fb] / W6 / W7 / R7 [c4] U7",
+    "after xyxxyxyxxy : R1 [c0] U1 Zc0 / R2 U2 / [fb] Zfb /  /  / R4 [c2] U4 Zc2 / R5 U5 / [fb] Zfb /  /  / R7 [c4] U7 Zc4",
+    "load xxaxx : R1 [fb] W1 / W2 / W3 / R3 [cD] U3 / R4 W4 U4 / R5 W5 U5",
+    "plain xyxbbyy : R1 [c0] U1 / R2 U2 / [fb] /  / R4 [c2] U4 / R5 U5 [fb] / [c4] / [fb]",
+]
+
+priv struct St {
+    variant: str
+    x: plasma.Id
+    y: plasma.Id
+    m: plasma.Id
+    d: plasma.Id
+    ticket: plasma.Ticket
+    b: plasma.Boundary
+    out: plasma.Id
+    log: Vec<str>
+}
+
+@derive(Copy)
+priv enum Calc {
+    U
+    R
+    M
+    V
+    W
+    Z
+    Content
+    LContent
+    Data
+    Dv
+    Fallback
+    Out
+    Show
+}
+
+priv const CONTENT: str = "@"
+
+priv fn odd(s: str) -> bool {
+    let n = std.text.len(s)
+    n != 0 && (std.text.byte(s, n - 1) - 48) % 2 == 1
+}
+
+impl plasma.App<str, St> for Calc {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, str, St>) -> str {
+        let x = rt.state.x
+        match k {
+            .U => "U${rt.get(x)}",
+            .R => "R${rt.get(x)}",
+            .W => "W${rt.get(x)}",
+            .Z => {
+                let o = rt.state.out
+                "Z${rt.get(o)}"
+            }
+            .M => {
+                let y = rt.state.y
+                let v = rt.get(y)
+                if odd(v) {
+                    rt.throw_error("e")
+                    return ""
+                }
+                v
+            }
+            .V => {
+                let m = rt.state.m
+                let a = rt.get(x)
+                "V${a},${rt.get(m)}"
+            }
+            .Content => {
+                rt.effect(.U)
+                rt.render_effect(.R)
+                rt.state.m = rt.memo(.M)
+                if rt.state.variant == "inner" { rt.effect(.V) }
+                CONTENT
+            }
+            .LContent => {
+                rt.effect(.U)
+                rt.render_effect(.R)
+                rt.state.d = rt.async_memo(.Data)
+                // What renders d, under the content: the boundary waits for it.
+                rt.render_effect(.Dv)
+                CONTENT
+            }
+            .Data => {
+                rt.state.ticket = rt.ask()
+                ""
+            }
+            .Dv => {
+                let d = rt.state.d
+                rt.get(d)
+            }
+            .Fallback => "fb",
+            .Out => {
+                let b = rt.state.b
+                let v = rt.boundary_show(b)
+                if v == CONTENT {
+                    let m = if rt.state.variant == "load" { rt.state.d } else { rt.state.m }
+                    return "c${rt.get(m)}"
+                }
+                v
+            }
+            .Show => {
+                let o = rt.state.out
+                "[${rt.get(o)}]"
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, str, St>, value: str) {
+        if k is .Dv { return }
+        rt.state.log.push(value.clone())
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, str, St>) {}
+}
+
+// What Plasma applies for `variant`, after the first flush and each step.
+priv fn run_variant(variant: str, steps: str) -> str {
+    let none = plasma.Id { index: 0, generation: 0 }
+    let rt = plasma.Runtime.new<Calc, str, St>(St { variant: variant.clone(), x: none, y: none, m: none, d: none, ticket: plasma.Ticket { index: std.u32.MAX }, b: plasma.Boundary { index: 0 }, out: none, log: [] })
+    rt.state.x = rt.signal("1")
+    rt.state.y = rt.signal("0")
+    rt.root { rt, move _owner =>
+        rt.state.b = if rt.state.variant == "load" { rt.loading_boundary(.LContent, .Fallback) } else { rt.error_boundary(.Content, .Fallback) }
+        rt.state.out = rt.memo(.Out)
+        if rt.state.variant == "after" { rt.effect(.Z) }
+        if rt.state.variant == "outer" || rt.state.variant == "load" { rt.effect(.W) }
+        rt.render_effect(.Show)
+    }
+    rt.flush()
+    let out = flushed(mut rt)
+    let xn: u64 = 1
+    let yn: u64 = 0
+    for i in 0..std.text.len(steps) {
+        let c = std.text.byte(steps, i)
+        if c == 120 || c == 98 {
+            xn += 1
+            let x = rt.state.x
+            rt.set(x, "${xn}")
+        }
+        if c == 121 || c == 98 {
+            yn += 1
+            let y = rt.state.y
+            rt.set(y, "${yn}")
+        }
+        if c == 97 {
+            let t = rt.state.ticket
+            rt.answer(t, "D")
+        }
+        rt.flush()
+        out = "${out} / ${flushed(mut rt)}"
+    }
+    out
+}
+
+// What was applied since the last call, space-separated.
+priv fn flushed(mut rt: plasma.Runtime<Calc, str, St>) -> str {
+    let log = std.mem.take(mut rt.state.log)
+    let out = ""
+    for k in 0..log.len() { out = if k == 0 { log[k].clone() } else { "${out} ${log[k]}" } }
+    out
+}
+
+// Solid's row for `key` (`variant steps`): what Plasma applies, or NONE.
+priv fn plasma_for(key: str) -> str {
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        if row[0..colon] != key { continue }
+        let sp = std.text.find_sub_in(row, 0, std.text.len(row), " ") ?? 0
+        let variant = row[0..sp].clone()
+        let steps = row[(sp + 1)..colon].clone()
+        return run_variant(variant, steps)
+    }
+    NONE
+}
+
+priv const NONE: str = "?"
+
+priv fn solid_for(key: str) -> str {
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        if row[0..colon] == key { return row[(colon + 3)..std.text.len(row)].clone() }
+    }
+    NONE
+}
+
+priv fn same(key: str) -> bool {
+    let want = solid_for(key)
+    want != NONE && plasma_for(key) == want
+}
+
+test "error hold plain, as Solid's" { assert same("plain xyxxyxyxxy") }
+test "error hold inner, as Solid's" { assert same("inner xyxxyxyxxy") }
+test "error hold outer, as Solid's" { assert same("outer xyxxyxyxxy") }
+test "error hold after, as Solid's" { assert same("after xyxxyxyxxy") }
+test "loading hold, as Solid's" { assert same("load xxaxx") }
+
+// In the flush an error comes in with a change, the runs it makes still go
+// in, as Solid's do, but Solid puts the fallback in a round later, after
+// them (`R5 U5 [fb]`); Plasma puts it in with the render updates, before
+// the user effect (`R5 [fb] U5`). The rest of the row is Solid's.
+test "error hold: the fallback goes in before that flush's user effects" {
+    assert solid_for("plain xyxbbyy") == "R1 [c0] U1 / R2 U2 / [fb] /  / R4 [c2] U4 / R5 U5 [fb] / [c4] / [fb]"
+    assert plasma_for("plain xyxbbyy") == "R1 [c0] U1 / R2 U2 / [fb] /  / R4 [c2] U4 / R5 [fb] U5 / [c4] / [fb]"
+}

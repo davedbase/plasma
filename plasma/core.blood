@@ -242,6 +242,12 @@ pub struct Runtime<K, V, S> {
     /// Reveal groups (`reveal`), and each one's owner node's group.
     revs: Vec<Rev>
     rev_of: Vec<u32>
+    /// Loading boundaries re-armed in this flush (`arm`).
+    armed: Vec<u32>
+    /// Async flushes so far, and how many boundary fallbacks are made (at
+    /// most; while any is, effect runs behind one are held: `apply_held`).
+    flush_no: u64
+    fb_live: u32
     /// By node: the error it holds (grown on demand).
     errs: Vec<str>
     /// Errors no boundary caught.
@@ -259,7 +265,7 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
         txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], errs: [], uncaught: [], stats: Stats {}, state,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], armed: [], flush_no: 0, fb_live: 0, errs: [], uncaught: [], stats: Stats {}, state,
     }
 }
 
@@ -727,6 +733,9 @@ priv fn plasma.Runtime.notify_pending<K, V, S>(mut rt: plasma.Runtime<K, V, S>, 
         rt.list_stage(sub)
         if sf & EFFECT != 0 {
             if sf & RENDER == 0 { rt.nodes[sx].flags &= ~(QUEUED | PARKED) }
+            // A boundary that catches it (re-armed, or not showing content
+            // yet) waits for it.
+            else if rt.bounds.len() != 0 { rt.wait_under(sub) }
             rt.join(if sf & HELD != 0 { rt.tx_of[sx] } else { NIL })
         } else {
             if sf & HELD != 0 && rt.flushing { rt.join(rt.tx_of[sx]) }
@@ -1530,12 +1539,14 @@ priv fn plasma.Runtime.flush_async<K: plasma.App<V, S> + std.Storable, V: std.Eq
         rt.run_heap()
         rt.land_due = false
         rt.seam()
-        rt.run_effects()
+        if rt.fb_live != 0 { rt.apply_held() } else { rt.run_effects() }
         if !rt.deferred_render.is_empty() || !rt.deferred_user.is_empty() { rt.release_deferred() }
         rounds += 1
         assert rounds < MAX_ROUNDS
     }
     rt.flushing = false
+    rt.flush_no += 1
+    if rt.armed.len() != 0 { rt.disarm() }
     rt.stats.flushes += 1
 }
 
@@ -1582,7 +1593,7 @@ priv fn plasma.Runtime.tx_blocked<K, V, S>(rt: plasma.Runtime<K, V, S>, u: u32) 
         let l = rt.nodes[n.to_u64()].subs_head
         while l != NIL {
             let s = rt.links[l.to_u64()].sub
-            if rt.nodes[s.to_u64()].flags & (RENDER | PENDING) == RENDER | PENDING { return true }
+            if rt.nodes[s.to_u64()].flags & (RENDER | PENDING) == RENDER | PENDING && (rt.bounds.len() == 0 || !rt.behind_fallback(s)) { return true }
             l = rt.links[l.to_u64()].next_sub
         }
     }
@@ -2499,6 +2510,13 @@ priv struct Bound<K> {
     rev: u32
     gated: bool
     hide: bool
+    /// Re-armed in this flush (`arm`): what goes pending under it takes it
+    /// back to its fallback.
+    armed: bool
+    /// The flush its fallback began to show in, and the effect runs held
+    /// while it shows (released when the content shows).
+    fb_from: u64
+    held: Vec<Id>
 }
 
 /// An error boundary: `content` computed under it, `fallback` shown instead
@@ -2522,7 +2540,8 @@ priv fn plasma.Runtime.boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
     rt.bound_at(owner, b)
     rt.bounds.push(Bound {
         loading, owner, content: NIL, output: NIL, fallback_kind: .Some(move fallback), fallback: NIL, fowner,
-        waits: [], error: "", shown: false, gen: rt.nodes[owner.to_u64()].generation, rev: NIL, gated: false, hide: false,
+        waits: [], error: "", shown: false, gen: rt.nodes[owner.to_u64()].generation, rev: NIL, gated: false, hide: false, armed: false,
+        fb_from: 0, held: [],
     })
     let prev_owner = rt.owner
     let prev_observer = rt.observer
@@ -2584,12 +2603,16 @@ priv fn plasma.Runtime.show_node<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         rt.observer = prev_observer
         let made = rt.index(id)
         rt.bounds[bx].fallback = made
+        rt.bounds[bx].fb_from = rt.flush_no
+        rt.fb_live += 1
         return made
     }
     if f != NIL {
         rt.bounds[bx].fallback = NIL
         rt.bounds[bx].fallback_kind = std.mem.replace(mut rt.kinds[f.to_u64()], .None)
         rt.dispose_node(f, true)
+        if rt.fb_live != 0 { rt.fb_live -= 1 }
+        if rt.bounds[bx].held.len() != 0 { rt.release_held(b) }
     }
     if rt.bounds[bx].loading { rt.bounds[bx].shown = true }
     // Shown: it leaves its reveal group, whose order moves on.
@@ -2879,6 +2902,109 @@ priv fn plasma.Runtime.rev_owned_min_ready<K, V, S>(rt: plasma.Runtime<K, V, S>,
     true
 }
 
+/// The flush's effect runs while a boundary's fallback is made: as Solid's,
+/// a run behind a fallback that shows is held, since its content is not on
+/// screen, and goes in once the content shows, with the latest value.
+/// Solid puts an error boundary's
+/// fallback in a round after the error, so a run in the flush the error
+/// comes in still goes in.
+priv fn plasma.Runtime.apply_held<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let render = std.mem.replace(mut rt.render_queue, std.mem.take(mut rt.spare_queue))
+    for k in 0..render.len() { rt.apply_or_hold(render[k]) }
+    render.clear()
+    let user = std.mem.replace(mut rt.user_queue, move render)
+    for k in 0..user.len() { rt.apply_or_hold(user[k]) }
+    user.clear()
+    rt.spare_queue = move user
+}
+
+// Whether boundary `b` holds the runs under it now: its content is not on
+// screen (its fallback shows, or its reveal group shows nothing).
+priv fn plasma.Runtime.holds<K, V, S>(rt: plasma.Runtime<K, V, S>, b: u32) -> bool {
+    let bx = b.to_u64()
+    if rt.bounds[bx].loading { return rt.bounds[bx].fallback != NIL || rt.bounds[bx].gated }
+    rt.bounds[bx].fallback != NIL && rt.bounds[bx].waits.len() != 0 && rt.bounds[bx].fb_from < rt.flush_no
+}
+
+priv fn plasma.Runtime.apply_or_hold<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) {
+    let x = e.to_u64()
+    if rt.nodes[x].flags & QUEUED != 0 && rt.nodes[x].flags & (DISPOSED | FREE) == 0 {
+        let n = rt.nodes[x].parent
+        while n != NIL {
+            if rt.nodes[n.to_u64()].flags & BOUNDARY != 0 {
+                let b = rt.bound_of[n.to_u64()]
+                if rt.holds(b) {
+                    // Still queued, so a later run does not queue it twice.
+                    rt.bounds[b.to_u64()].held.push(rt.id_of(e))
+                    return
+                }
+            }
+            n = rt.nodes[n.to_u64()].parent
+        }
+    }
+    rt.apply_effect(e, true)
+}
+
+// Boundary `b` shows its content: its held runs go in, render updates with
+// the frame that puts the content in, user effects after them, each queued
+// where the release comes, as Solid's.
+priv fn plasma.Runtime.release_held<K, V, S>(mut rt: plasma.Runtime<K, V, S>, b: u32) {
+    let held = std.mem.take(mut rt.bounds[b.to_u64()].held)
+    for k in 0..held.len() {
+        let x = held[k].index.to_u64()
+        let f = rt.nodes[x].flags
+        if rt.nodes[x].generation != held[k].generation || f & (DISPOSED | FREE) != 0 || f & QUEUED == 0 { continue }
+        if f & RENDER != 0 { rt.render_queue.push(held[k].index) } else { rt.user_queue.push(held[k].index) }
+    }
+}
+
+/// Re-arm loading boundary `b`, as Solid's `<Loading on>` does when what
+/// `on` reads changes: call it from a computation over those sources, made
+/// outside the boundary. For the rest of the flush, anything under the
+/// boundary that is pending takes it back to its fallback until its content
+/// is ready; if nothing is, its content stays. A boundary that has not
+/// shown its content yet is left as it is. Without it, what goes pending
+/// after the content has shown holds the content as it was.
+pub fn plasma.Runtime.arm<K, V, S>(mut rt: plasma.Runtime<K, V, S>, b: Boundary) {
+    let bx = b.index.to_u64()
+    if !rt.bounds[bx].loading || !rt.bounds[bx].shown { return }
+    if !rt.bounds[bx].armed {
+        rt.bounds[bx].armed = true
+        rt.armed.push(b.index)
+    }
+    // What went pending earlier in this flush.
+    let owner = rt.bounds[bx].owner
+    rt.collect_pending(owner, b.index)
+    if rt.bounds[bx].waits.len() != 0 {
+        rt.bounds[bx].shown = false
+        rt.redraw(b.index)
+    }
+}
+
+// Pending render effects under `n` wait on loading boundary `b`, but for
+// those a boundary under it catches.
+priv fn plasma.Runtime.collect_pending<K, V, S>(mut rt: plasma.Runtime<K, V, S>, n: u32, b: u32) {
+    let c = rt.nodes[n.to_u64()].first_child
+    while c != NIL {
+        let cx = c.to_u64()
+        let f = rt.nodes[cx].flags
+        if f & (FREE | DISPOSED) == 0 {
+            if f & RENDER != 0 && f & PENDING != 0 && !rt.bounds[b.to_u64()].waits.contains(c) { rt.bounds[b.to_u64()].waits.push(c) }
+            if f & BOUNDARY == 0 { rt.collect_pending(c, b) } else {
+                let inner = rt.bound_of[cx].to_u64()
+                if !rt.bounds[inner].loading || (rt.bounds[inner].shown && !rt.bounds[inner].armed) { rt.collect_pending(c, b) }
+            }
+        }
+        c = rt.nodes[cx].next_sibling
+    }
+}
+
+// The flush is over: re-armed boundaries stop collecting.
+priv fn plasma.Runtime.disarm<K, V, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let list = std.mem.take(mut rt.armed)
+    for k in 0..list.len() { rt.bounds[list[k].to_u64()].armed = false }
+}
+
 /// Throw from the running computation (its compute, or an effect's apply).
 pub fn plasma.Runtime.throw_error<K: plasma.App<V, S>, V, S>(mut rt: plasma.Runtime<K, V, S>, msg: str) {
     let i = if rt.observer != NIL { rt.observer } else { rt.owner }
@@ -3025,16 +3151,38 @@ priv fn plasma.Runtime.apply_threw<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: 
 /// has not shown its content waits for it.
 @cold
 priv fn plasma.Runtime.wait_under<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) {
-    let b = rt.boundary_above(e, true)
-    if b == NIL || rt.bounds[b.to_u64()].shown { return }
+    let b = rt.catcher(e)
+    if b == NIL { return }
     let bx = b.to_u64()
     if rt.bounds[bx].waits.contains(e) { return }
+    // Re-armed: back to its fallback until the content is ready again.
+    rt.bounds[bx].shown = false
     rt.bounds[bx].waits.push(e)
     if rt.bounds[bx].waits.len() == 1 { rt.redraw(b) }
 }
 
 @cold
 priv fn plasma.Runtime.unwait<K, V, S>(mut rt: plasma.Runtime<K, V, S>, e: u32) {
+    // The wait is kept by the nearest loading boundary, or by one above it
+    // it was passed on to.
     let b = rt.boundary_above(e, true)
-    if b != NIL { rt.drop_wait(b, e) }
+    while b != NIL {
+        if rt.bounds[b.to_u64()].waits.contains(e) {
+            rt.drop_wait(b, e)
+            return
+        }
+        b = rt.boundary_above(rt.bounds[b.to_u64()].owner, true)
+    }
+}
+
+// The loading boundary that catches what goes pending at `e`, or NIL. A
+// boundary showing its content passes it on to the one above, as Solid's
+// do, unless it is re-armed (`arm`); the first that does not show content,
+// or is re-armed, catches it. None: it holds what is on screen.
+priv fn plasma.Runtime.catcher<K, V, S>(rt: plasma.Runtime<K, V, S>, e: u32) -> u32 {
+    let b = rt.boundary_above(e, true)
+    while b != NIL && rt.bounds[b.to_u64()].shown && !rt.bounds[b.to_u64()].armed {
+        b = rt.boundary_above(rt.bounds[b.to_u64()].owner, true)
+    }
+    b
 }

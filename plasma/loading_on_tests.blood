@@ -1,0 +1,291 @@
+namespace plasma.loadingont
+
+// Re-arming a loading boundary (`rt.arm`) against @solidjs/signals 2.0.4's
+// `<Loading on>` (`createLoadingBoundary`'s `on`): the same programs, what
+// the root shows after the first flush and after each step. Each row is a
+// probe of Solid's (bench/oracle/loading-on.mjs: `spec steps : states`, `/`
+// between states). A spec is a list of loading boundaries: a letter, `=`
+// what its data reads (`p` a page signal, `o` another, `s` neither), then
+// `@` and what its `on` reads, if it has one, and `[...]` what its content
+// holds. A step is `P` (page + 1), `O` (other + 1), `B` (both at once), or
+// a letter: its boundary's latest ask is answered. `~a` is a's fallback,
+// `a(...)` its content, with its data (`A2`: asked when the page was 2).
+
+priv const SOLID: [str; 13] = [
+    "a=p aPaOPOa : ~a / a(A1) / a(A1) / a(A2) / a(A2) / a(A2) / a(A2) / a(A3)",
+    "a=p@p aPaOPOa : ~a / a(A1) / ~a / a(A2) / a(A2) / ~a / ~a / a(A3)",
+    "a=p@o aPaOaPOa : ~a / a(A1) / a(A1) / a(A2) / a(A2) / a(A2) / a(A2) / ~a / a(A3)",
+    "a=p@po aPaOPOaBa : ~a / a(A1) / ~a / a(A2) / a(A2) / ~a / ~a / a(A3) / ~a / a(A4)",
+    "a=s@o aOO : ~a / a(A) / a(A) / a(A)",
+    "a=o@p aPOaPOa : ~a / a(A1) / a(A1) / a(A1) / a(A2) / a(A2) / a(A2) / a(A3)",
+    "a=p@p[b=p] abPabPba : ~a / a(A1~b) / a(A1b(B1)) / ~a / ~a / a(A2b(B2)) / ~a / ~a / a(A3b(B3))",
+    "a=p@p[b=o] abPaObOPba : ~a / a(A1~b) / a(A1b(B1)) / ~a / a(A2b(B1)) / a(A2b(B1)) / a(A2b(B2)) / a(A2b(B2)) / ~a / ~a / a(A3b(B3))",
+    "a=s@o[b=o] abObOab : ~a / a(A~b) / a(Ab(B1)) / ~a / a(Ab(B2)) / ~a / ~a / a(Ab(B3))",
+    "a=s[b=p@p] abPbPa : ~a / a(A~b) / a(Ab(B1)) / a(A~b) / a(Ab(B2)) / a(A~b) / a(A~b)",
+    "a=p@p[b=p@p] abPbaPab : ~a / a(A1~b) / a(A1b(B1)) / ~a / ~a / a(A2b(B2)) / ~a / a(A3~b) / a(A3b(B3))",
+    "a=s@p,b=p abPbPOb : ~a | ~b / a(A) | ~b / a(A) | b(B1) / a(A) | b(B1) / a(A) | b(B2) / a(A) | b(B2) / a(A) | b(B2) / a(A) | b(B3)",
+    "a=s@o[b=p] abPObPOb : ~a / a(A~b) / a(Ab(B1)) / a(Ab(B1)) / ~a / a(Ab(B2)) / a(Ab(B2)) / ~a / a(Ab(B3))",
+]
+
+priv struct SNode {
+    name: str
+    /// What its data reads: 0 neither, 1 the page, 2 the other.
+    key: u32
+    on: str
+    kids: Vec<u32>
+    b: plasma.Boundary
+    made: bool
+    data: plasma.Id
+    view: plasma.Id
+    out: plasma.Id
+    ticket: plasma.Ticket
+    /// The value its latest ask is answered with, and whether it waits.
+    asked: str
+    open: bool
+}
+
+priv struct St {
+    nodes: Vec<SNode>
+    top: Vec<u32>
+    log: Vec<str>
+    page: plasma.Id
+    other: plasma.Id
+}
+
+@derive(Copy)
+priv enum Calc {
+    Data(u32)
+    Content(u32)
+    R(plasma.Id)
+    View(u32)
+    Fallback(u32)
+    Out(u32)
+    On(u32)
+    Top
+}
+
+priv const CONTENT: str = "@"
+
+priv fn read_key(mut rt: plasma.Runtime<Calc, str, St>, key: u32) -> str {
+    if key == 1 {
+        let p = rt.state.page
+        return rt.get(p)
+    }
+    if key == 2 {
+        let o = rt.state.other
+        return rt.get(o)
+    }
+    ""
+}
+
+priv fn show(mut rt: plasma.Runtime<Calc, str, St>, n: u32) -> str {
+    let o = rt.state.nodes[n.to_u64()].out
+    rt.get(o)
+}
+
+impl plasma.App<str, St> for Calc {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, str, St>) -> str {
+        match k {
+            .Data(n) => {
+                let x = n.to_u64()
+                let v = read_key(mut rt, rt.state.nodes[x].key)
+                rt.state.nodes[x].ticket = rt.ask()
+                rt.state.nodes[x].asked = "${rt.state.nodes[x].name.upper()}${v}"
+                rt.state.nodes[x].open = true
+                ""
+            }
+            .Content(n) => {
+                let d = rt.async_memo(.Data(n))
+                rt.state.nodes[n.to_u64()].data = d
+                rt.render_effect(.R(d))
+                let kids = rt.state.nodes[n.to_u64()].kids.clone()
+                build_list(mut rt, kids)
+                rt.state.nodes[n.to_u64()].view = rt.memo(.View(n))
+                CONTENT
+            }
+            .R(m) => rt.get(m),
+            .View(n) => {
+                let d = rt.state.nodes[n.to_u64()].data
+                let v = rt.get(d)
+                let kids = rt.state.nodes[n.to_u64()].kids.clone()
+                let inner = ""
+                for k in 0..kids.len() { inner = "${inner}${show(mut rt, kids[k])}" }
+                "${rt.state.nodes[n.to_u64()].name}(${v}${inner})"
+            }
+            .Fallback(n) => "~${rt.state.nodes[n.to_u64()].name}",
+            .Out(n) => {
+                let b = rt.state.nodes[n.to_u64()].b
+                let v = rt.boundary_show(b)
+                if v == CONTENT {
+                    let m = rt.state.nodes[n.to_u64()].view
+                    return rt.get(m)
+                }
+                v
+            }
+            .On(n) => {
+                let x = n.to_u64()
+                let on = rt.state.nodes[x].on.clone()
+                for i in 0..std.text.len(on) {
+                    let _v = read_key(mut rt, if std.text.byte(on, i) == 112 { 1 } else { 2 })
+                }
+                if rt.state.nodes[x].made {
+                    let b = rt.state.nodes[x].b
+                    rt.arm(b)
+                }
+                ""
+            }
+            .Top => {
+                let top = rt.state.top.clone()
+                let out = ""
+                for k in 0..top.len() {
+                    let s = show(mut rt, top[k])
+                    out = if k == 0 { s } else { "${out} | ${s}" }
+                }
+                out
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, str, St>, value: str) {
+        match k {
+            .Top => rt.state.log.push(value.clone()),
+            _ => {}
+        }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, str, St>) {}
+}
+
+priv fn build_list(mut rt: plasma.Runtime<Calc, str, St>, list: Vec<u32>) {
+    for i in 0..list.len() { build(mut rt, list[i]) }
+}
+
+// Its `on` first, outside it (Solid reads `on` before the boundary's
+// content), then the boundary.
+priv fn build(mut rt: plasma.Runtime<Calc, str, St>, n: u32) {
+    let x = n.to_u64()
+    if std.text.len(rt.state.nodes[x].on) != 0 { rt.render_effect(.On(n)) }
+    rt.state.nodes[x].b = rt.loading_boundary(.Content(n), .Fallback(n))
+    rt.state.nodes[x].made = true
+    rt.state.nodes[x].out = rt.memo(.Out(n))
+}
+
+// ----- the spec ---------------------------------------------------------------------
+
+priv fn parse_list(s: str, mut at: u64, mut nodes: Vec<SNode>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while at < std.text.len(s) {
+        let c = std.text.byte(s, at)
+        if c == 93 { break }
+        if c == 44 {
+            at += 1
+            continue
+        }
+        out.push(parse_item(s, mut at, mut nodes))
+    }
+    out
+}
+
+priv fn parse_item(s: str, mut at: u64, mut nodes: Vec<SNode>) -> u32 {
+    let name = s[at..(at + 1)]
+    at += 2
+    let kc = std.text.byte(s, at)
+    let key: u32 = if kc == 112 { 1 } else if kc == 111 { 2 } else { 0 }
+    at += 1
+    let from = at
+    if at < std.text.len(s) && std.text.byte(s, at) == 64 {
+        at += 1
+        from = at
+        while at < std.text.len(s) && (std.text.byte(s, at) == 112 || std.text.byte(s, at) == 111) { at += 1 }
+    }
+    let on = s[from..at]
+    let kids: Vec<u32> = []
+    if at < std.text.len(s) && std.text.byte(s, at) == 91 {
+        at += 1
+        kids = parse_list(s, mut at, mut nodes)
+        at += 1
+    }
+    let none = plasma.Id { index: 0, generation: 0 }
+    nodes.push(SNode {
+        name: name.clone(), key, on: on.clone(), kids, b: plasma.Boundary { index: 0 }, made: false,
+        data: none, view: none, out: none, ticket: plasma.Ticket { index: std.u32.MAX }, asked: "", open: false,
+    })
+    (nodes.len() - 1).to_u32()
+}
+
+priv fn last(rt: plasma.Runtime<Calc, str, St>) -> str {
+    rt.state.log[rt.state.log.len() - 1].clone()
+}
+
+// What Plasma shows for `spec` after its first flush and after each step.
+priv fn run_spec(spec: str, steps: str) -> str {
+    let nodes: Vec<SNode> = []
+    let at: u64 = 0
+    let top = parse_list(spec, mut at, mut nodes)
+    let none = plasma.Id { index: 0, generation: 0 }
+    let rt = plasma.Runtime.new<Calc, str, St>(St { nodes, top: top.clone(), log: [], page: none, other: none })
+    rt.state.page = rt.signal("1")
+    rt.state.other = rt.signal("1")
+    rt.root { rt, move _owner =>
+        build_list(mut rt, top)
+        rt.render_effect(.Top)
+    }
+    rt.flush()
+    let out = last(rt)
+    let page: u64 = 1
+    let other: u64 = 1
+    for i in 0..std.text.len(steps) {
+        let c = std.text.byte(steps, i)
+        if c == 80 || c == 66 {
+            page += 1
+            let p = rt.state.page
+            rt.set(p, "${page}")
+        }
+        if c == 79 || c == 66 {
+            other += 1
+            let o = rt.state.other
+            rt.set(o, "${other}")
+        }
+        if c >= 97 {
+            let name = steps[i..(i + 1)]
+            for k in 0..rt.state.nodes.len() {
+                if rt.state.nodes[k].name == name && rt.state.nodes[k].open {
+                    rt.state.nodes[k].open = false
+                    let t = rt.state.nodes[k].ticket
+                    let v = rt.state.nodes[k].asked.clone()
+                    rt.answer(t, move v)
+                }
+            }
+        }
+        rt.flush()
+        out = "${out} / ${last(rt)}"
+    }
+    out
+}
+
+// Solid's row for `spec`: whether Plasma shows the same.
+priv fn same(spec: str) -> bool {
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let sp = std.text.find_sub_in(row, 0, std.text.len(row), " ") ?? 0
+        if row[0..sp] != spec { continue }
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        let steps = row[(sp + 1)..colon]
+        let want = row[(colon + 3)..std.text.len(row)]
+        return run_spec(spec, steps) == want
+    }
+    false
+}
+
+test "loading on a=p, as Solid's" { assert same("a=p") }
+test "loading on a=p@p, as Solid's" { assert same("a=p@p") }
+test "loading on a=p@o, as Solid's" { assert same("a=p@o") }
+test "loading on a=p@po, as Solid's" { assert same("a=p@po") }
+test "loading on a=s@o, as Solid's" { assert same("a=s@o") }
+test "loading on a=o@p, as Solid's" { assert same("a=o@p") }
+test "loading on a=p@p[b=p], as Solid's" { assert same("a=p@p[b=p]") }
+test "loading on a=p@p[b=o], as Solid's" { assert same("a=p@p[b=o]") }
+test "loading on a=s@o[b=o], as Solid's" { assert same("a=s@o[b=o]") }
+test "loading on a=s[b=p@p], as Solid's" { assert same("a=s[b=p@p]") }
+test "loading on a=p@p[b=p@p], as Solid's" { assert same("a=p@p[b=p@p]") }
+test "loading on a=s@p,b=p, as Solid's" { assert same("a=s@p,b=p") }
+test "loading on a=s@o[b=p], as Solid's" { assert same("a=s@o[b=p]") }
