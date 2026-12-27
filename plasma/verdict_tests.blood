@@ -1,0 +1,287 @@
+namespace plasma.verdictt
+
+// `rt.pending` and `rt.latest` against @solidjs/signals 2.0.4's `isPending`
+// and `latest` over a held update (bench/oracle/verdict.mjs): what each step
+// applies. An async memo d over a signal p ("d<p>"), a signal x apart from
+// it, and in `derived` a memo m over p ("m<p>"). Variants:
+//   stale     render effects over d, and over pending(d)
+//   together  one render effect over d and pending(d)
+//   memo      a memo s = pending(d) and a render effect over it ("s:"), a
+//             render effect over d
+//   latest    render effects over d and p, over latest(p), over pending(p)
+//   latestd   render effects over d, and over latest(d)
+//   sync      render effects over d, and over x and pending(x)
+//   derived   render effects over d and m, over pending(m), over latest(m)
+//   chain     a memo c over d ("<d>!"), render effects over c, and over
+//             pending(c) and latest(c)
+//   user      a render effect over d, a user effect over pending(d)
+//   beside    a render effect over d and pending(d), one over p
+//   made      a render effect over d; once a signal on is set (step s, with
+//             p + 1), a render effect that makes a memo m over p and render
+//             effects over pending(m) and latest(m) (`made2`: and one
+//             over p)
+// Steps: p (p + 1), x (x + 1), a (answer d's newest ask, dropping the
+// older), o (answer d's oldest ask), s (p + 1 and on, at once). Each row is
+// `variant steps : applies / applies`.
+
+priv const SOLID: [str; 13] = [
+    "stale apaxppaa :  / d1 pd:false / pd:true / d2 pd:false /  / pd:true / pd:true / d4 pd:false / ",
+    "together apaxppaa :  / d1,false / d1,true / d2,false /  / d2,true / d2,true / d4,false / ",
+    "memo apaxppaa :  / d1 s:false / s:true / d2 s:false /  / s:true /  / d4 s:false / ",
+    "latest apappa : lp:1 pp:false / d1 p1 / lp:2 pp:true / d2 p2 pp:false / lp:3 pp:true / lp:4 pp:true / d4 p4 pp:false",
+    "latestd apapoa :  / ld:d1 d1 / ld:d1 / ld:d2 d2 / ld:d2 / ld:d3 d3 / ",
+    "sync axpxa : x1 false / d1 / x2 false /  / x3 false / d2",
+    "derived apappa : pm:false lm:m1 / d1 m1 / pm:true lm:m2 / d2 m2 pm:false / pm:true lm:m3 / pm:true lm:m4 / d4 m4 pm:false",
+    "stale appoa :  / d1 pd:false / pd:true / pd:true /  / d3 pd:false",
+    "chain apaxppa :  / d1! pc:false d1! / pc:true d1! / d2! pc:false d2! /  / pc:true d2! /  / d4! pc:false d4!",
+    "user apappa :  / d1 u:false / u:true / d2 u:false / u:true / u:true / d4 u:false",
+    "beside apaxpa : p1 / d1,false / d1,true / p2 d2,false /  / d2,true / p3 d3,false",
+    "made asapa :  / d1 / pm:false lm:m2 / d2 / pm:true lm:m3 / d3 pm:false",
+    "made2 asapa :  / d1 / pm:false lm:m2 p2 / d2 / pm:true lm:m3 / d3 p3 pm:false",
+]
+
+priv struct Ask {
+    ticket: plasma.Ticket
+    value: str
+}
+
+priv struct St {
+    p: plasma.Id
+    x: plasma.Id
+    d: plasma.Id
+    s: plasma.Id
+    m: plasma.Id
+    c: plasma.Id
+    on: plasma.Id
+    made2: bool
+    asks: Vec<Ask>
+    log: Vec<str>
+}
+
+@derive(Copy)
+priv enum Calc {
+    Data
+    S
+    M
+    D
+    PD
+    T
+    FS
+    DP
+    LP
+    PP
+    LD
+    X
+    DM
+    PM
+    LM
+    C
+    FC
+    PC
+    U
+    P
+    Made
+}
+
+priv fn yes(b: bool) -> str { if b { "true" } else { "false" } }
+
+impl plasma.App<str, St> for Calc {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, str, St>) -> str {
+        let p = rt.state.p
+        let x = rt.state.x
+        let d = rt.state.d
+        let s = rt.state.s
+        let m = rt.state.m
+        let c = rt.state.c
+        match k {
+            .Data => {
+                let v = rt.get(p)
+                let t = rt.ask()
+                rt.state.asks.push(Ask { ticket: t, value: "d${v}" })
+                ""
+            }
+            .S => yes(rt.pending(d)),
+            .M => "m${rt.get(p)}",
+            .D => rt.get(d),
+            .PD => "pd:${yes(rt.pending(d))}",
+            .T => {
+                let v = rt.get(d)
+                "${v},${yes(rt.pending(d))}"
+            }
+            .FS => "s:${rt.get(s)}",
+            .DP => {
+                let v = rt.get(d)
+                "${v} p${rt.get(p)}"
+            }
+            .LP => "lp:${rt.latest(p)}",
+            .PP => "pp:${yes(rt.pending(p))}",
+            .LD => "ld:${rt.latest(d)}",
+            .X => {
+                let v = rt.get(x)
+                "x${v} ${yes(rt.pending(x))}"
+            }
+            .DM => {
+                let v = rt.get(d)
+                "${v} ${rt.get(m)}"
+            }
+            .PM => "pm:${yes(rt.pending(m))}",
+            .LM => "lm:${rt.latest(m)}",
+            .C => "${rt.get(d)}!",
+            .FC => rt.get(c),
+            .PC => {
+                let pc = yes(rt.pending(c))
+                "pc:${pc} ${rt.latest(c)}"
+            }
+            .U => "u:${yes(rt.pending(d))}",
+            .P => "p${rt.get(p)}",
+            .Made => {
+                let on = rt.state.on
+                let v = rt.get(on)
+                if v == "1" {
+                    rt.state.m = rt.memo(.M)
+                    rt.render_effect(.PM)
+                    rt.render_effect(.LM)
+                    if rt.state.made2 { rt.render_effect(.P) }
+                }
+                ""
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, str, St>, value: str) {
+        if k is .Made { return }
+        rt.state.log.push(value.clone())
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, str, St>) {}
+}
+
+// What Plasma applies for `variant`, after the first flush and each step.
+priv fn run_variant(variant: str, steps: str) -> str {
+    let none = plasma.Id { index: 0, generation: 0 }
+    let rt = plasma.Runtime.new<Calc, str, St>(St { p: none, x: none, d: none, s: none, m: none, c: none, on: none, made2: variant == "made2", asks: [], log: [] })
+    rt.state.p = rt.signal("1")
+    rt.state.x = rt.signal("1")
+    rt.state.on = rt.signal("0")
+    let v = variant.clone()
+    rt.root { rt, move _owner =>
+        rt.state.d = rt.async_memo(.Data)
+        if v == "stale" {
+            rt.render_effect(.D)
+            rt.render_effect(.PD)
+        } else if v == "together" {
+            rt.render_effect(.T)
+        } else if v == "memo" {
+            rt.state.s = rt.memo(.S)
+            rt.render_effect(.D)
+            rt.render_effect(.FS)
+        } else if v == "latest" {
+            rt.render_effect(.DP)
+            rt.render_effect(.LP)
+            rt.render_effect(.PP)
+        } else if v == "latestd" {
+            rt.render_effect(.D)
+            rt.render_effect(.LD)
+        } else if v == "sync" {
+            rt.render_effect(.D)
+            rt.render_effect(.X)
+        } else if v == "chain" {
+            rt.state.c = rt.memo(.C)
+            rt.render_effect(.FC)
+            rt.render_effect(.PC)
+        } else if v == "user" {
+            rt.render_effect(.D)
+            rt.effect(.U)
+        } else if v == "beside" {
+            rt.render_effect(.T)
+            rt.render_effect(.P)
+        } else if v == "made" || v == "made2" {
+            rt.render_effect(.D)
+            rt.render_effect(.Made)
+        } else if v == "derived" {
+            rt.state.m = rt.memo(.M)
+            rt.render_effect(.DM)
+            rt.render_effect(.PM)
+            rt.render_effect(.LM)
+        }
+    }
+    rt.flush()
+    let out = flushed(mut rt)
+    let pn: u64 = 1
+    let xn: u64 = 1
+    for i in 0..std.text.len(steps) {
+        let c = std.text.byte(steps, i)
+        if c == 112 {
+            pn += 1
+            let p = rt.state.p
+            rt.set(p, "${pn}")
+        } else if c == 115 {
+            pn += 1
+            let p = rt.state.p
+            rt.set(p, "${pn}")
+            let on = rt.state.on
+            rt.set(on, "1")
+        } else if c == 120 {
+            xn += 1
+            let x = rt.state.x
+            rt.set(x, "${xn}")
+        } else if c == 97 && rt.state.asks.len() != 0 {
+            let n = rt.state.asks.len()
+            let t = rt.state.asks[n - 1].ticket
+            let val = rt.state.asks[n - 1].value.clone()
+            rt.state.asks.clear()
+            rt.answer(t, move val)
+        } else if c == 111 && rt.state.asks.len() != 0 {
+            let t = rt.state.asks[0].ticket
+            let val = rt.state.asks[0].value.clone()
+            let _ = rt.state.asks.remove(0) ?? Ask { ticket: t, value: "" }
+            rt.answer(t, move val)
+        }
+        rt.flush()
+        out = "${out} / ${flushed(mut rt)}"
+    }
+    out
+}
+
+priv fn flushed(mut rt: plasma.Runtime<Calc, str, St>) -> str {
+    let log = std.mem.take(mut rt.state.log)
+    let out = ""
+    for k in 0..log.len() { out = if k == 0 { log[k].clone() } else { "${out} ${log[k]}" } }
+    out
+}
+
+priv const NONE: str = "?"
+
+priv fn solid_for(key: str) -> str {
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        if row[0..colon] == key { return row[(colon + 3)..std.text.len(row)].clone() }
+    }
+    NONE
+}
+
+priv fn plasma_for(key: str) -> str {
+    let sp = std.text.find_sub_in(key, 0, std.text.len(key), " ") ?? 0
+    let variant = key[0..sp].clone()
+    let steps = key[(sp + 1)..std.text.len(key)].clone()
+    run_variant(variant, steps)
+}
+
+priv fn same(key: str) -> bool {
+    let want = solid_for(key)
+    want != NONE && plasma_for(key) == want
+}
+
+test "verdict stale apaxppaa, as Solid's" { assert same("stale apaxppaa") }
+test "verdict together apaxppaa, as Solid's" { assert same("together apaxppaa") }
+test "verdict memo apaxppaa, as Solid's" { assert same("memo apaxppaa") }
+test "verdict latest apappa, as Solid's" { assert same("latest apappa") }
+test "verdict latestd apapoa, as Solid's" { assert same("latestd apapoa") }
+test "verdict sync axpxa, as Solid's" { assert same("sync axpxa") }
+test "verdict derived apappa, as Solid's" { assert same("derived apappa") }
+test "verdict stale appoa, as Solid's" { assert same("stale appoa") }
+test "verdict chain apaxppa, as Solid's" { assert same("chain apaxppa") }
+test "verdict user apappa, as Solid's" { assert same("user apappa") }
+test "verdict beside apaxpa, as Solid's" { assert same("beside apaxpa") }
+test "verdict made asapa, as Solid's" { assert same("made asapa") }
+test "verdict made2 asapa, as Solid's" { assert same("made2 asapa") }
