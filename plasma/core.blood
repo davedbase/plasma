@@ -239,6 +239,9 @@ pub struct Runtime<K, V, S> {
     bounds: Vec<Bound<K>>
     /// By node: the boundary a boundary owner or output is (grown on demand).
     bound_of: Vec<u32>
+    /// Reveal groups (`reveal`), and each one's owner node's group.
+    revs: Vec<Rev>
+    rev_of: Vec<u32>
     /// By node: the error it holds (grown on demand).
     errs: Vec<str>
     /// Errors no boundary caught.
@@ -256,7 +259,7 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
         txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], errs: [], uncaught: [], stats: Stats {}, state,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], errs: [], uncaught: [], stats: Stats {}, state,
     }
 }
 
@@ -2488,6 +2491,14 @@ priv struct Bound<K> {
     error: str
     /// Loading: the content has shown.
     shown: bool
+    /// Its owner node's generation, to tell it alive.
+    gen: u32
+    /// The reveal group that owns it until it shows content, or NIL; what
+    /// the group forces on it: the fallback whatever the content's state
+    /// (`gated`), and in a collapsed tail nothing at all (`hide`).
+    rev: u32
+    gated: bool
+    hide: bool
 }
 
 /// An error boundary: `content` computed under it, `fallback` shown instead
@@ -2511,7 +2522,7 @@ priv fn plasma.Runtime.boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
     rt.bound_at(owner, b)
     rt.bounds.push(Bound {
         loading, owner, content: NIL, output: NIL, fallback_kind: .Some(move fallback), fallback: NIL, fowner,
-        waits: [], error: "", shown: false,
+        waits: [], error: "", shown: false, gen: rt.nodes[owner.to_u64()].generation, rev: NIL, gated: false, hide: false,
     })
     let prev_owner = rt.owner
     let prev_observer = rt.observer
@@ -2521,6 +2532,12 @@ priv fn plasma.Runtime.boundary<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
     rt.owner = prev_owner
     rt.observer = prev_observer
     rt.bounds[b.to_u64()].content = rt.index(c)
+    // A slot of the reveal group it is made in, gated until the group
+    // releases it.
+    if loading && rt.revs.len() != 0 {
+        let r = rt.rev_above(prev_owner)
+        if r != NIL { rt.rev_join(r, b) }
+    }
     Boundary { index: b }
 }
 
@@ -2547,7 +2564,14 @@ pub fn plasma.Runtime.boundary_show<K: plasma.App<V, S> + std.Storable, V: std.E
 priv fn plasma.Runtime.show_node<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, b: u32) -> u32 {
     let bx = b.to_u64()
     let f = rt.bounds[bx].fallback
-    if rt.shows_fallback(b) {
+    // Gated by its reveal group: the group hears that it ran (its
+    // readiness may have changed), and may release it here.
+    if rt.bounds[bx].gated {
+        let r = rt.bounds[bx].rev
+        if r != NIL { rt.rev_update(r) }
+        if rt.bounds[bx].gated && rt.bounds[bx].hide { return NIL }
+    }
+    if rt.bounds[bx].gated || rt.shows_fallback(b) {
         if f != NIL { return f }
         let taken = std.mem.replace(mut rt.bounds[bx].fallback_kind, .None)
         let .Some(kind) = move taken else { return rt.bounds[bx].content }
@@ -2568,6 +2592,12 @@ priv fn plasma.Runtime.show_node<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         rt.dispose_node(f, true)
     }
     if rt.bounds[bx].loading { rt.bounds[bx].shown = true }
+    // Shown: it leaves its reveal group, whose order moves on.
+    let r = rt.bounds[bx].rev
+    if r != NIL {
+        rt.bounds[bx].rev = NIL
+        rt.rev_update(r)
+    }
     rt.bounds[bx].content
 }
 
@@ -2604,6 +2634,249 @@ priv fn plasma.Runtime.shows_fallback<K, V, S>(rt: plasma.Runtime<K, V, S>, b: u
     if rt.bounds[bx].waits.len() != 0 { return true }
     let c = rt.bounds[bx].content
     c != NIL && rt.nodes[c.to_u64()].flags & PENDING != 0
+}
+
+// ----- reveal order -------------------------------------------------------------
+//
+// Solid's `createRevealOrder` (`<Reveal>`): the order in which the loading
+// boundaries made directly inside a group (its slots) show their content.
+// The group owns each slot until the slot has shown content, and forces on
+// it what the order says: its fallback whatever its content's state, and
+// in a collapsed sequential tail nothing at all. A group made directly
+// inside another is one slot of it: gated, it gates all of its own;
+// released, it runs its own order. A boundary inside a boundary's content
+// is in no group outside it.
+//
+// - Sequential: front to back. The first slot not ready shows its
+//   fallback; those behind it are gated (hidden when collapsed).
+// - Together: all gated until every one is minimally ready, then all go.
+// - Natural: each on its own.
+
+@derive(Copy, Eq)
+pub enum RevealOrder {
+    Sequential
+    Together
+    Natural
+}
+
+priv struct Rev {
+    order: RevealOrder
+    collapsed: bool
+    owner: u32
+    gen: u32
+    /// The group gating this one, until it lets it go.
+    parent: u32
+    /// Boundaries, and groups with `REV_SLOT` set, in the order made.
+    slots: Vec<u32>
+    gated: bool
+    hide: bool
+    /// Every slot ready, and something to show (as of the last decision).
+    ready: bool
+    min_ready: bool
+    busy: bool
+}
+
+priv const REV_SLOT: u32 = 2147483648
+
+/// A reveal group: `f` runs under it, and the loading boundaries it makes
+/// (directly, or through computations under it) show in `order`;
+/// `collapsed` hides a sequential group's slots behind the first not
+/// ready. A reveal group made in it is one slot of it.
+pub fn plasma.Runtime.reveal<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S, Res>(mut rt: plasma.Runtime<K, V, S>, order: RevealOrder, collapsed: bool, f: (mut plasma.Runtime<K, V, S>, move Id) -> Res) -> Res {
+    rt.want_async()
+    let parent = rt.rev_above(rt.owner)
+    let i = rt.alloc(ROOT, .None, std.Default.default<V>())
+    let r = rt.revs.len().to_u32()
+    while rt.rev_of.len() <= i.to_u64() { rt.rev_of.push(NIL) }
+    rt.rev_of[i.to_u64()] = r
+    rt.revs.push(Rev {
+        order, collapsed, owner: i, gen: rt.nodes[i.to_u64()].generation, parent: NIL, slots: [],
+        gated: false, hide: false, ready: true, min_ready: true, busy: false,
+    })
+    let owner = rt.id_of(i)
+    let prev_owner = rt.owner
+    let prev_observer = rt.observer
+    rt.owner = i
+    rt.observer = NIL
+    let result = f(mut rt, move owner)
+    rt.owner = prev_owner
+    rt.observer = prev_observer
+    rt.rev_update(r)
+    if parent != NIL { rt.rev_join(parent, r | REV_SLOT) }
+    result
+}
+
+// The group a boundary made under owner `o` is a slot of: the nearest
+// group above, unless a boundary comes first.
+priv fn plasma.Runtime.rev_above<K, V, S>(rt: plasma.Runtime<K, V, S>, o: u32) -> u32 {
+    let n = o
+    while n != NIL {
+        let x = n.to_u64()
+        if x < rt.rev_of.len() && rt.rev_of[x] != NIL {
+            let r = rt.rev_of[x]
+            if rt.revs[r.to_u64()].owner == n && rt.revs[r.to_u64()].gen == rt.nodes[x].generation && rt.nodes[x].flags & (FREE | DISPOSED) == 0 { return r }
+        }
+        if rt.nodes[x].flags & BOUNDARY != 0 { return NIL }
+        n = rt.nodes[x].parent
+    }
+    NIL
+}
+
+// Solid's `register`: gated from the start (hidden in a collapsed
+// sequential group); the decision releases what the order allows.
+priv fn plasma.Runtime.rev_join<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32, slot: u32) {
+    let rx = r.to_u64()
+    if rt.revs[rx].slots.contains(slot) { return }
+    rt.revs[rx].slots.push(slot)
+    let hide = rt.revs[rx].order is .Sequential && rt.revs[rx].collapsed
+    if slot & REV_SLOT != 0 {
+        let c = (slot & ~REV_SLOT).to_u64()
+        rt.revs[c].parent = r
+        rt.revs[c].gated = true
+        rt.revs[c].hide = hide
+        rt.rev_update(slot & ~REV_SLOT)
+    } else {
+        let bx = slot.to_u64()
+        rt.bounds[bx].rev = r
+        rt.bounds[bx].gated = true
+        rt.bounds[bx].hide = hide
+    }
+    rt.rev_update(r)
+}
+
+// A slot that is gone (its owner disposed) counts as not there.
+priv fn plasma.Runtime.rev_live<K, V, S>(rt: plasma.Runtime<K, V, S>, slot: u32) -> bool {
+    let (owner, gen) = if slot & REV_SLOT != 0 {
+        let c = (slot & ~REV_SLOT).to_u64()
+        (rt.revs[c].owner, rt.revs[c].gen)
+    } else { (rt.bounds[slot.to_u64()].owner, rt.bounds[slot.to_u64()].gen) }
+    rt.nodes[owner.to_u64()].generation == gen && rt.nodes[owner.to_u64()].flags & (FREE | DISPOSED) == 0
+}
+
+// A slot that has left group `r`: a boundary that has shown content, a
+// group that is ready. It counts as ready from then on.
+priv fn plasma.Runtime.rev_left<K, V, S>(rt: plasma.Runtime<K, V, S>, r: u32, slot: u32) -> bool {
+    if slot & REV_SLOT != 0 { rt.revs[(slot & ~REV_SLOT).to_u64()].parent != r } else { rt.bounds[slot.to_u64()].rev != r }
+}
+
+// A boundary's content can show: it has, or nothing under it waits.
+priv fn plasma.Runtime.bound_ready<K, V, S>(rt: plasma.Runtime<K, V, S>, b: u32) -> bool {
+    let bx = b.to_u64()
+    if rt.bounds[bx].shown { return true }
+    if rt.bounds[bx].waits.len() != 0 { return false }
+    let c = rt.bounds[bx].content
+    c == NIL || rt.nodes[c.to_u64()].flags & PENDING == 0
+}
+
+priv fn plasma.Runtime.slot_ready<K, V, S>(rt: plasma.Runtime<K, V, S>, slot: u32) -> bool {
+    if slot & REV_SLOT != 0 { rt.rev_all_ready(slot & ~REV_SLOT) } else { rt.bound_ready(slot) }
+}
+
+priv fn plasma.Runtime.slot_min_ready<K, V, S>(rt: plasma.Runtime<K, V, S>, slot: u32) -> bool {
+    if slot & REV_SLOT != 0 { rt.rev_min_ready(slot & ~REV_SLOT) } else { rt.bound_ready(slot) }
+}
+
+// Every slot it still owns is ready.
+priv fn plasma.Runtime.rev_all_ready<K, V, S>(rt: plasma.Runtime<K, V, S>, r: u32) -> bool {
+    let rx = r.to_u64()
+    for k in 0..rt.revs[rx].slots.len() {
+        let s = rt.revs[rx].slots[k]
+        if rt.rev_live(s) && !rt.rev_left(r, s) && !rt.slot_ready(s) { return false }
+    }
+    true
+}
+
+// Something to show under its own order, which an enclosing together
+// group waits for: together, every slot; sequential, the first; natural,
+// any.
+priv fn plasma.Runtime.rev_min_ready<K, V, S>(rt: plasma.Runtime<K, V, S>, r: u32) -> bool {
+    let rx = r.to_u64()
+    let any = false
+    let all = true
+    let seen = false
+    for k in 0..rt.revs[rx].slots.len() {
+        let s = rt.revs[rx].slots[k]
+        if !rt.rev_live(s) { continue }
+        let m = rt.rev_left(r, s) || rt.slot_min_ready(s)
+        if !seen && rt.revs[rx].order is .Sequential { return m }
+        seen = true
+        if m { any = true } else { all = false }
+    }
+    if !seen { return true }
+    if rt.revs[rx].order is .Natural { any } else { all }
+}
+
+// Force a slot's state. A group passes it on to its own; released and
+// ready, it leaves its parent, as a boundary does when it shows content.
+priv fn plasma.Runtime.rev_set<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32, slot: u32, gated: bool, hide: bool) {
+    if slot & REV_SLOT != 0 {
+        let c = slot & ~REV_SLOT
+        rt.revs[c.to_u64()].gated = gated
+        rt.revs[c.to_u64()].hide = hide
+        rt.rev_update(c)
+        if !gated && rt.revs[c.to_u64()].ready && rt.revs[c.to_u64()].parent == r { rt.revs[c.to_u64()].parent = NIL }
+        return
+    }
+    let bx = slot.to_u64()
+    if rt.bounds[bx].gated != gated || rt.bounds[bx].hide != hide {
+        rt.bounds[bx].gated = gated
+        rt.bounds[bx].hide = hide
+        let o = rt.bounds[bx].output
+        if o != NIL && rt.nodes[o.to_u64()].flags & (FREE | DISPOSED) == 0 { rt.heap_insert(o) }
+    }
+}
+
+// Group `r` applies its order to the slots it owns, or, gated by its
+// parent, its parent's state to all of them; its parent decides again if
+// its readiness changed.
+priv fn plasma.Runtime.rev_update<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32) {
+    let rx = r.to_u64()
+    if rt.revs[rx].busy { return }
+    rt.revs[rx].busy = true
+    let was_ready = rt.revs[rx].ready
+    let was_min = rt.revs[rx].min_ready
+    let order = rt.revs[rx].order
+    let hide = order is .Sequential && rt.revs[rx].collapsed
+    let gated = rt.revs[rx].gated
+    let all = !gated && order is .Together && rt.rev_owned_min_ready(r)
+    let front = false
+    let k: u64 = 0
+    while k < rt.revs[rx].slots.len() {
+        let s = rt.revs[rx].slots[k]
+        k += 1
+        if !rt.rev_live(s) || rt.rev_left(r, s) { continue }
+        if gated {
+            let h = rt.revs[rx].hide
+            rt.rev_set(r, s, true, h)
+        } else if order is .Natural {
+            let g = s & REV_SLOT == 0 && !rt.bound_ready(s)
+            rt.rev_set(r, s, g, false)
+        } else if order is .Together {
+            rt.rev_set(r, s, !all, false)
+        } else if front {
+            rt.rev_set(r, s, true, hide)
+        } else if rt.slot_ready(s) {
+            rt.rev_set(r, s, false, false)
+        } else {
+            // The front: its fallback shows; a group there runs its own order.
+            front = true
+            rt.rev_set(r, s, s & REV_SLOT == 0, false)
+        }
+    }
+    rt.revs[rx].ready = rt.rev_all_ready(r)
+    rt.revs[rx].min_ready = rt.rev_min_ready(r)
+    rt.revs[rx].busy = false
+    let p = rt.revs[rx].parent
+    if p != NIL && (was_ready != rt.revs[rx].ready || was_min != rt.revs[rx].min_ready) { rt.rev_update(p) }
+}
+
+priv fn plasma.Runtime.rev_owned_min_ready<K, V, S>(rt: plasma.Runtime<K, V, S>, r: u32) -> bool {
+    let rx = r.to_u64()
+    for k in 0..rt.revs[rx].slots.len() {
+        let s = rt.revs[rx].slots[k]
+        if rt.rev_live(s) && !rt.rev_left(r, s) && !rt.slot_min_ready(s) { return false }
+    }
+    true
 }
 
 /// Throw from the running computation (its compute, or an effect's apply).
@@ -2670,6 +2943,9 @@ priv fn plasma.Runtime.behind_fallback<K, V, S>(rt: plasma.Runtime<K, V, S>, i: 
 priv fn plasma.Runtime.redraw<K, V, S>(mut rt: plasma.Runtime<K, V, S>, b: u32) {
     let o = rt.bounds[b.to_u64()].output
     if o != NIL && rt.nodes[o.to_u64()].flags & (FREE | DISPOSED) == 0 { rt.heap_insert(o) }
+    // Its readiness changed: its reveal group decides again.
+    let r = rt.bounds[b.to_u64()].rev
+    if r != NIL { rt.rev_update(r) }
 }
 
 /// A run that threw, or a good run of an errored computation. Returns

@@ -3,7 +3,8 @@
 // `T(...)` and `N(...)` are reveal groups (Solid's `<Reveal>` with order
 // sequential, sequential and collapsed, together, natural); a letter is a
 // `<Loading>` whose content waits for that letter's data; `b[...]` is what
-// b's content holds.
+// b's content holds; `b*`, a content that uses a stylesheet (`/s/b.css`),
+// which the harness holds until its turn (the event `B`).
 export const SCENARIOS = [
   "a,b[c]", // several boundaries, one nested, no group
   "S(a,b[c])",
@@ -19,6 +20,10 @@ export const SCENARIOS = [
   "S(a,N(b,c))", // a natural group, held
   "S(a,S(T(b,c),d))", // held through its parent
   "S(a,b[SC(c,d)])", // a group in held content
+  "a*,b", // content that waits for its stylesheet
+  "T(a*,b)", // a group that waits for a member's
+  "S(a,b*[c])",
+  "a*[b*]",
 ];
 
 // The spec as a tree: { group: "S" | "SC" | "T" | "N", children } or
@@ -37,9 +42,11 @@ export function parse(spec) {
     const c = spec[at];
     if (/[a-z]/.test(c)) {
       at++;
+      const styled = spec[at] === "*";
+      if (styled) at++;
       let children = [];
       if (spec[at] === "[") { at++; children = list(); at++; }
-      return { leaf: c, children };
+      return { leaf: c, styled, children };
     }
     const m = spec.slice(at).match(/^(SC|S|T|N)\(/);
     if (!m) throw new Error(`bad spec ${spec} at ${at}`);
@@ -52,6 +59,8 @@ export function parse(spec) {
 }
 
 export const leaves = (spec) => [...spec.matchAll(/[a-z]/g)].map((m) => m[0]);
+// What comes, one at a time: each letter's data, and each stylesheet.
+export const events = (spec) => [...leaves(spec), ...[...spec.matchAll(/([a-z])\*/g)].map((m) => m[1].toUpperCase())];
 
 // Every order of `xs`.
 export function orders(xs) {
@@ -63,7 +72,7 @@ export function orders(xs) {
 export function jsx(spec) {
   const ORDER = { S: "sequential", SC: "sequential", T: "together", N: "natural" };
   const node = (n) => n.leaf
-    ? `<Loading fallback={<i>loading ${n.leaf}</i>}><Part name="${n.leaf}">${n.children.map(node).join("")}</Part></Loading>`
+    ? `<Loading fallback={<i>loading ${n.leaf}</i>}><Part name="${n.leaf}"${n.styled ? ` css="/s/${n.leaf}.css"` : ""}>${n.children.map(node).join("")}</Part></Loading>`
     : `<Reveal order="${ORDER[n.group]}"${n.group === "SC" ? " collapsed" : ""}>${n.children.map(node).join("")}</Reveal>`;
   return `<main><h1>page</h1>${parse(spec).map(node).join("")}<footer>end</footer></main>`;
 }

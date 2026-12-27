@@ -2,8 +2,9 @@
 // headless Chrome with real input (CDP mouse clicks, typed text, keys), and
 // compared after every step: the DOM of the app's root and of the portal's
 // mount, the handlers' log, which element has focus, and the form's live
-// properties (an input's value, a checkbox's checked), and the location's
-// hash (a link whose handler prevents its default leaves it).
+// properties (an input's value, a checkbox's checked, each select's
+// selected options), and the location's hash (a link whose handler
+// prevents its default leaves it).
 //
 //   node check.mjs            # both, compared
 //   node check.mjs --show     # also print Solid's states
@@ -54,7 +55,7 @@ const SNAPSHOT = `(() => {
         let v = a.value;
         if (a.name === "class") v = v.split(/\\s+/).filter(Boolean).sort().join(" ");
         if (a.name === "style") v = v.split(";").map((s) => s.trim()).filter(Boolean).sort().join("; ");
-        return a.name + "=" + JSON.stringify(v);
+        return (a.namespaceURI ? "{" + a.namespaceURI + "}" : "") + a.name + "=" + JSON.stringify(v);
       }).sort();
       out += "<" + c.localName + (attrs.length ? " " + attrs.join(" ") : "") + ">" + canon(c) + "</" + c.localName + ">";
     }
@@ -70,6 +71,7 @@ const SNAPSHOT = `(() => {
     focus: active && active !== document.body ? active.localName + "." + active.className : "",
     value: q("#main .name")?.value ?? null,
     checked: q("#main .agree")?.checked ?? null,
+    selects: [...document.querySelectorAll("#main select")].map((s) => s.className + ":" + s.selectedIndex + ":" + [...s.options].map((o) => (o.selected ? "+" : "-") + o.value).join("")).join(" "),
     hash: location.hash,
   };
 })()`;
@@ -78,6 +80,14 @@ const frames = (b) => b.evaluate("new Promise((ok) => requestAnimationFrame(() =
 async function click(b, sel) {
   const r = await b.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
   if (!r) throw new Error(`no ${sel} to click`);
+  const [x, y] = r;
+  await b.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await b.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+  await b.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+}
+// An option of a listbox (a `multiple` select), by its row.
+async function clickOption(b, sel, index) {
+  const r = await b.evaluate(`(() => { const s = document.querySelector(${JSON.stringify(sel)}); s.scrollIntoView({ block: "center" }); const r = s.getBoundingClientRect(), row = s.options[0].offsetHeight || (s.clientHeight / 4); return [r.left + 8, r.top + s.clientTop + row * (${index} + 0.5)]; })()`);
   const [x, y] = r;
   await b.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   await b.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
@@ -117,6 +127,17 @@ const STEPS = [
   ["clear the list", (b) => click(b, "#main .clear")],
   ["a link that prevents its default: on to its section", (b) => click(b, "#main .link")],
   ["a button that stops propagation", (b) => click(b, "#main .stop")],
+  ["more options: the waiting value finds its option", (b) => click(b, "#main .more")],
+  ["more again: the value stays", (b) => click(b, "#main .more")],
+  ["the multiple select's missing option comes", (b) => click(b, "#main .more-many")],
+  ["its value changes", (b) => click(b, "#main .toggle")],
+  ["to one with an option not there yet", (b) => click(b, "#main .toggle")],
+  ["the user picks an option: the value stops waiting", (b) => clickOption(b, "#main .many", 2)],
+  ["the option it waited for comes, not selected", (b) => click(b, "#main .more-many")],
+  ["multiple off", (b) => click(b, "#main .multi-on")],
+  ["multiple on again", (b) => click(b, "#main .multi-on")],
+  ["an xlink:href", (b) => click(b, "#main .href")],
+  ["and back", (b) => click(b, "#main .href")],
 ];
 
 async function run(app) {

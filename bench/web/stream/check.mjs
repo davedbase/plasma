@@ -15,7 +15,7 @@
 import { createServer } from "node:http";
 import { brotliCompressSync, constants } from "node:zlib";
 import { launch, browsers } from "../cdp.mjs";
-import { SCENARIOS, leaves, orders } from "./scenarios.mjs";
+import { SCENARIOS, leaves, events, orders } from "./scenarios.mjs";
 import * as solid from "./solid.mjs";
 import * as plasma from "./plasma.mjs";
 
@@ -29,10 +29,23 @@ const scripts = (s) => [...body(s).matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g
 const WAIT = 40; // ms for a server's chunk to be written after its data comes
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
-// The response of the page being loaded, and who waits for it.
+// The response of the page being loaded, and who waits for it. A
+// stylesheet (`/s/a.css`) is held until the run lets it go.
 let waiting = null;
+let sheets = new Map();
+const sheet = (name) => {
+  let s = sheets.get(name);
+  if (!s) sheets.set(name, (s = { free: false, held: [] }));
+  return s;
+};
 const server = createServer((req, res) => {
   if (req.url === "/favicon.ico") return res.writeHead(404).end();
+  const css = req.url.match(/^\/s\/([a-z])\.css/);
+  if (css) {
+    const s = sheet(css[1]);
+    const send = () => res.writeHead(200, { "Content-Type": "text/css", "Cache-Control": "no-store" }).end(".part{}");
+    return s.free ? send() : s.held.push(send);
+  }
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   const w = waiting;
   waiting = null;
@@ -66,7 +79,8 @@ async function run(b, impl, i, spec, order) {
   let sent = "";
   const write = (s) => { sent += s; res.write(s); };
   const end = () => (ended = true);
-  const side = impl === "solid" ? solid.start(i, write, end) : plasma.start(spec, write, end, order.length);
+  sheets = new Map();
+  const side = impl === "solid" ? solid.start(i, write, end) : plasma.start(spec, write, end, leaves(spec).length);
   const states = [];
   let step = 0;
   const snap = async () => {
@@ -79,7 +93,11 @@ async function run(b, impl, i, spec, order) {
   await nav;
   await snap();
   for (const s of order) {
-    side.resolve(s);
+    if (s === s.toUpperCase()) {
+      const h = sheet(s.toLowerCase());
+      h.free = true;
+      h.held.splice(0).forEach((send) => send());
+    } else side.resolve(s);
     await snap();
   }
   for (let t = 0; t < 100 && !ended; t++) await sleep(10);
@@ -98,7 +116,7 @@ try {
   for (let i = 0; i < SCENARIOS.length; i++) {
     const spec = SCENARIOS[i];
     let bad = 0, first = true;
-    for (const order of orders(leaves(spec))) {
+    for (const order of orders(events(spec))) {
       const s = await run(b, "solid", i, spec, order);
       const p = await run(b, "plasma", i, spec, order);
       runs++;

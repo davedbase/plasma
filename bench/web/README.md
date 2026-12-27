@@ -49,6 +49,7 @@ The DOM host beyond templates and lists, on Solid 2.0.4 (`features/solid/src/mai
 - **`<Dynamic>`:** by tag name, with spread props that change without making the element again (a handler among them), and by component.
 - **A spread whose bag changes.**
 - **A `<Portal>`** into a mount outside the app's root, inside a `<Show>`. Clicks in it must reach the handler of the section it sits in.
+- **Selects:** a value whose option comes later, a `multiple` select's value (a list) that waits for its options until the user changes the selection, `multiple` set on a select whose markup marks two options selected, and an `xlink:href`. Solid's compiler puts the section's props in one effect, which sets both values again whenever it runs; Plasma's app does the same.
 - **Handler flags:** a handler that calls `preventDefault`, and one that stops propagation.
 
 ```sh
@@ -58,11 +59,11 @@ blood build bench.features.root --emit cdylib --target wasm32-unknown-unknown --
 node check.mjs           # --show prints Solid's state after each step
 ```
 
-`check.mjs` drives both pages in headless Chrome with real input: CDP mouse clicks, typed text and keys. After each of its 27 steps it compares:
+`check.mjs` drives both pages in headless Chrome with real input: CDP mouse clicks, typed text and keys. After each of its 38 steps it compares:
 - the DOM of the app's root and of the portal's mount, in a canonical form (Solid's comment markers and empty text nodes left out, attributes sorted, class and style compared as sets);
 - the handlers' log;
 - which element has focus;
-- the input's value and the checkbox's checked;
+- the input's value, the checkbox's checked, and each select's selected options;
 - the location's hash.
 
 ## TodoMVC (`todomvc/`)
@@ -120,7 +121,7 @@ node bench/web/templates/check.mjs
 
 ## Streaming (`stream/`)
 
-Several loading boundaries in one page, nested ones, and `<Reveal>` groups, streamed by Solid 2's `renderToStream` and by Plasma (`web/stream.blood`, `web/reveal.blood`; see the top README's "Streaming"). `stream/scenarios.mjs` writes each page as a spec that both sides read. `S(...)`, `SC(...)`, `T(...)` and `N(...)` are groups: sequential, sequential and collapsed, together and natural. A letter is a boundary whose content waits for that letter's data, and `b[...]` is what b's content holds. Solid's side compiles every page's JSX once, with Solid's compiler. Plasma's (`stream/plasma/app.blood`) writes the page from the spec and is told of each piece of data as it comes.
+Several loading boundaries in one page, nested ones, and `<Reveal>` groups, streamed by Solid 2's `renderToStream` and by Plasma (`web/stream.blood`, `web/reveal.blood`; see the top README's "Streaming"). `stream/scenarios.mjs` writes each page as a spec that both sides read. `S(...)`, `SC(...)`, `T(...)` and `N(...)` are groups: sequential, sequential and collapsed, together and natural. A letter is a boundary whose content waits for that letter's data, `b[...]` is what b's content holds, and `b*` a content that uses a stylesheet, which the harness holds until its turn. Solid's side compiles every page's JSX once, with Solid's compiler. Plasma's (`stream/plasma/app.blood`) writes the page from the spec and is told of each piece of data as it comes.
 
 `check.mjs` streams each page from both servers to headless Chrome, with the data coming one piece at a time in every order. After the shell and after each piece, it compares what the page shows: the DOM without templates, scripts, comments and attributes. It also counts what each server sent for each page's first order. Solid's pages carry hydration keys and data, which Plasma's bench page has none of, so only the scripts that put the parts in place compare like for like.
 

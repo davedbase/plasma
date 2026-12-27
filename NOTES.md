@@ -305,10 +305,26 @@ A streamed page can now have several loading boundaries, nested ones, and Solid'
     Three of them passed until the check gained the pages that need them: a child group not held (`S(a,S(T(b,c),d))`), the held natural group (`S(a,N(b,c))`), and the fallback's wait (`S(a,b[SC(c,d)])`).
   - **Bytes** (each page's first order, from its `<main>` on): Solid 44.5 KiB (14.1 brotli), Plasma 18.2 KiB (5.5 brotli). Solid's include its hydration keys and its data (seroval's resolvers, 819 bytes in a three-boundary page), which this bench page of Plasma's does not send. Only the scripts' definitions above compare like for like.
 - **Checked:** `blood check`; native tests 86 of 86 (five new); the hackernews checks, `check.mjs` and `browser.mjs` (unstreamed, and with 100 ms data latency).
-- **Not built:**
-  - Solid's wait for a fragment's stylesheets before its swap (`$dfs`, `$dfc`).
-  - The client side of `<Reveal>` in the reactive runtime.
-  - Reveal in the hackernews app, whose pages have one boundary.
+- **Not built:** Reveal in the hackernews app, whose pages have one boundary. (The stylesheet wait and the client's `<Reveal>` are built since, in "Stage 7d".)
+
+## Stage 7d: the rest of Solid's host and streaming (2026-12-27)
+
+- **Selects and namespaced attributes** (`web/dom.blood`, `web/js/plasma-web.js`), as Solid 2.0.4's `writeSelectValue`, `setAttribute` and `setAttributeNS`:
+  - `set_prop(slot, "value", v)` on a select, and `set_select_values(slot, values)` for `multiple`. A value whose options are not all there is kept and tried again in a microtask and whenever options go in, until it has found them all. A list also stops waiting at the user's first change.
+  - `multiple` set on a select the first time selects every option its markup marks selected. A single select had kept only the last.
+  - `set_attr_ns` and `remove_attr_ns` (`NS_XLINK`, `NS_XML`).
+  - The features check grew to 38 steps, with the selects compared by their selected options and attributes by namespace. Five mutants fail it. A sixth, a value that keeps waiting after it has found all its options, has nothing to show: trying it again changes nothing.
+  - Solid's compiler puts a template's props in one effect, and sets a select's value again on every run of it, unless the run is a held one. Clicking another button in the same section selects the value's options again. The Plasma app mirrors the compiled code, so it does the same.
+  - Cost on the host's paths: one compare of the name in `ATTR`, `DEL_ATTR` and `PROP`, and one flag check in `INSERTS` (`selects`, set by the first select value). The DOM lab's click to paint is 0.89× Solid's afterwards (runner paused, medians of 30), as in Stage 7.
+- **`<Portal useShadow>`:** Solid 2.0.4's `Portal` has no `useShadow` (it mounts into `mount` or `document.body`), so there is nothing to match.
+- **Stylesheets in streamed content.** Solid gates a fragment on the stylesheets registered inside its boundary (`useHead` or a route's assets), but only those registered once its data is in: one registered while the shell renders goes in the head. `h.fill_styles(hrefs)` writes their links after the content. Solid then counts their loads in a script (`$dfs`, `$dfc`). Plasma needs no script: the parser runs a script after a pending stylesheet's link only once the stylesheet has loaded, and that holds the swap and every later swap, as Solid's are held.
+  - A first version counted loads as Solid does, and a mutant that took the counting out still passed: the browser had already waited. The links-only version streams 0.75 KiB less over the bench's pages (brotli).
+  - The listener for the loads had to be on `document`: an element's `load` event leaves the window out of its path.
+  - The check gained four pages with stylesheets (`a*,b`, `T(a*,b)`, `S(a,b*[c])`, `a*[b*]`), whose stylesheets the harness holds until their turn among the data: 18 pages, 198 orders, the same on both. Writing no links fails 28 runs. An outer boundary that waits only for its own stylesheet, not that of a boundary written whole inside it, fails 3.
+  - Solid's bench pages now render the whole document (`<html>`, its head, `<HydrationScript />`), so that Solid has a head to put stylesheets in.
+- **The client's `<Reveal>`** (`plasma/core.blood`): `rt.reveal(order, collapsed) { ... }`, Solid's `createRevealOrder`. The group owns each slot until it shows content, and forces on it its fallback or, in a collapsed tail, nothing. Its slots are the loading boundaries made under it, unless another boundary comes first, and the groups made in it. A boundary finds its group through its owners, and only when the page has groups. Nodes' flag bits are all taken, so groups are kept in a table by owner.
+  - **Checked** on 138 programs, the stream's 14 pages without stylesheets in every order of their data. `plasma/reveal_tests.blood` holds what Solid's `@solidjs/signals` showed after each answer, and Plasma must show the same. Four mutants fail it. A fifth, a boundary never leaving its group after it has shown, has nothing to show: a boundary that has shown counts as ready.
+- **Checked:** native tests 100 of 100 (14 new); the DOM lab, TodoMVC, features, templates, hydration, SSR, stream and hackernews checks; the hackernews pages are the same bytes as main's.
 
 ## Design notes
 
