@@ -1,0 +1,11 @@
+/// The server-rendering probe page, hydrated on Plasma, for
+/// bench/web/hydrate/measure.mjs.
+Package {
+    name: "bench-hydrate"
+    src: "."
+    entry: "bench.hydrate.root"
+    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../../web" }, allow_ffi: true }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["app_*"] }
+}
