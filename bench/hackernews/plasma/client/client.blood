@@ -1,0 +1,188 @@
+namespace hn.client
+
+// The hackernews client. The server's markup is final wherever nothing can
+// change it, so hydration claims only what can: the nav's five links (the
+// current one is marked) and the page's container (its view changes on
+// navigation). Nothing of the page's data is needed for that, and none is
+// sent with it.
+//
+// Navigation (client.js intercepts the links and history): `hn_go` routes
+// the path and asks JS for the route's data (`hn_fetch`); `hn_loaded` hands
+// it back, and the view is written with the server's own writers
+// (app/pages.blood) as one `innerHTML`, the nav updating with it.
+
+pub extern service Net {
+    /// Fetch `url` and answer with `hn_loaded(handle, seq, ...)`.
+    fn fetch(url: [u8], seq: u32) = "hn_fetch"
+}
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Flag(bool)
+    Num(u64)
+}
+
+pub enum Kind {
+    /// Nav link `k` (its slot): marked while it is the current path's.
+    Active { k: u32, slot: u32 }
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    /// Which of the nav's links is the current path's (5: none).
+    current: plasma.Id
+    page: u32
+    /// The navigation waiting for its data, and the route it is for.
+    seq: u32
+    pending: Option<hn.Route>
+    pending_nav: u64
+}
+
+priv const NAV: [str; 5] = ["/", "/new", "/show", "/ask", "/job"]
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Active { k, .. } => {
+                let c = rt.state.current
+                .Flag(rt.get(c) == .Num(k.to_u64()))
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Active { slot, .. } => {
+                if value == .Flag(true) {
+                    rt.state.dom.set_attr(slot, "data-active", "")
+                    rt.state.dom.set_attr(slot, "aria-current", "page")
+                } else {
+                    rt.state.dom.remove_attr(slot, "data-active")
+                    rt.state.dom.remove_attr(slot, "aria-current")
+                }
+            }
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {}
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+/// Which nav link is `path`'s (its query left out): 5 for none.
+priv fn nav_of(p: str) -> u64 {
+    let n = std.text.len(p)
+    let q = n
+    for i in 0..n { if std.text.byte(p, i) == 63 { q = i; break } }
+    let path = p[0..q]
+    for k in 0..5u64 { if path == NAV[k] { return k } }
+    5
+}
+
+/// Hydrate the server's page for `path` in the body: answers the app's handle.
+@export("hn_hydrate")
+pub fn hn_hydrate(path: [u8]) -> u64 {
+    let state = State {
+        dom: plasma.web.Dom.new(), current: plasma.Id { index: 0, generation: 0 }, page: 0, seq: 0,
+        pending: .None, pending_nav: 5,
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    rt.state.current = rt.signal(.Num(nav_of(std.text.from_utf8_lossy(path))))
+    // The header (its links are holes 0-4) and the page's container.
+    let header = rt.state.dom.template(
+        "<header class=\"header\"><nav class=\"inner\"><a></a><a></a><a></a><a></a><a></a></nav></header>",
+        [[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]],
+    )
+    let page = rt.state.dom.template("<div class=\"page\"></div>", [])
+    rt.state.dom.hydrate(plasma.web.ROOT)
+    let h = rt.state.dom.stamp(header)
+    rt.state.page = rt.state.dom.stamp(page)
+    for k in 0..5u32 { rt.render_effect(Kind.Active { k, slot: h + 1 + k }) }
+    rt.state.dom.hydrated()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// The API path for a route's data (the example's server/hn.ts names).
+priv fn api(r: hn.Route) -> str {
+    match r {
+        .Stories { kind, page } => {
+            let feed = if kind == "top" { "news" } else if kind == "new" { "newest" } else if kind == "job" { "jobs" } else { kind }
+            "/api/${feed}?page=${page}"
+        }
+        .Story { id } => "/api/item/${id}",
+        .User { id } => "/api/user/${id}",
+        .NotFound => "",
+    }
+}
+
+/// Go to `path` (client.js has put it in the history): answers 0 if it is
+/// not one of the app's, for a full load instead.
+@export("hn_go")
+pub fn hn_go(handle: u64, path: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let p = std.text.from_utf8_lossy(path)
+    let r = hn.route(p)
+    let ok: u32 = match r { .NotFound => 0, _ => 1 }
+    if ok == 1 {
+        app.rt.state.seq += 1
+        let url = api(r)
+        app.rt.state.pending = .Some(r)
+        app.rt.state.pending_nav = nav_of(p)
+        let seq = app.rt.state.seq
+        provide { hn.client.Net } { let b = std.bytes.of_str(url)
+            hn.client.Net.fetch(b.view_of(), seq) }
+    }
+    std.hot.box_put<App>(handle, move app)
+    ok
+}
+
+/// The data for navigation `seq` (`status`, and its JSON): its view goes in.
+/// A navigation that a later one replaced is dropped.
+@export("hn_loaded")
+pub fn hn_loaded(handle: u64, seq: u32, status: u32, json: [u8]) {
+    let app = std.hot.box_take<App>(handle)
+    if seq == app.rt.state.seq {
+        let pending = std.mem.take(mut app.rt.state.pending)
+        match pending {
+            .Some(r) => {
+                let text = std.text.from_utf8_lossy(json)
+                let page = app.rt.state.page
+                let at = app.rt.state.dom.text_len()
+                let h = app.rt.state.dom.html_begin()
+                if status == 200 { view(mut h, r, move text) }
+                app.rt.state.dom.html_end(page, at, move h)
+                let c = app.rt.state.current
+                let k = app.rt.state.pending_nav
+                app.rt.set(c, .Num(k))
+                app.rt.flush()
+                provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+            }
+            .None => {}
+        }
+    }
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// The route's view from its data; what does not read is shown as the
+/// server shows a route without data.
+priv fn view(mut h: plasma.web.Html, r: hn.Route, move json: str) {
+    match r {
+        .Stories { kind, page } => {
+            let stories = hn.read_stories(move json) ?? []
+            hn.stories_view(mut h, kind, page, stories)
+        }
+        .Story { .. } => {
+            match hn.read_story(move json) { .Some(s) => hn.story_view(mut h, s), .None => {} }
+        }
+        .User { .. } => {
+            match hn.read_user(move json) { .Some(u) => hn.user_view(mut h, u), .None => {} }
+        }
+        .NotFound => {}
+    }
+}
+
+pub fn root() {}

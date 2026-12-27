@@ -1,0 +1,90 @@
+namespace hn.server
+
+// The server: the fixtures decoded once (`hn_load`, as the example's server
+// imports them once), then each request's page written and handed to JS in
+// parts as it is ready (`hn_emit`): the head and the header first, then the
+// route's view, as a streamed response sends them.
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "hn_emit"
+}
+
+pub struct Server {
+    news: Vec<hn.Story>
+    story: hn.Story
+    user: hn.User
+    /// How big the last page was: the next starts with that much room.
+    size: u64
+}
+
+@export("hn_setup")
+pub fn hn_setup() -> u64 {
+    std.hot.box_new<Server>(Server {
+        news: [], story: hn.Story { id: 0, title: "", time_ago: "", kind: "" }, user: hn.User { id: "" }, size: 4096,
+    })
+}
+
+/// Load fixture `which` (0: the top feed's first page, 1: the story, 2:
+/// the user) from its JSON; answers 1 if it decoded.
+@export("hn_load")
+pub fn hn_load(handle: u64, which: u32, json: [u8]) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let text = std.text.from_utf8_lossy(json)
+    let ok: u32 = 1
+    if which == 0 {
+        match hn.read_stories(move text) { .Some(v) => s.news = move v, .None => ok = 0 }
+    } else if which == 1 {
+        match hn.read_story(move text) { .Some(v) => s.story = move v, .None => ok = 0 }
+    } else {
+        match hn.read_user(move text) { .Some(v) => s.user = move v, .None => ok = 0 }
+    }
+    std.hot.box_put<Server>(handle, move s)
+    ok
+}
+
+// The Wasm's fetch and compile start first: a script after a stylesheet
+// would wait for it.
+priv const HEAD: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><script>window.__plasmaModule=WebAssembly.compileStreaming(fetch(\"/assets/client.wasm\"))</script><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>"
+priv const TAIL: str = "</div><script src=\"/assets/client.js\"></script></body></html>"
+
+/// The page for `path`: answers its HTTP status.
+@export("hn_render")
+pub fn hn_render(handle: u64, path: [u8]) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let p = std.text.from_utf8_lossy(path)
+    let r = hn.route(p)
+    let h = plasma.web.Html.new(s.size)
+    h.raw(HEAD)
+    let at = if p == "" { "/" } else { p[0..(std.text.len(p))] }
+    let q = std.text.len(at)
+    for i in 0..std.text.len(at) { if std.text.byte(at, i) == 63 { q = i; break } }
+    hn.nav(mut h, at[0..q])
+    h.raw("<div class=\"page\">")
+    let status: u32 = 200
+    provide { hn.server.Out } {
+        // The shell goes first; the view after it.
+        hn.server.Out.emit(h.bytes())
+        let first = h.len()
+        h.clear()
+        match r {
+            .Stories { kind, page } => {
+                let none: Vec<hn.Story> = []
+                hn.stories_view(mut h, kind, page, if kind == "top" && page == 1 { s.news } else { none })
+            }
+            .Story { id } => {
+                if id == "${s.story.id}" { hn.story_view(mut h, s.story) } else { status = 404 }
+            }
+            .User { id } => {
+                if id == s.user.id { hn.user_view(mut h, s.user) } else { status = 404 }
+            }
+            .NotFound => status = 404,
+        }
+        h.raw(TAIL)
+        hn.server.Out.emit(h.bytes())
+        s.size = first + h.len()
+    }
+    std.hot.box_put<Server>(handle, move s)
+    status
+}
+
+pub fn root() {}

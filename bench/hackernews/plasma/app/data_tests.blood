@@ -1,0 +1,44 @@
+namespace hn.tests
+
+// Paths are from the workspace root, where `blood test` runs.
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("bench/hackernews/fixtures/${name}")?
+}
+
+test "the fixtures decode" {
+    provide { std.sys.Host } {
+    let news = std.json.decode<Vec<hn.Story>>(fixture("news-1.json")?)?
+    assert news.len() == 30
+    assert news[0].id == 50532191 && news[0].kind == "link"
+    let story = std.json.decode<hn.Story>(fixture("story-30186326.json")?)?
+    assert story.comments_count == 1406 && story.comments.len() == 123
+    let user = std.json.decode<hn.User>(fixture("user-lxm.json")?)?
+    assert user.id == "lxm"
+    }
+}
+
+test "the reader reads the fixtures as std.json does" {
+    provide { std.sys.Host } {
+    let text = fixture("news-1.json")?
+    let want = std.json.decode<Vec<hn.Story>>(text)?
+    let got = hn.read_stories(text.clone()) ?? []
+    assert got.len() == 30 && got == want
+    let text = fixture("story-30186326.json")?
+    let want = std.json.decode<hn.Story>(text)?
+    let got = hn.read_story(text.clone())
+    assert got == .Some(want)
+    let text = fixture("user-lxm.json")?
+    let want = std.json.decode<hn.User>(text)?
+    assert hn.read_user(text.clone()) == .Some(want)
+    }
+}
+
+test "the reader's strings and failures" {
+    let c = hn.read_story("{\"id\": 7, \"title\": \"a\\\"b\\\\c\\/d\\n\\u00e9\\ud83d\\ude00!\", \"time_ago\": \"x\", \"type\": \"job\", \"extra\": [1, {\"k\": [true, null, \"]\"]}, -2.5e3], \"comments\": null}")
+    let .Some(s) = c else { assert false; return }
+    assert s.id == 7 && s.title == "a\"b\\c/d\né😀!" && s.kind == "job" && s.comments.len() == 0
+    assert hn.read_story("{\"id\": 7,}") == .None
+    assert hn.read_story("{\"id\": 7} x") == .None
+    assert hn.read_stories("[") == .None
+    assert hn.read_user("{\"id\": \"u\", \"karma\": -3}") == .Some(hn.User { id: "u", karma: -3 })
+}

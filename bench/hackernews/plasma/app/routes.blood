@@ -1,0 +1,55 @@
+namespace hn
+
+// The example's route table (app.tsx): `/:type?` for the five feeds, a
+// story, a user.
+
+pub enum Route {
+    /// A feed (top, new, show, ask, job) and its page (`?page=`, from 1).
+    Stories { kind: str, page: u64 }
+    Story { id: str }
+    User { id: str }
+    NotFound
+}
+
+priv const FEEDS: [str; 5] = ["top", "new", "show", "ask", "job"]
+
+/// The route for `path` (with its query string, if any).
+pub fn route(path: str) -> Route {
+    let n = std.text.len(path)
+    let q = n
+    for i in 0..n { if std.text.byte(path, i) == 63 { q = i; break } }
+    let p = path[0..q]
+    let query = if q < n { path[(q + 1)..n] } else { "" }
+    if p == "/" || p == "" { return .Stories { kind: "top", page: page_of(query) } }
+    for k in 0..5u64 {
+        if p == "/${FEEDS[k]}" { return .Stories { kind: FEEDS[k], page: page_of(query) } }
+    }
+    if starts(p, "/stories/") { return .Story { id: p[9..std.text.len(p)].clone() } }
+    if starts(p, "/users/") { return .User { id: p[7..std.text.len(p)].clone() } }
+    .NotFound
+}
+
+priv fn starts(s: str, prefix: str) -> bool {
+    let n = std.text.len(prefix)
+    std.text.len(s) > n && s[0..n] == prefix
+}
+
+/// `page=N` in a query string; 1 without one (the example's `Number(query.page) || 1`).
+priv fn page_of(query: str) -> u64 {
+    let n = std.text.len(query)
+    let i: u64 = 0
+    while i + 5 <= n {
+        if query[i..(i + 5)] == "page=" {
+            let v: u64 = 0
+            let j = i + 5
+            while j < n && std.text.byte(query, j) >= 48 && std.text.byte(query, j) <= 57 {
+                v = v * 10 + (std.text.byte(query, j) - 48).to_u64()
+                j += 1
+            }
+            return if v == 0 { 1 } else { v }
+        }
+        while i < n && std.text.byte(query, i) != 38 { i += 1 }
+        i += 1
+    }
+    1
+}
