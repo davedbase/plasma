@@ -51,3 +51,5 @@ test "workload 16 matches Solid's checksum" { assert checksum_after_three(16) ==
 test "workload 17 matches Solid's checksum" { assert checksum_after_three(17) == SOLID[17] }
 
 test "workload 21 (async:transition) matches Solid's checksum" { assert checksum_after_three(21) == 4000.0 }
+
+test "workload 22 (optimistic:churn) matches Solid's checksum" { assert checksum_after_three(22) == 4000.0 }
