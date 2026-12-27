@@ -1,0 +1,792 @@
+namespace plasma
+
+// Plasma: Solid 2.0's reactive core (@solidjs/signals, the synchronous part)
+// in Blood.
+//
+// Same semantics as @solidjs/signals: writes are held until
+// `flush`, derived values recompute in height order, effects split into a
+// tracked compute and an untracked apply, owners dispose children before their
+// own cleanups, and memos with no owner are released when their last reader
+// leaves. Same layout: every node is a row in an arena addressed by an index
+// and a generation, and edges sit in two intrusive lists recycled from a free
+// list.
+//
+// What Blood changes: Blood stores only capture-free functions and has no
+// trait objects, so a computation cannot be a boxed closure. The app names its
+// computations as values of its own type `K` (usually an enum whose variants
+// carry the nodes they read) and runs them through `plasma.App`. Values are of
+// one app type `V`, and `S` is the app's own state, which applies may change.
+
+pub const NIL: u32 = 4294967295
+
+const CHECK: u32 = 1
+const DIRTY: u32 = 2
+const STALE: u32 = 3
+const IN_HEAP: u32 = 4
+const RECOMPUTING: u32 = 8
+const DISPOSED: u32 = 16
+const DORMANT: u32 = 32
+const QUEUED: u32 = 64
+const SIGNAL: u32 = 128
+const COMPUTED: u32 = 256
+const EFFECT: u32 = 512
+const RENDER: u32 = 1024
+const ROOT: u32 = 2048
+const AUTO_DISPOSE: u32 = 4096
+const FREE: u32 = 8192
+const CANDIDATE: u32 = 16384
+/// A memo that treats every run as a change: Solid's `equals: false`.
+const UNEQUAL: u32 = 32768
+/// Nodes `dispose_children` cannot free in one step:
+/// DISPOSED | FREE | RECOMPUTING | EFFECT.
+const LONG: u32 = 8728
+
+/// A node: an index into the arena and the generation it was made in.
+@derive(Copy, Eq, Show)
+pub struct Id {
+    pub index: u32
+    pub generation: u32
+}
+
+@derive(Copy)
+priv struct Node {
+    generation: u32
+    flags: u32
+    height: u32
+    /// Version stamped on links made by this node's current run.
+    track: u32
+    deps_head: u32
+    deps_tail: u32
+    subs_head: u32
+    subs_tail: u32
+    parent: u32
+    first_child: u32
+    next_sibling: u32
+    prev_sibling: u32
+    /// The newest cleanup, chained by `Cleanup.next`.
+    cleanups: u32
+    /// A signal's held write, an index into `writes`.
+    write: u32
+}
+
+/// One dependency edge, in the subscriber's deps and the dependency's subs.
+@derive(Copy)
+priv struct Link {
+    dep: u32
+    sub: u32
+    prev_dep: u32
+    next_dep: u32
+    prev_sub: u32
+    next_sub: u32
+    version: u32
+}
+
+priv struct Cleanup<K> {
+    kind: Option<K>
+    next: u32
+}
+
+priv struct Write<V> {
+    node: u32
+    value: Option<V>
+}
+
+/// The app's computations. `run` computes a memo's or an effect's value,
+/// reading nodes through `rt`; `apply` is an effect's untracked half; `clean`
+/// runs a cleanup registered with `on_cleanup`.
+pub trait plasma.App<V, S> {
+    fn run(k: Self, mut rt: plasma.Runtime<Self, V, S>) -> V;
+    fn apply(k: Self, mut rt: plasma.Runtime<Self, V, S>, value: V);
+    fn clean(k: Self, mut rt: plasma.Runtime<Self, V, S>);
+}
+
+@derive(Copy, Default)
+pub struct Stats {
+    pub recomputes: u64 = 0
+    pub applies: u64 = 0
+    pub flushes: u64 = 0
+    /// Dependency edges in use.
+    pub live_links: u64 = 0
+}
+
+pub struct Runtime<K, V, S> {
+    nodes: Vec<Node>
+    kinds: Vec<Option<K>>
+    values: Vec<V>
+    free_node: u32
+    links: Vec<Link>
+    free_link: u32
+    writes: Vec<Write<V>>
+    cleanups: Vec<Cleanup<K>>
+    free_cleanup: u32
+    observer: u32
+    owner: u32
+    version: u32
+    buckets: Vec<Vec<u32>>
+    heap_max: u64
+    heap_len: u64
+    heap_cursor: u64
+    restart_from: u64
+    in_heap_pass: bool
+    heap_marked: bool
+    marked: Vec<u32>
+    render_queue: Vec<u32>
+    user_queue: Vec<u32>
+    dormant: Vec<Id>
+    flushing: bool
+    pub stats: Stats
+    /// The app's own state, for applies and cleanups to change.
+    pub state: S
+}
+
+pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
+    plasma.Runtime<K, V, S> {
+        nodes: [], kinds: [], values: [], free_node: NIL, links: [], free_link: NIL,
+        writes: [], cleanups: [], free_cleanup: NIL, observer: NIL, owner: NIL, version: 0,
+        buckets: [], heap_max: 0, heap_len: 0, heap_cursor: 0, restart_from: std.u64.MAX,
+        in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
+        dormant: [], flushing: false, stats: Stats {}, state,
+    }
+}
+
+// ----- nodes ------------------------------------------------------------------
+
+priv fn plasma.Runtime.alloc<K, V, S>(mut rt: plasma.Runtime<K, V, S>, flags: u32, move kind: Option<K>, move value: V) -> u32 {
+    let parent = rt.owner
+    let height: u32 = 0
+    let next_sibling = NIL
+    if parent != NIL {
+        let p = rt.nodes[parent.to_u64()]
+        height = if p.flags & COMPUTED != 0 { p.height + 1 } else { p.height }
+        next_sibling = p.first_child
+    }
+    let fresh = Node {
+        generation: 0, flags, height, track: 0, deps_head: NIL, deps_tail: NIL, subs_head: NIL,
+        subs_tail: NIL, parent, first_child: NIL, next_sibling, prev_sibling: NIL, cleanups: NIL,
+        write: NIL,
+    }
+    let i = rt.free_node
+    if i == NIL {
+        i = rt.nodes.len().to_u32()
+        rt.nodes.push(fresh)
+        rt.kinds.push(move kind)
+        rt.values.push(move value)
+    } else {
+        let x = i.to_u64()
+        rt.free_node = rt.nodes[x].first_child
+        rt.nodes[x] = Node { generation: rt.nodes[x].generation, ..fresh }
+        rt.kinds[x] = move kind
+        rt.values[x] = move value
+    }
+    if parent != NIL {
+        if next_sibling != NIL { rt.nodes[next_sibling.to_u64()].prev_sibling = i }
+        rt.nodes[parent.to_u64()].first_child = i
+    }
+    i
+}
+
+priv fn plasma.Runtime.id_of<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> Id {
+    Id { index: i, generation: rt.nodes[i.to_u64()].generation }
+}
+
+/// The node's index, or NIL if it was disposed.
+priv fn plasma.Runtime.index<K, V, S>(rt: plasma.Runtime<K, V, S>, id: Id) -> u32 {
+    let n = rt.nodes[id.index.to_u64()]
+    if n.generation == id.generation && n.flags & FREE == 0 { id.index } else { NIL }
+}
+
+pub fn plasma.Runtime.is_alive<K, V, S>(rt: plasma.Runtime<K, V, S>, id: Id) -> bool {
+    rt.index(id) != NIL
+}
+
+/// A signal: a value that changes only by `set`, seen after the next flush.
+pub fn plasma.Runtime.signal<K, V, S>(mut rt: plasma.Runtime<K, V, S>, move value: V) -> Id {
+    let i = rt.alloc(SIGNAL, .None, move value)
+    rt.id_of(i)
+}
+
+/// A memo: `kind` computed now, again whenever what it read changes.
+/// Without an owner it is released when its last reader leaves.
+pub fn plasma.Runtime.memo<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) -> Id {
+    let flags = if rt.owner == NIL { COMPUTED | AUTO_DISPOSE } else { COMPUTED }
+    let i = rt.alloc(flags, .Some(move kind), std.Default.default<V>())
+    let id = rt.id_of(i)
+    rt.recompute(i)
+    id
+}
+
+/// A memo whose every run counts as a change, for values compared by
+/// identity in Solid (a fresh object each run): `createMemo(fn, { equals: false })`.
+pub fn plasma.Runtime.memo_never_equal<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) -> Id {
+    let flags = if rt.owner == NIL { COMPUTED | AUTO_DISPOSE | UNEQUAL } else { COMPUTED | UNEQUAL }
+    let i = rt.alloc(flags, .Some(move kind), std.Default.default<V>())
+    let id = rt.id_of(i)
+    rt.recompute(i)
+    id
+}
+
+/// A render effect: computed now and applied now, then after each flush
+/// that changes it, before user effects.
+pub fn plasma.Runtime.render_effect<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) {
+    let i = rt.alloc(COMPUTED | EFFECT | RENDER, .Some(move kind), std.Default.default<V>())
+    let id = rt.id_of(i)
+    rt.recompute(i)
+    if rt.index(id) != NIL { rt.apply_effect(i, false) }
+}
+
+/// A user effect: computed now, applied at the next flush and after each
+/// flush that changes it.
+pub fn plasma.Runtime.effect<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) {
+    let i = rt.alloc(COMPUTED | EFFECT, .Some(move kind), std.Default.default<V>())
+    rt.recompute(i)
+}
+
+/// Run `f` under a new root owner, untracked; `dispose` frees it.
+pub fn plasma.Runtime.root<K, V: std.Eq + std.Clone + std.Default, S, R>(mut rt: plasma.Runtime<K, V, S>, f: (mut plasma.Runtime<K, V, S>, move Id) -> R) -> R {
+    let i = rt.alloc(ROOT, .None, std.Default.default<V>())
+    let owner = rt.id_of(i)
+    let prev_owner = rt.owner
+    let prev_observer = rt.observer
+    rt.owner = i
+    rt.observer = NIL
+    let result = f(mut rt, move owner)
+    rt.owner = prev_owner
+    rt.observer = prev_observer
+    result
+}
+
+/// Run `f` reading without tracking.
+pub fn plasma.Runtime.untrack<K, V, S, R>(mut rt: plasma.Runtime<K, V, S>, f: (mut plasma.Runtime<K, V, S>) -> R) -> R {
+    let prev = rt.observer
+    rt.observer = NIL
+    let result = f(mut rt)
+    rt.observer = prev
+    result
+}
+
+/// Register a cleanup on the current owner: it runs, newest first, when the
+/// owner re-runs or is disposed.
+pub fn plasma.Runtime.on_cleanup<K, V, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K) {
+    let o = rt.owner
+    if o == NIL { return }
+    let next = rt.nodes[o.to_u64()].cleanups
+    let c = rt.free_cleanup
+    if c == NIL {
+        c = rt.cleanups.len().to_u32()
+        rt.cleanups.push(Cleanup { kind: .Some(move kind), next })
+    } else {
+        rt.free_cleanup = rt.cleanups[c.to_u64()].next
+        rt.cleanups[c.to_u64()] = Cleanup { kind: .Some(move kind), next }
+    }
+    rt.nodes[o.to_u64()].cleanups = c
+}
+
+/// Dispose an owner and everything under it: children first (newest first),
+/// then its cleanups (newest first).
+pub fn plasma.Runtime.dispose<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, owner: Id) {
+    let i = rt.index(owner)
+    if i != NIL { rt.dispose_node(i, true) }
+}
+
+// ----- reads and writes -------------------------------------------------------
+
+priv fn plasma.Runtime.prepare_read<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> u32 {
+    let i = rt.index(id)
+    assert i != NIL
+    let x = i.to_u64()
+    let flags = rt.nodes[x].flags
+    if flags & COMPUTED != 0 && flags & RECOMPUTING == 0 {
+        if flags & DORMANT != 0 {
+            rt.recompute(i)
+        } else if flags & STALE != 0 {
+            rt.update_if_necessary(i)
+        } else if rt.in_heap_pass && rt.nodes[x].height.to_u64() >= rt.heap_cursor {
+            rt.mark_heap()
+            rt.update_if_necessary(i)
+        }
+        if flags & AUTO_DISPOSE != 0 && rt.observer == NIL && rt.owner == NIL { rt.sweep_candidate(i) }
+    }
+    if rt.observer != NIL { rt.link(i, rt.observer) }
+    i
+}
+
+/// The node's value, tracked by the running computation.
+pub fn plasma.Runtime.get<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> V {
+    let i = rt.prepare_read(id)
+    rt.values[i.to_u64()].clone()
+}
+
+/// Apply `f` to the node's value where it lies, tracked.
+pub fn plasma.Runtime.with<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S, R>(mut rt: plasma.Runtime<K, V, S>, id: Id, f: (view V) -> R) -> R {
+    let i = rt.prepare_read(id)
+    f(rt.values[i.to_u64()])
+}
+
+/// Write a signal. The write is held: readers see it after the next flush.
+pub fn plasma.Runtime.set<K, V, S>(mut rt: plasma.Runtime<K, V, S>, id: Id, move value: V) {
+    let i = rt.index(id)
+    if i == NIL { return }
+    let w = rt.nodes[i.to_u64()].write
+    if w == NIL {
+        rt.nodes[i.to_u64()].write = rt.writes.len().to_u32()
+        rt.writes.push(Write { node: i, value: .Some(move value) })
+    } else {
+        rt.writes[w.to_u64()].value = .Some(move value)
+    }
+}
+
+// ----- links and heights ------------------------------------------------------
+
+priv fn plasma.Runtime.link<K, V, S>(mut rt: plasma.Runtime<K, V, S>, dep: u32, sub: u32) {
+    let s = rt.nodes[sub.to_u64()]
+    let prev = s.deps_tail
+    let track = s.track
+    let next = if prev == NIL { s.deps_head } else { rt.links[prev.to_u64()].next_dep }
+    if next != NIL && rt.links[next.to_u64()].dep == dep {
+        rt.links[next.to_u64()].version = track
+        rt.nodes[sub.to_u64()].deps_tail = next
+        return
+    }
+    if prev != NIL && rt.links[prev.to_u64()].dep == dep { return }
+    rt.link_new(dep, sub, prev, next, track)
+}
+
+@inline(never)
+priv fn plasma.Runtime.link_new<K, V, S>(mut rt: plasma.Runtime<K, V, S>, dep: u32, sub: u32, prev: u32, next: u32, track: u32) {
+    let dep_tail = rt.nodes[dep.to_u64()].subs_tail
+    if dep_tail != NIL && rt.links[dep_tail.to_u64()].sub == sub && rt.links[dep_tail.to_u64()].version == track {
+        return
+    }
+    let link = Link { dep, sub, prev_dep: prev, next_dep: next, prev_sub: dep_tail, next_sub: NIL, version: track }
+    rt.stats.live_links += 1
+    let l = rt.free_link
+    if l == NIL {
+        l = rt.links.len().to_u32()
+        rt.links.push(link)
+    } else {
+        rt.free_link = rt.links[l.to_u64()].next_dep
+        rt.links[l.to_u64()] = link
+    }
+    if prev == NIL { rt.nodes[sub.to_u64()].deps_head = l } else { rt.links[prev.to_u64()].next_dep = l }
+    if next != NIL { rt.links[next.to_u64()].prev_dep = l }
+    rt.nodes[sub.to_u64()].deps_tail = l
+    if dep_tail == NIL { rt.nodes[dep.to_u64()].subs_head = l } else { rt.links[dep_tail.to_u64()].next_sub = l }
+    rt.nodes[dep.to_u64()].subs_tail = l
+    let d = rt.nodes[dep.to_u64()]
+    if d.flags & COMPUTED != 0 && d.height >= rt.nodes[sub.to_u64()].height {
+        rt.raise_height(sub, d.height + 1)
+    }
+}
+
+/// Raise a node's height to at least `height`, and its subscribers' above
+/// it. A queued node moves to its new bucket; the old entry is skipped.
+priv fn plasma.Runtime.raise_height<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, height: u32) {
+    if rt.nodes[i.to_u64()].height >= height { return }
+    rt.nodes[i.to_u64()].height = height
+    let flags = rt.nodes[i.to_u64()].flags
+    if flags & IN_HEAP != 0 && flags & RECOMPUTING == 0 { rt.push_bucket(i) }
+    let l = rt.nodes[i.to_u64()].subs_head
+    while l != NIL {
+        let link = rt.links[l.to_u64()]
+        rt.raise_height(link.sub, height + 1)
+        l = link.next_sub
+    }
+}
+
+/// Cut and free the links after `deps_tail`: the ones the last run did not read.
+priv fn plasma.Runtime.trim_deps<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    let tail = rt.nodes[x].deps_tail
+    let l = NIL
+    if tail == NIL {
+        l = rt.nodes[x].deps_head
+        rt.nodes[x].deps_head = NIL
+    } else {
+        l = rt.links[tail.to_u64()].next_dep
+        rt.links[tail.to_u64()].next_dep = NIL
+    }
+    while l != NIL {
+        let next = rt.links[l.to_u64()].next_dep
+        rt.unlink_from_dep(l)
+        rt.stats.live_links -= 1
+        rt.links[l.to_u64()].next_dep = rt.free_link
+        rt.free_link = l
+        l = next
+    }
+}
+
+priv fn plasma.Runtime.unlink_from_dep<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, l: u32) {
+    let link = rt.links[l.to_u64()]
+    let dep = link.dep.to_u64()
+    if link.prev_sub == NIL { rt.nodes[dep].subs_head = link.next_sub } else { rt.links[link.prev_sub.to_u64()].next_sub = link.next_sub }
+    if link.next_sub == NIL { rt.nodes[dep].subs_tail = link.prev_sub } else { rt.links[link.next_sub.to_u64()].prev_sub = link.prev_sub }
+    if rt.nodes[dep].subs_head == NIL { rt.unobserved(link.dep) }
+}
+
+/// A memo with no owner and no readers is released until read again.
+priv fn plasma.Runtime.unobserved<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, dep: u32) {
+    let n = rt.nodes[dep.to_u64()]
+    if n.flags & (AUTO_DISPOSE | COMPUTED) == AUTO_DISPOSE | COMPUTED
+        && n.flags & (DORMANT | DISPOSED | RECOMPUTING | FREE) == 0
+        && n.subs_head == NIL
+    {
+        rt.release(dep)
+    }
+}
+
+@inline(never)
+priv fn plasma.Runtime.sweep_candidate<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    if rt.nodes[i.to_u64()].flags & CANDIDATE == 0 {
+        rt.nodes[i.to_u64()].flags |= CANDIDATE
+        let id = rt.id_of(i)
+        rt.dormant.push(id)
+    }
+}
+
+priv fn plasma.Runtime.sweep_dormant<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    while !rt.dormant.is_empty() {
+        let id = rt.dormant[rt.dormant.len() - 1]
+        rt.dormant.truncate(rt.dormant.len() - 1)
+        let i = rt.index(id)
+        if i == NIL { continue }
+        let x = i.to_u64()
+        rt.nodes[x].flags &= ~CANDIDATE
+        let n = rt.nodes[x]
+        if n.flags & AUTO_DISPOSE == 0 || n.flags & (DORMANT | DISPOSED | RECOMPUTING) != 0 || n.subs_head != NIL {
+            continue
+        }
+        rt.release(i)
+    }
+}
+
+priv fn plasma.Runtime.release<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    rt.nodes[x].flags = (rt.nodes[x].flags & ~(IN_HEAP | STALE)) | DORMANT
+    rt.nodes[x].deps_tail = NIL
+    rt.trim_deps(i)
+    rt.reset_owner(i)
+}
+
+// ----- the heap ---------------------------------------------------------------
+
+priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    rt.reset_owner(i)
+    rt.version = if rt.version == std.u32.MAX { 1 } else { rt.version + 1 }
+    let x = i.to_u64()
+    let node = rt.nodes[x]
+    let generation = node.generation
+    rt.nodes[x] = Node { flags: (node.flags & ~(STALE | IN_HEAP | DORMANT)) | RECOMPUTING, track: rt.version, deps_tail: NIL, ..node }
+    let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
+    let prev_observer = rt.observer
+    let prev_owner = rt.owner
+    rt.observer = i
+    rt.owner = i
+    let value = kind.run(mut rt)
+    rt.observer = prev_observer
+    rt.owner = prev_owner
+    rt.stats.recomputes += 1
+    if rt.nodes[x].generation != generation || rt.nodes[x].flags & (DISPOSED | FREE) != 0 {
+        return
+    }
+    rt.kinds[x] = .Some(move kind)
+    rt.trim_deps(i)
+    rt.nodes[x].flags &= ~RECOMPUTING
+    // An effect applies after every run of its compute, as in Solid (its
+    // compute's value is not compared); a memo only when it changed.
+    if rt.nodes[x].flags & EFFECT != 0 {
+        rt.values[x] = move value
+        rt.queue_effect(i)
+    } else if node.track == 0 || node.flags & UNEQUAL != 0 || rt.values[x] != value {
+        rt.values[x] = move value
+        rt.insert_subs(i)
+    }
+}
+
+priv fn plasma.Runtime.insert_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let n = rt.nodes[i.to_u64()]
+    let computed = n.flags & COMPUTED != 0
+    let l = n.subs_head
+    while l != NIL {
+        let link = rt.links[l.to_u64()]
+        if computed && rt.nodes[link.sub.to_u64()].height <= n.height { rt.raise_height(link.sub, n.height + 1) }
+        rt.heap_insert(link.sub)
+        l = link.next_sub
+    }
+}
+
+priv fn plasma.Runtime.heap_insert<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: u32) {
+    let flags = rt.nodes[s.to_u64()].flags
+    if flags & (RECOMPUTING | DISPOSED | IN_HEAP) != 0 { return }
+    let oh = rt.computed_owner_height(s)
+    if oh != NIL && oh >= rt.nodes[s.to_u64()].height { rt.raise_height(s, oh + 1) }
+    rt.nodes[s.to_u64()].flags = (flags & ~CHECK) | IN_HEAP | DIRTY
+    if rt.heap_marked { rt.mark_subs(s) }
+    rt.push_bucket(s)
+}
+
+priv fn plasma.Runtime.push_bucket<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: u32) {
+    let h = rt.nodes[s.to_u64()].height.to_u64()
+    while rt.buckets.len() <= h { rt.buckets.push([]) }
+    rt.buckets[h].push(s)
+    rt.heap_len += 1
+    if h > rt.heap_max { rt.heap_max = h }
+    if rt.in_heap_pass && h < rt.heap_cursor && h < rt.restart_from { rt.restart_from = h }
+}
+
+/// The height of the nearest computation that owns `s`, or NIL.
+priv fn plasma.Runtime.computed_owner_height<K, V, S>(rt: plasma.Runtime<K, V, S>, s: u32) -> u32 {
+    let o = rt.nodes[s.to_u64()].parent
+    while o != NIL {
+        let n = rt.nodes[o.to_u64()]
+        if n.flags & COMPUTED != 0 { return n.height }
+        o = n.parent
+    }
+    NIL
+}
+
+/// A read ahead of the heap cursor: mark what the queued nodes reach.
+@inline(never)
+priv fn plasma.Runtime.mark_heap<K, V, S>(mut rt: plasma.Runtime<K, V, S>) {
+    if rt.heap_marked { return }
+    rt.heap_marked = true
+    let top = std.num.min(rt.heap_max, rt.buckets.len() - 1)
+    let h = rt.heap_cursor
+    while h <= top {
+        let k: u64 = 0
+        while k < rt.buckets[h].len() {
+            let s = rt.buckets[h][k]
+            if rt.nodes[s.to_u64()].flags & IN_HEAP != 0 { rt.mark_subs(s) }
+            k += 1
+        }
+        h += 1
+    }
+}
+
+priv fn plasma.Runtime.mark_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: u32) {
+    let l = rt.nodes[s.to_u64()].subs_head
+    while l != NIL {
+        let link = rt.links[l.to_u64()]
+        if rt.nodes[link.sub.to_u64()].flags & STALE == 0 {
+            rt.nodes[link.sub.to_u64()].flags |= CHECK
+            rt.marked.push(link.sub)
+            rt.mark_subs(link.sub)
+        }
+        l = link.next_sub
+    }
+}
+
+priv fn plasma.Runtime.update_if_necessary<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let flags = rt.nodes[i.to_u64()].flags
+    if flags & (RECOMPUTING | DISPOSED) != 0 { return }
+    if flags & CHECK != 0 {
+        let l = rt.nodes[i.to_u64()].deps_head
+        while l != NIL {
+            let link = rt.links[l.to_u64()]
+            if rt.nodes[link.dep.to_u64()].flags & COMPUTED != 0 { rt.update_if_necessary(link.dep) }
+            if rt.nodes[i.to_u64()].flags & DIRTY != 0 { break }
+            l = link.next_dep
+        }
+    }
+    if rt.nodes[i.to_u64()].flags & DIRTY != 0 { rt.recompute(i) } else { rt.nodes[i.to_u64()].flags &= ~CHECK }
+}
+
+priv fn plasma.Runtime.run_heap<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    rt.in_heap_pass = true
+    rt.heap_marked = false
+    let h: u64 = 0
+    while h <= rt.heap_max && h < rt.buckets.len() {
+        rt.heap_cursor = h
+        let k: u64 = 0
+        while k < rt.buckets[h].len() {
+            let s = rt.buckets[h][k]
+            k += 1
+            let n = rt.nodes[s.to_u64()]
+            if n.flags & IN_HEAP != 0 && n.height.to_u64() == h { rt.recompute(s) }
+        }
+        rt.buckets[h].clear()
+        if rt.restart_from <= h {
+            h = rt.restart_from
+            rt.restart_from = std.u64.MAX
+        } else {
+            h += 1
+        }
+    }
+    rt.heap_max = 0
+    rt.heap_len = 0
+    rt.heap_cursor = 0
+    rt.in_heap_pass = false
+    rt.heap_marked = false
+    for k in 0..rt.marked.len() {
+        let i = rt.marked[k]
+        rt.nodes[i.to_u64()].flags &= ~CHECK
+    }
+    rt.marked.clear()
+}
+
+// ----- effects and flush ------------------------------------------------------
+
+priv fn plasma.Runtime.queue_effect<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    if rt.nodes[x].flags & QUEUED != 0 { return }
+    rt.nodes[x].flags |= QUEUED
+    if rt.nodes[x].flags & RENDER != 0 { rt.render_queue.push(i) } else { rt.user_queue.push(i) }
+}
+
+priv fn plasma.Runtime.apply_effect<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, e: u32, queued: bool) {
+    let x = e.to_u64()
+    let flags = rt.nodes[x].flags
+    if flags & QUEUED == 0 || flags & (DISPOSED | FREE) != 0 { return }
+    if !queued && rt.render_queue.len() > 0 && rt.render_queue[rt.render_queue.len() - 1] == e {
+        rt.render_queue.truncate(rt.render_queue.len() - 1)
+    }
+    rt.nodes[x].flags &= ~QUEUED
+    let generation = rt.nodes[x].generation
+    let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
+    let value = rt.values[x].clone()
+    let prev_observer = rt.observer
+    let prev_owner = rt.owner
+    rt.observer = NIL
+    rt.owner = e
+    kind.apply(mut rt, value)
+    rt.observer = prev_observer
+    rt.owner = prev_owner
+    rt.stats.applies += 1
+    if rt.nodes[x].generation == generation && rt.nodes[x].flags & (DISPOSED | FREE) == 0 {
+        rt.kinds[x] = .Some(move kind)
+    }
+}
+
+priv fn plasma.Runtime.run_effects<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let render = std.mem.take(mut rt.render_queue)
+    for e in render { rt.apply_effect(e, true) }
+    let user = std.mem.take(mut rt.user_queue)
+    for e in user { rt.apply_effect(e, true) }
+}
+
+priv fn plasma.Runtime.commit_writes<K, V: std.Eq + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let writes = std.mem.take(mut rt.writes)
+    for w in move writes {
+        let x = w.node.to_u64()
+        if rt.nodes[x].flags & (SIGNAL | FREE) != SIGNAL { continue }
+        rt.nodes[x].write = NIL
+        let .Some(value) = move w.value else { continue }
+        if rt.values[x] != value {
+            rt.values[x] = move value
+            rt.insert_subs(w.node)
+        }
+    }
+}
+
+const MAX_ROUNDS: u64 = 100000
+
+/// Commit held writes, recompute what they reach in height order, then run
+/// render effects and user effects; repeat until nothing is left.
+pub fn plasma.Runtime.flush<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    if rt.flushing { return }
+    rt.flushing = true
+    let rounds: u64 = 0
+    loop {
+        rt.sweep_dormant()
+        rt.commit_writes()
+        if rt.heap_len == 0 && rt.render_queue.is_empty() && rt.user_queue.is_empty() && rt.writes.is_empty() {
+            break
+        }
+        rt.run_heap()
+        rt.run_effects()
+        rounds += 1
+        // An effect that writes a signal it reads never settles.
+        assert rounds < MAX_ROUNDS
+    }
+    rt.flushing = false
+    rt.stats.flushes += 1
+}
+
+// ----- owners -----------------------------------------------------------------
+
+priv fn plasma.Runtime.reset_owner<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let first = rt.nodes[i.to_u64()].first_child
+    rt.nodes[i.to_u64()].first_child = NIL
+    if first != NIL { rt.dispose_children(first) }
+    rt.run_cleanups(i)
+}
+
+priv fn plasma.Runtime.run_cleanups<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    loop {
+        let c = rt.nodes[i.to_u64()].cleanups
+        if c == NIL { break }
+        let cx = c.to_u64()
+        rt.nodes[i.to_u64()].cleanups = rt.cleanups[cx].next
+        let kind = std.mem.replace(mut rt.cleanups[cx].kind, .None)
+        rt.cleanups[cx].next = rt.free_cleanup
+        rt.free_cleanup = c
+        if kind is .Some(k) {
+            let prev_observer = rt.observer
+            rt.observer = NIL
+            k.clean(mut rt)
+            rt.observer = prev_observer
+        }
+    }
+}
+
+priv fn plasma.Runtime.free_row<K, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runtime<K, V, S>, c: u32) {
+    let x = c.to_u64()
+    rt.nodes[x].generation = if rt.nodes[x].generation == std.u32.MAX { 0 } else { rt.nodes[x].generation + 1 }
+    rt.nodes[x].flags = FREE
+    rt.nodes[x].first_child = rt.free_node
+    rt.free_node = c
+    rt.kinds[x] = .None
+    rt.values[x] = std.Default.default<V>()
+}
+
+@inline(never)
+priv fn plasma.Runtime.dispose_children<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, first: u32) {
+    let c = first
+    while c != NIL {
+        let n = rt.nodes[c.to_u64()]
+        let next = n.next_sibling
+        if n.flags & LONG == 0 && n.first_child == NIL && n.deps_head == NIL && n.subs_head == NIL && n.cleanups == NIL {
+            rt.free_row(c)
+        } else {
+            rt.dispose_node(c, false)
+        }
+        c = next
+    }
+}
+
+priv fn plasma.Runtime.dispose_node<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, detach: bool) {
+    let x = i.to_u64()
+    if rt.nodes[x].flags & (DISPOSED | FREE) != 0 { return }
+    rt.nodes[x].flags |= DISPOSED
+    let first = rt.nodes[x].first_child
+    rt.nodes[x].first_child = NIL
+    rt.dispose_children(first)
+    rt.run_cleanups(i)
+    rt.nodes[x].deps_tail = NIL
+    rt.trim_deps(i)
+    let l = rt.nodes[x].subs_head
+    rt.nodes[x].subs_head = NIL
+    rt.nodes[x].subs_tail = NIL
+    while l != NIL {
+        let link = rt.links[l.to_u64()]
+        let sub = link.sub.to_u64()
+        if link.prev_dep == NIL { rt.nodes[sub].deps_head = link.next_dep } else { rt.links[link.prev_dep.to_u64()].next_dep = link.next_dep }
+        if link.next_dep != NIL { rt.links[link.next_dep.to_u64()].prev_dep = link.prev_dep }
+        if rt.nodes[sub].deps_tail == l { rt.nodes[sub].deps_tail = link.prev_dep }
+        rt.stats.live_links -= 1
+        rt.links[l.to_u64()].next_dep = rt.free_link
+        rt.free_link = l
+        l = link.next_sub
+    }
+    if detach {
+        let n = rt.nodes[x]
+        if n.parent != NIL {
+            if n.prev_sibling == NIL {
+                if rt.nodes[n.parent.to_u64()].first_child == i { rt.nodes[n.parent.to_u64()].first_child = n.next_sibling }
+            } else {
+                rt.nodes[n.prev_sibling.to_u64()].next_sibling = n.next_sibling
+            }
+            if n.next_sibling != NIL { rt.nodes[n.next_sibling.to_u64()].prev_sibling = n.prev_sibling }
+        }
+    }
+    rt.free_row(i)
+}

@@ -1,0 +1,12 @@
+{
+  "name": "plasma-bench-js",
+  "private": true,
+  "type": "module",
+  "description": "Runs the P0 reactivity workloads on @solidjs/signals and on Plasma in Wasm, same V8",
+  "scripts": {
+    "bench": "node driver.mjs"
+  },
+  "dependencies": {
+    "@solidjs/signals": "2.0.4"
+  }
+}

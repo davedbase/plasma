@@ -1,0 +1,195 @@
+namespace plasma.sem
+
+// Solid 2.0's cleanup, release and effect-order rules.
+
+priv struct Log {
+    /// What ran, in order: 1000 + k for a cleanup, 2000 + k for an apply,
+    /// 3000 + k for a compute.
+    events: Vec<u64>
+    nodes: Vec<plasma.Id>
+}
+
+@derive(Copy)
+priv enum Sem {
+    /// Read node `src`, log compute `k`, answer the value plus `add`.
+    Read { k: u64, src: u64, add: i64 }
+    /// Read `gate`; while it is non-zero read `src`, else answer 0.
+    Gated { k: u64, gate: u64, src: u64 }
+    /// A cleanup that logs `k`.
+    Clean(u64)
+}
+
+impl plasma.App<i64, Log> for Sem {
+    fn run(k: Self, mut rt: plasma.Runtime<Sem, i64, Log>) -> i64 {
+        match k {
+            .Read { k, src, add } => {
+                rt.state.events.push(3000 + k)
+                rt.get(rt.state.nodes[src]) + add
+            }
+            .Gated { k, gate, src } => {
+                rt.state.events.push(3000 + k)
+                if rt.get(rt.state.nodes[gate]) != 0 { rt.get(rt.state.nodes[src]) } else { 0 }
+            }
+            .Clean(_) => 0,
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Sem, i64, Log>, _value: i64) {
+        match k {
+            .Read { k, .. } => rt.state.events.push(2000 + k),
+            .Gated { k, .. } => rt.state.events.push(2000 + k),
+            .Clean(_) => {}
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Sem, i64, Log>) {
+        if k is .Clean(n) { rt.state.events.push(1000 + n) }
+    }
+}
+
+priv fn fresh() -> plasma.Runtime<Sem, i64, Log> {
+    plasma.Runtime.new<Sem, i64, Log>(Log { events: [], nodes: [] })
+}
+
+priv fn keep(mut rt: plasma.Runtime<Sem, i64, Log>, id: plasma.Id) -> u64 {
+    rt.state.nodes.push(id)
+    rt.state.nodes.len() - 1
+}
+
+test "cleanups run newest first when the owner is disposed" {
+    let rt = fresh()
+    let owner = rt.root { rt, move owner =>
+        for k in 0..5u64 { rt.on_cleanup(.Clean(k)) }
+        owner
+    }
+    rt.dispose(owner)
+    assert rt.state.events == [1004, 1003, 1002, 1001, 1000]
+}
+
+test "children are disposed before the owner's own cleanups" {
+    let rt = fresh()
+    let owner = rt.root { rt, move owner =>
+        rt.on_cleanup(.Clean(1))
+        let _child = rt.root { rt, move child =>
+            rt.on_cleanup(.Clean(2))
+            child
+        }
+        owner
+    }
+    rt.dispose(owner)
+    assert rt.state.events == [1002, 1001]
+}
+
+test "a signal is disposed with its owner" {
+    let rt = fresh()
+    let s = plasma.Id { index: 0, generation: 0 }
+    let owner = rt.root { rt, move owner =>
+        s = rt.signal(7)
+        owner
+    }
+    assert rt.is_alive(s)
+    rt.dispose(owner)
+    assert !rt.is_alive(s)
+}
+
+test "an ownerless chain is released when its last reader is disposed" {
+    let rt = fresh()
+    let s = rt.signal(1)
+    let si = keep(mut rt, s)
+    let a = rt.memo(.Read { k: 1, src: si, add: 1 })
+    let ai = keep(mut rt, a)
+    let b = rt.memo(.Read { k: 2, src: ai, add: 1 })
+    let bi = keep(mut rt, b)
+    let root = rt.root { rt, move owner =>
+        rt.effect(.Read { k: 3, src: bi, add: 0 })
+        owner
+    }
+    rt.flush()
+    rt.state.events.clear()
+    rt.dispose(root)
+    assert rt.stats.live_links == 0
+    rt.set(s, 2)
+    rt.flush()
+    assert rt.state.events == []
+    assert rt.get(b) == 4
+    assert rt.state.events == [3002, 3001]
+}
+
+test "an owned memo stays live without readers" {
+    let rt = fresh()
+    let s = rt.signal(1)
+    let si = keep(mut rt, s)
+    let show = rt.signal(1)
+    let showi = keep(mut rt, show)
+    rt.root { rt, move _owner =>
+        let a = rt.memo(.Read { k: 1, src: si, add: 0 })
+        let ai = keep(mut rt, a)
+        rt.effect(.Gated { k: 2, gate: showi, src: ai })
+    }
+    rt.flush()
+    rt.set(show, 0)
+    rt.flush()
+    rt.set(s, 2)
+    rt.flush()
+    // The memo ran at creation and again for the write, unread.
+    let runs: u64 = 0
+    for e in rt.state.events { if e == 3001 { runs += 1 } }
+    assert runs == 2
+}
+
+test "a render effect applies at creation and user effects wait for the flush" {
+    let rt = fresh()
+    let s = rt.signal(1)
+    let si = keep(mut rt, s)
+    rt.root { rt, move _owner =>
+        rt.effect(.Read { k: 1, src: si, add: 0 })
+        rt.render_effect(.Read { k: 2, src: si, add: 0 })
+    }
+    assert rt.state.events == [3001, 3002, 2002]
+    rt.flush()
+    assert rt.state.events == [3001, 3002, 2002, 2001]
+}
+
+test "render effects apply before user effects in a flush" {
+    let rt = fresh()
+    let s = rt.signal(1)
+    let si = keep(mut rt, s)
+    rt.root { rt, move _owner =>
+        rt.effect(.Read { k: 1, src: si, add: 0 })
+        rt.render_effect(.Read { k: 2, src: si, add: 0 })
+    }
+    rt.flush()
+    rt.state.events.clear()
+    rt.set(s, 5)
+    rt.flush()
+    assert rt.state.events == [3001, 3002, 2002, 2001]
+}
+
+test "a computation's cleanups run before it re-runs" {
+    let rt = fresh()
+    let s = rt.signal(1)
+    let si = keep(mut rt, s)
+    rt.root { rt, move _owner =>
+        rt.effect(.Read { k: 1, src: si, add: 0 })
+    }
+    rt.flush()
+    rt.state.events.clear()
+    rt.set(s, 1)
+    rt.flush()
+    assert rt.state.events == []
+    rt.set(s, 2)
+    rt.flush()
+    assert rt.state.events == [3001, 2001]
+}
+
+test "writes are held until the flush and the last write wins" {
+    let rt = fresh()
+    let s = rt.signal(1)
+    let si = keep(mut rt, s)
+    let a = rt.memo(.Read { k: 1, src: si, add: 10 })
+    rt.set(s, 2)
+    rt.set(s, 3)
+    assert rt.get(s) == 1
+    assert rt.get(a) == 11
+    rt.flush()
+    assert rt.get(s) == 3
+    assert rt.get(a) == 13
+}

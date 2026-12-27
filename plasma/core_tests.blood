@@ -1,0 +1,206 @@
+namespace plasma.diff
+
+// Differential test: random reactive programs run on the arena core and on a
+// deliberately simple reference model that re-evaluates everything from
+// scratch. After every flush both must agree on
+// every memo value, on which effects re-ran and on what each applied. Every
+// compute also checks the values it read against the reference world of that
+// moment, so a glitch fails the case even if a later re-run fixes it.
+
+/// Small deterministic generator (xorshift64*), so cases replay from a seed.
+priv struct Rng { s: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s ^= r.s >> 12
+    r.s ^= r.s << 25
+    r.s ^= r.s >> 27
+    r.s * 0x2545f4914f6cdd1d
+}
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+/// A node a computation can read: signal `i` or memo `i`.
+@derive(Copy, Eq)
+priv struct Src { memo: bool, i: u64 }
+
+/// Read `cond`; if it is even read `a`, else `b`; then mix in `c`.
+@derive(Copy)
+priv struct Formula { cond: Src, a: Src, b: Src, c: Src, k: i64 }
+
+priv struct Program {
+    signals: u64
+    memos: Vec<Formula>
+    effects: Vec<Formula>
+}
+
+@overflow(wrap)
+priv fn mix(branch: i64, c: i64, k: i64) -> i64 {
+    let x = (branch * 3) ^ (c + k)
+    ((x % 97) + 97) % 97
+}
+
+priv fn pure_src(p: Program, values: Vec<i64>, s: Src) -> i64 {
+    if !s.memo { return values[s.i] }
+    let f = p.memos[s.i]
+    let cond = pure_src(p, values, f.cond)
+    let branch = if ((cond % 2) + 2) % 2 == 0 { pure_src(p, values, f.a) } else { pure_src(p, values, f.b) }
+    mix(branch, pure_src(p, values, f.c), f.k)
+}
+
+/// The sources `f` reads for `values`, in read order, with what it saw.
+priv fn reads(p: Program, values: Vec<i64>, f: Formula) -> Vec<i64> {
+    let cond = pure_src(p, values, f.cond)
+    let branch = if ((cond % 2) + 2) % 2 == 0 { pure_src(p, values, f.a) } else { pure_src(p, values, f.b) }
+    [cond, branch, pure_src(p, values, f.c)]
+}
+
+priv fn eval_formula(p: Program, values: Vec<i64>, f: Formula) -> i64 {
+    let cond = pure_src(p, values, f.cond)
+    let branch = if ((cond % 2) + 2) % 2 == 0 { pure_src(p, values, f.a) } else { pure_src(p, values, f.b) }
+    mix(branch, pure_src(p, values, f.c), f.k)
+}
+
+priv struct World {
+    program: Program
+    signals: Vec<plasma.Id>
+    memos: Vec<plasma.Id>
+    /// The committed values computations should see right now.
+    values: Vec<i64>
+    glitches: u64
+    /// Applies as `effect * 128 + value`.
+    applied: Vec<u64>
+}
+
+@derive(Copy)
+priv enum Diff {
+    Memo(u64)
+    Effect(u64)
+}
+
+priv fn read(mut rt: plasma.Runtime<Diff, i64, World>, s: Src) -> i64 {
+    let id = if s.memo { rt.state.memos[s.i] } else { rt.state.signals[s.i] }
+    let got = rt.get(id)
+    if got != pure_src(rt.state.program, rt.state.values, s) { rt.state.glitches += 1 }
+    got
+}
+
+priv fn tracked(mut rt: plasma.Runtime<Diff, i64, World>, f: Formula) -> i64 {
+    let cond = read(mut rt, f.cond)
+    let branch = if ((cond % 2) + 2) % 2 == 0 { read(mut rt, f.a) } else { read(mut rt, f.b) }
+    mix(branch, read(mut rt, f.c), f.k)
+}
+
+impl plasma.App<i64, World> for Diff {
+    fn run(k: Self, mut rt: plasma.Runtime<Diff, i64, World>) -> i64 {
+        let f = match k {
+            .Memo(m) => rt.state.program.memos[m],
+            .Effect(e) => rt.state.program.effects[e],
+        }
+        tracked(mut rt, f)
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Diff, i64, World>, value: i64) {
+        if k is .Effect(e) { rt.state.applied.push(e * 128 + value.to_u64()) }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Diff, i64, World>) {}
+}
+
+priv fn random_src(mut rng: Rng, signals: u64, memos_before: u64) -> Src {
+    if memos_before == 0 || rng.below(3) == 0 {
+        Src { memo: false, i: rng.below(signals) }
+    } else {
+        Src { memo: true, i: rng.below(memos_before) }
+    }
+}
+
+priv fn random_formula(mut rng: Rng, signals: u64, memos_before: u64) -> Formula {
+    let cond = random_src(mut rng, signals, memos_before)
+    let a = random_src(mut rng, signals, memos_before)
+    let b = random_src(mut rng, signals, memos_before)
+    let c = random_src(mut rng, signals, memos_before)
+    Formula { cond, a, b, c, k: rng.below(10).to_i64() }
+}
+
+/// Run one case; answers the number of failed checks.
+priv fn run_case(seed: u64) -> u64 {
+    let rng = Rng { s: seed | 1 }
+    let signals = 1 + rng.below(5)
+    let memo_count = rng.below(12)
+    let memos: Vec<Formula> = []
+    for i in 0..memo_count { memos.push(random_formula(mut rng, signals, i)) }
+    let effect_count = 1 + rng.below(4)
+    let effects: Vec<Formula> = []
+    for _ in 0..effect_count { effects.push(random_formula(mut rng, signals, memo_count)) }
+    let initial: Vec<i64> = []
+    for _ in 0..signals { initial.push(rng.below(20).to_i64()) }
+    let p = Program { signals, memos, effects }
+    let reference = initial.clone()
+
+    let world = World { program: p, signals: [], memos: [], values: initial.clone(), glitches: 0, applied: [] }
+    let rt = plasma.Runtime.new<Diff, i64, World>(move world)
+    for v in initial { let id = rt.signal(v); rt.state.signals.push(id) }
+    rt.root { rt, move _owner =>
+        for m in 0..memo_count { let id = rt.memo(.Memo(m)); rt.state.memos.push(id) }
+        for e in 0..effect_count { rt.effect(.Effect(e)) }
+    }
+    let effect_reads: Vec<Vec<i64>> = []
+    for e in 0..effect_count { effect_reads.push(reads(rt.state.program, reference, rt.state.program.effects[e])) }
+
+    let failures: u64 = 0
+    rt.flush()
+    let expected: Vec<u64> = []
+    for e in 0..effect_count {
+        expected.push(e * 128 + eval_formula(rt.state.program, reference, rt.state.program.effects[e]).to_u64())
+    }
+    failures += check(mut rt, reference, mut expected)
+
+    for _step in 1..=12u64 {
+        for _ in 0..=rng.below(3) {
+            let i = rng.below(signals)
+            let v = rng.below(20).to_i64()
+            rt.set(rt.state.signals[i], v)
+            reference[i] = v
+        }
+        rt.state.values = reference.clone()
+        rt.flush()
+        expected.clear()
+        for e in 0..effect_count {
+            let now = reads(rt.state.program, reference, rt.state.program.effects[e])
+            if now != effect_reads[e] {
+                effect_reads[e] = now
+                expected.push(e * 128 + eval_formula(rt.state.program, reference, rt.state.program.effects[e]).to_u64())
+            }
+        }
+        failures += check(mut rt, reference, mut expected)
+    }
+    failures
+}
+
+priv fn check(mut rt: plasma.Runtime<Diff, i64, World>, reference: Vec<i64>, mut expected: Vec<u64>) -> u64 {
+    let failures: u64 = 0
+    for m in 0..rt.state.memos.len() {
+        let got = rt.get(rt.state.memos[m])
+        let want = pure_src(rt.state.program, reference, Src { memo: true, i: m })
+        if got != want { failures += 1 }
+    }
+    let got = std.mem.take(mut rt.state.applied)
+    got.sort()
+    expected.sort()
+    if got != expected { failures += 1 }
+    failures += rt.state.glitches
+    rt.state.glitches = 0
+    failures
+}
+
+@overflow(wrap)
+priv fn case_seed(n: u64) -> u64 { n * 0x9e3779b97f4a7c15 }
+
+test "the arena core matches the reference on random programs" {
+    let failed: Vec<u64> = []
+    for n in 1..=300u64 {
+        let seed = case_seed(n)
+        if run_case(seed) > 0 { failed.push(seed) }
+    }
+    assert failed == []
+}
+

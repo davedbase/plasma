@@ -1,0 +1,53 @@
+# Plasma
+
+Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), compiled to WebAssembly, measured against Solid 2.0 directly.
+
+> Early work. Blood itself is pre-alpha (v0.0.24).
+
+## Layout
+
+| Folder | Contents |
+|---|---|
+| `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal. Same semantics as `@solidjs/signals` |
+| `bench/` | The P0 reactivity workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
+
+## How it differs from Solid's API
+
+Blood stores only functions that capture nothing and has no trait objects, so a computation can't be a closure. An app names its computations as values of its own type (usually an enum whose variants carry the nodes they read) and runs them through the `plasma.App` trait:
+
+```blood
+@derive(Copy)
+enum Calc {
+    Plus { src: plasma.Id, k: i64 }
+    Add { a: plasma.Id, b: plasma.Id }
+}
+
+impl plasma.App<i64, State> for Calc {
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, State>) -> i64 {
+        match k {
+            .Plus { src, k } => rt.get(src) + k,
+            .Add { a, b } => rt.get(a) + rt.get(b),
+        }
+    }
+    fn apply(_k: Self, mut _rt: plasma.Runtime<Calc, i64, State>, _value: i64) {}
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, i64, State>) {}
+}
+```
+
+Each runtime has one value type (`V`, often an enum) and the app's own state (`S`), which effects' apply halves and cleanups may change.
+
+## Check and test
+
+```sh
+blood check
+blood test --engine vm --timeout 600   # without Clang; native needs Clang 16+
+```
+
+## Benchmarks
+
+Needs Clang 16+ and `wasm-ld`.
+
+```sh
+blood build bench.plasma.root --emit cdylib --target wasm32-unknown-unknown -o bench/out/plasma_bench.wasm
+cd bench/js && npm ci && node driver.mjs ../out/plasma_bench.wasm
+```

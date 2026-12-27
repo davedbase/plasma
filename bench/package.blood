@@ -1,0 +1,11 @@
+/// The P0 reactivity workloads on Plasma, one for one with bench/js/workloads.mjs
+/// on @solidjs/signals, as raw Wasm exports for bench/js/run.mjs.
+Package {
+    name: "bench-plasma"
+    src: "."
+    entry: "bench.plasma.root"
+    deps: [Dep { name: "plasma", source: .Path { path: "../plasma" } }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bench_*"] }
+}

@@ -1,0 +1,472 @@
+namespace bench.plasma
+
+// The 18 P0 reactivity workloads, one for one with bench/js/workloads.mjs on
+// @solidjs/signals: same names, same order, same graph shapes, same operation
+// per run, same checksums. Each closure there is a variant of `Calc` here.
+
+const COUNT: i64 = 10000
+const UPDATE_COUNT: i64 = 2000
+const FANOUT: i64 = 250
+
+pub const NAMES: [str; 18] = [
+    "createSignals",
+    "createComputations:create0to1",
+    "createComputations:create1to1",
+    "createRenderEffects:create1to1",
+    "createOwners",
+    "createDispose:memoTree",
+    "updateSignals:update1to1",
+    "updateSignals:update1to1000",
+    "propagation:diamond",
+    "propagation:avoidable",
+    "kairo:deep",
+    "kairo:broad",
+    "kairo:diamond",
+    "kairo:triangle",
+    "kairo:mux",
+    "kairo:repeated",
+    "kairo:unstable",
+    "kairo:avoidable",
+]
+
+pub struct State {
+    /// Lists of nodes a computation reads (`Calc.Sum`).
+    lists: Vec<Vec<plasma.Id>>
+    /// Kairo's effect counter.
+    effects: i64
+}
+
+/// Every computation the workloads make.
+@derive(Copy)
+pub enum Calc {
+    Const(i64)
+    Get(plasma.Id)
+    Plus { src: plasma.Id, k: i64 }
+    Times2(plasma.Id)
+    Neg(plasma.Id)
+    And1(plasma.Id)
+    Add { a: plasma.Id, b: plasma.Id }
+    /// The sum of list `list`.
+    Sum(u64)
+    /// `src` read 30 times, summed.
+    Repeat30(plasma.Id)
+    /// Read `src`, answer 0.
+    Zero(plasma.Id)
+    Unstable { head: plasma.Id, double: plasma.Id, inverse: plasma.Id }
+    /// An effect counting its applies.
+    Count(plasma.Id)
+    /// A render effect that applies nothing.
+    Noop(plasma.Id)
+}
+
+impl plasma.App<i64, State> for Calc {
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, i64, State>) -> i64 {
+        match k {
+            .Const(v) => v,
+            .Get(s) => rt.get(s),
+            .Plus { src, k } => rt.get(src) + k,
+            .Times2(s) => rt.get(s) * 2,
+            .Neg(s) => -rt.get(s),
+            .And1(s) => rt.get(s) & 1,
+            .Add { a, b } => rt.get(a) + rt.get(b),
+            .Sum(l) => {
+                let total: i64 = 0
+                for j in 0..rt.state.lists[l].len() { total += rt.get(rt.state.lists[l][j]) }
+                total
+            }
+            .Repeat30(s) => {
+                let total: i64 = 0
+                for _ in 0..30u64 { total += rt.get(s) }
+                total
+            }
+            .Zero(s) => {
+                let _ = rt.get(s)
+                0
+            }
+            .Unstable { head, double, inverse } => {
+                let total: i64 = 0
+                for _ in 0..20u64 {
+                    total += if rt.get(head) % 2 == 0 { rt.get(double) } else { rt.get(inverse) }
+                }
+                total
+            }
+            .Count(s) => rt.get(s),
+            .Noop(s) => rt.get(s),
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, i64, State>, _value: i64) {
+        if k is .Count(_) { rt.state.effects += 1 }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, i64, State>) {}
+}
+
+/// Kairo's mux: a memo answering a whole list, so its own value type.
+@derive(Eq)
+pub enum MuxVal {
+    N(i64)
+    L(Vec<i64>)
+}
+
+impl std.Default for MuxVal {
+    fn default() -> Self { .N(0) }
+}
+
+@derive(Copy)
+pub enum MuxCalc {
+    /// Every head's value, as a fresh list.
+    Mux
+    Split { mux: plasma.Id, i: u64 }
+    Plus(plasma.Id)
+    Count(plasma.Id)
+}
+
+pub struct MuxState {
+    heads: Vec<plasma.Id>
+    effects: i64
+}
+
+priv fn num(v: MuxVal) -> i64 {
+    match v {
+        .N(n) => n,
+        .L(_) => 0,
+    }
+}
+
+impl plasma.App<MuxVal, MuxState> for MuxCalc {
+    fn run(k: Self, mut rt: plasma.Runtime<MuxCalc, MuxVal, MuxState>) -> MuxVal {
+        match k {
+            .Mux => {
+                let out: Vec<i64> = []
+                for j in 0..rt.state.heads.len() { out.push(num(rt.get(rt.state.heads[j]))) }
+                .L(move out)
+            }
+            .Split { mux, i } => {
+                let v = rt.with(mux) { v => match v {
+                    .L(xs) => xs[i],
+                    .N(n) => n,
+                } }
+                .N(v)
+            }
+            .Plus(s) => .N(num(rt.get(s)) + 1),
+            .Count(s) => rt.get(s),
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<MuxCalc, MuxVal, MuxState>, _value: MuxVal) {
+        if k is .Count(_) { rt.state.effects += 1 }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<MuxCalc, MuxVal, MuxState>) {}
+}
+
+/// One workload's graph and its running state.
+pub struct Plain {
+    id: u64
+    rt: plasma.Runtime<Calc, i64, State>
+    ids: Vec<plasma.Id>
+    source: plasma.Id
+    probe: plasma.Id
+    value: i64
+    iterations: i64
+    tick: i64
+}
+
+pub struct Mux {
+    rt: plasma.Runtime<MuxCalc, MuxVal, MuxState>
+    tick: i64
+}
+
+pub enum Bench {
+    Plain(Plain)
+    Mux(Mux)
+}
+
+priv fn fresh() -> plasma.Runtime<Calc, i64, State> { plasma.Runtime.new<Calc, i64, State>(State { lists: [], effects: 0 }) }
+
+priv const NONE: plasma.Id = plasma.Id { index: 0, generation: 0 }
+
+priv fn plain(id: u64, move rt: plasma.Runtime<Calc, i64, State>) -> Plain {
+    Plain { id, rt, ids: [], source: NONE, probe: NONE, value: 0, iterations: 0, tick: 0 }
+}
+
+/// Build workload `id` (an index into NAMES).
+pub fn build(id: u64) -> Bench {
+    if id == 14 { return .Mux(build_mux()) }
+    let rt = fresh()
+    let w = plain(id, move rt)
+    match id {
+        5 => { w.source = w.rt.signal(0) }
+        6 => {
+            let ids: Vec<plasma.Id> = []
+            let probe = NONE
+            w.rt.root { rt, move _owner =>
+                for i in 0..COUNT.to_u64() {
+                    let s = rt.signal(i.to_i64())
+                    ids.push(s)
+                    probe = rt.memo(.Get(s))
+                }
+            }
+            w.ids = move ids
+            w.probe = probe
+        }
+        7 => {
+            let source = NONE
+            let probe = NONE
+            w.rt.root { rt, move _owner =>
+                source = rt.signal(0)
+                for j in 0..FANOUT.to_u64() {
+                    let m = rt.memo(.Get(source))
+                    if j == 0 { probe = m }
+                }
+            }
+            w.source = source
+            w.probe = probe
+        }
+        8 => {
+            let source = NONE
+            let sum = NONE
+            w.rt.root { rt, move _owner =>
+                source = rt.signal(0)
+                let left = rt.memo(.Plus { src: source, k: 1 })
+                let right = rt.memo(.Plus { src: source, k: 2 })
+                sum = rt.memo(.Add { a: left, b: right })
+            }
+            w.source = source
+            w.probe = sum
+        }
+        9 => {
+            let source = NONE
+            let parity = NONE
+            w.rt.root { rt, move _owner =>
+                source = rt.signal(0)
+                parity = rt.memo(.And1(source))
+                for _ in 0..FANOUT.to_u64() { let _ = rt.memo(.Get(parity)) }
+            }
+            w.source = source
+            w.probe = parity
+        }
+        10 | 11 | 12 | 13 | 15 | 16 | 17 => build_kairo(mut w),
+        _ => {}
+    }
+    .Plain(move w)
+}
+
+priv fn build_kairo(mut w: Plain) {
+    let head = NONE
+    w.iterations = match w.id {
+        10 => 50, 11 => 50, 12 => 500, 13 => 100, 15 => 100, 16 => 100, _ => 1000,
+    }
+    let id = w.id
+    w.rt.root { rt, move _owner =>
+        head = rt.signal(0)
+        match id {
+            10 => {
+                let current = rt.memo(.Get(head))
+                for _ in 0..50u64 { current = rt.memo(.Plus { src: current, k: 1 }) }
+                rt.effect(.Count(current))
+            }
+            11 => {
+                for i in 0..50u64 {
+                    let a = rt.memo(.Plus { src: head, k: i.to_i64() })
+                    let b = rt.memo(.Plus { src: a, k: 1 })
+                    rt.effect(.Count(b))
+                }
+            }
+            12 => {
+                let branches: Vec<plasma.Id> = []
+                for _ in 0..5u64 { branches.push(rt.memo(.Plus { src: head, k: 1 })) }
+                rt.state.lists.push(move branches)
+                let sum = rt.memo(.Sum(rt.state.lists.len() - 1))
+                rt.effect(.Count(sum))
+            }
+            13 => {
+                let current = rt.memo(.Get(head))
+                let list: Vec<plasma.Id> = [current]
+                for _ in 0..10u64 {
+                    current = rt.memo(.Plus { src: current, k: 1 })
+                    list.push(current)
+                }
+                rt.state.lists.push(move list)
+                let sum = rt.memo(.Sum(rt.state.lists.len() - 1))
+                rt.effect(.Count(sum))
+            }
+            15 => {
+                let current = rt.memo(.Repeat30(head))
+                rt.effect(.Count(current))
+            }
+            16 => {
+                let double = rt.memo(.Times2(head))
+                let inverse = rt.memo(.Neg(head))
+                let current = rt.memo(.Unstable { head, double, inverse })
+                rt.effect(.Count(current))
+            }
+            _ => {
+                let c1 = rt.memo(.Get(head))
+                let c2 = rt.memo(.Zero(c1))
+                let c3 = rt.memo(.Plus { src: c2, k: 1 })
+                let c4 = rt.memo(.Plus { src: c3, k: 2 })
+                let c5 = rt.memo(.Plus { src: c4, k: 3 })
+                rt.effect(.Count(c5))
+            }
+        }
+    }
+    w.source = head
+    w.rt.flush()
+}
+
+priv fn build_mux() -> Mux {
+    let rt = plasma.Runtime.new<MuxCalc, MuxVal, MuxState>(MuxState { heads: [], effects: 0 })
+    rt.root { rt, move _owner =>
+        for _ in 0..100u64 { let h = rt.signal(.N(0)); rt.state.heads.push(h) }
+        let mux = rt.memo_never_equal(.Mux)
+        for i in 0..100u64 {
+            let split = rt.memo(.Split { mux, i })
+            let plus = rt.memo(.Plus(split))
+            rt.effect(.Count(plus))
+        }
+    }
+    rt.flush()
+    Mux { rt, tick: 0 }
+}
+
+/// One operation of the workload.
+pub fn Bench.run(move b: Bench) -> Bench {
+    match move b {
+        .Plain(w) => {
+            run_plain(mut w)
+            .Plain(move w)
+        }
+        .Mux(m) => {
+            m.tick += 1
+            for i in 0..10u64 {
+                let h = m.rt.state.heads[i]
+                m.rt.set(h, .N(i.to_i64()))
+                m.rt.flush()
+            }
+            for i in 0..10u64 {
+                let h = m.rt.state.heads[i]
+                m.rt.set(h, .N(i.to_i64() * 2))
+                m.rt.flush()
+            }
+            .Mux(move m)
+        }
+    }
+}
+
+priv fn run_plain(mut w: Plain) {
+    match w.id {
+        0 => w.rt.root { rt, move owner =>
+            for i in 0..COUNT.to_u64() { let _ = rt.signal(i.to_i64()) }
+            rt.dispose(owner)
+        },
+        1 => w.rt.root { rt, move owner =>
+            for i in 0..COUNT.to_u64() { let _ = rt.memo(.Const(i.to_i64())) }
+            rt.dispose(owner)
+        },
+        2 => w.rt.root { rt, move owner =>
+            for i in 0..COUNT.to_u64() {
+                let s = rt.signal(i.to_i64())
+                let _ = rt.memo(.Get(s))
+            }
+            rt.dispose(owner)
+        },
+        3 => w.rt.root { rt, move owner =>
+            for i in 0..COUNT.to_u64() {
+                let s = rt.signal(i.to_i64())
+                rt.render_effect(.Noop(s))
+            }
+            rt.flush()
+            rt.dispose(owner)
+        },
+        4 => {
+            for _ in 0..COUNT.to_u64() {
+                let o = w.rt.root { _rt, move owner => owner }
+                w.ids.push(o)
+            }
+            let owners = std.mem.take(mut w.ids)
+            for o in owners { w.rt.dispose(o) }
+        }
+        5 => {
+            let s = w.source
+            w.rt.root { rt, move owner =>
+                for i in 0..COUNT.to_u64() {
+                    let m = rt.memo(.Plus { src: s, k: i.to_i64() })
+                    let _ = rt.get(m)
+                }
+                rt.dispose(owner)
+            }
+            let v = w.rt.get(s)
+            w.rt.set(s, v + 1)
+            w.rt.flush()
+        }
+        6 => {
+            w.value += 1
+            for i in 0..w.ids.len() { w.rt.set(w.ids[i], w.value + i.to_i64()) }
+            w.rt.flush()
+        }
+        7 | 8 => {
+            for _ in 0..UPDATE_COUNT.to_u64() {
+                w.value += 1
+                w.rt.set(w.source, w.value)
+            }
+            w.rt.flush()
+        }
+        9 => {
+            for _ in 0..UPDATE_COUNT.to_u64() {
+                w.value += 1
+                w.rt.set(w.source, w.value * 2)
+            }
+            w.rt.flush()
+        }
+        _ => {
+            for _ in 0..w.iterations.to_u64() {
+                w.tick += 1
+                w.rt.set(w.source, w.tick)
+                w.rt.flush()
+            }
+        }
+    }
+}
+
+/// A value derived from the graph's state, compared across runtimes.
+pub fn Bench.checksum(move b: Bench) -> (f64, Bench) {
+    match move b {
+        .Plain(w) => {
+            let c = match w.id {
+                5 => w.rt.get(w.source).to_f64(),
+                6 | 7 | 8 | 9 => w.rt.get(w.probe).to_f64(),
+                10 | 11 | 12 | 13 | 15 | 16 | 17 => w.rt.state.effects.to_f64(),
+                _ => 0.0,
+            }
+            (c, .Plain(move w))
+        }
+        .Mux(m) => (m.rt.state.effects.to_f64(), .Mux(move m)),
+    }
+}
+
+// ----- Wasm exports -----------------------------------------------------------
+
+@export("bench_count")
+pub fn bench_count() -> u32 { 18 }
+
+/// Build workload `index`; answers the handle the other exports take.
+@export("bench_setup")
+pub fn bench_setup(index: u32) -> u64 {
+    std.hot.box_new<Bench>(build(index.to_u64()))
+}
+
+/// Run `n` operations inside Wasm: one call per batch, as app code runs there.
+@export("bench_run")
+pub fn bench_run(handle: u64, n: u32) {
+    let b = std.hot.box_take<Bench>(handle)
+    for _ in 0..n.to_u64() { b = Bench.run(move b) }
+    std.hot.box_put<Bench>(handle, move b)
+}
+
+@export("bench_checksum")
+pub fn bench_checksum(handle: u64) -> f64 {
+    let (c, b) = Bench.checksum(std.hot.box_take<Bench>(handle))
+    std.hot.box_put<Bench>(handle, move b)
+    c
+}
+
+/// The build entry: workloads are reached through the exports.
+pub fn root() {}

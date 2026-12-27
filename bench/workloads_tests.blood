@@ -1,0 +1,51 @@
+namespace bench.plasma
+
+// Same number of operations as `run.mjs ... verify` (three runs): the
+// checksums must equal Solid's, recorded from @solidjs/signals 2.0.4.
+priv const SOLID: [f64; 18] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 10002.0, 6000.0, 12003.0, 0.0,
+    151.0, 7550.0, 1501.0, 301.0, 154.0, 301.0, 301.0, 1.0,
+]
+
+priv fn checksum_after_three(id: u64) -> f64 {
+    let b = build(id)
+    for _ in 0..3u64 { b = Bench.run(move b) }
+    let (c, _b) = Bench.checksum(move b)
+    c
+}
+
+test "workload 00 matches Solid's checksum" { assert checksum_after_three(0) == SOLID[0] }
+
+test "workload 01 matches Solid's checksum" { assert checksum_after_three(1) == SOLID[1] }
+
+test "workload 02 matches Solid's checksum" { assert checksum_after_three(2) == SOLID[2] }
+
+test "workload 03 matches Solid's checksum" { assert checksum_after_three(3) == SOLID[3] }
+
+test "workload 04 matches Solid's checksum" { assert checksum_after_three(4) == SOLID[4] }
+
+test "workload 05 matches Solid's checksum" { assert checksum_after_three(5) == SOLID[5] }
+
+test "workload 06 matches Solid's checksum" { assert checksum_after_three(6) == SOLID[6] }
+
+test "workload 07 matches Solid's checksum" { assert checksum_after_three(7) == SOLID[7] }
+
+test "workload 08 matches Solid's checksum" { assert checksum_after_three(8) == SOLID[8] }
+
+test "workload 09 matches Solid's checksum" { assert checksum_after_three(9) == SOLID[9] }
+
+test "workload 10 matches Solid's checksum" { assert checksum_after_three(10) == SOLID[10] }
+
+test "workload 11 matches Solid's checksum" { assert checksum_after_three(11) == SOLID[11] }
+
+test "workload 12 matches Solid's checksum" { assert checksum_after_three(12) == SOLID[12] }
+
+test "workload 13 matches Solid's checksum" { assert checksum_after_three(13) == SOLID[13] }
+
+test "workload 14 matches Solid's checksum" { assert checksum_after_three(14) == SOLID[14] }
+
+test "workload 15 matches Solid's checksum" { assert checksum_after_three(15) == SOLID[15] }
+
+test "workload 16 matches Solid's checksum" { assert checksum_after_three(16) == SOLID[16] }
+
+test "workload 17 matches Solid's checksum" { assert checksum_after_three(17) == SOLID[17] }
