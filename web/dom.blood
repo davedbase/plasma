@@ -30,6 +30,14 @@ namespace plasma.web
 
 pub const NONE: u32 = 4294967295
 
+/// Text JS passed in (`withStr`, `withParts`, a handler's fields). It is
+/// TextEncoder's UTF-8, which is always valid (a lone surrogate is already
+/// U+FFFD), so it is checked and never needs repair: `std.text.
+/// from_utf8_lossy`'s repair path is 2.6 KB of Wasm that would never run.
+pub fn from_js(bytes: [u8]) -> str {
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
 // The op codes, as `plasma-web.js` reads them.
 priv const OP_TEMPLATE: u32 = 1
 priv const OP_STAMP: u32 = 2

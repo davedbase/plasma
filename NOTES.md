@@ -201,10 +201,47 @@ What Solid's web runtime has beyond templates, lists and clicks, checked against
   - Warm, per step: add 0.69×, complete 0.58×, delete 0.20×.
   - Delete: Solid's handlers find and splice each todo through the store's proxy, 6.2 ms for 100.
   - Add: style and layout take most of the step in both apps (about 2.5 ms of the 4.6 in Plasma, profiled). Plasma's own share is about 0.5 ms applying frames and 1 ms in Wasm.
-- **Size.** `todomvc.wasm` is 113.6 KB (42.5 KB gzipped), against 67.8 KB (26.3 KB) for Solid's bundle.
-  - In its code section (111 KB, 187 functions), the largest are the core's `recompute` (8.2 KB) and `apply_effect` (6.9 KB), `List.update` (6.7 KB) and the app's `app_event` (6.1 KB).
-  - UTF-8 validation of the text JS sends (`from_utf8_lossy`, `validate_utf8_slow`) takes 6.4 KB, though TextEncoder's output is always valid.
+- **Size.** `todomvc.wasm` is 110.9 KB (41.5 KB gzipped), against 66.2 KB (25.7 KB) for Solid's bundle.
+  - In its code section (109.0 KB, 187 functions), the largest are the core's `recompute` (8.0 KB) and `apply_effect` (6.7 KB), `List.update` (6.6 KB) and the app's `app_event` (5.9 KB).
+  - UTF-8 validation of the text JS sends (`from_utf8_lossy`, `validate_utf8_slow`) takes 6.3 KB, though TextEncoder's output is always valid.
   - Client Wasm size is its own piece of work, across all the apps.
+
+## Stage 6: client size (2026-12-27)
+
+What the client Wasm holds, from a build with `--symbols` (names only; the measured builds are the documented one). In TodoMVC's 109.0 KB of code (187 functions), by origin:
+
+| Origin | Size |
+|---|---|
+| the core | 32.2 KB |
+| std | 26.1 KB |
+| the web host | 18.7 KB |
+| the app | 21.2 KB |
+| runtime, allocator and drops | 9.8 KB |
+
+- **The core** holds nothing of the async layer in a sync app (`uses_async`). Its largest functions, `recompute` and `apply_effect`, are large because the app's `run` and `apply` are inlined into them.
+- **`List`'s key index.** `List.update` matched keys with `std.Map<u64, u32>`, about 8.2 KB of Wasm (its hashing, `reindex`, `put_slow`, `map_init_first`). It now uses `KeyIndex` in `web/list.blood`: open addressing with linear probing, in a power-of-two table at least twice the keys, hashed by one multiply. Solid's `mapArray` uses a JS `Map`, which costs it nothing to ship.
+  - A new test: 200 rounds of random edits, over random 64-bit keys and runs of consecutive ones. It checks each row's node, that kept keys keep their rows, and that exactly the keys that went were disposed. With a planted bug in the index (`get` never finds a key), it fails.
+  - When the middle only gains rows (an append, a prepend), there is no old row to look up, so the index is skipped and the rows are built in place. Before, an append put each new key in the index for nothing. A second test covers appends, prepends and middle inserts.
+- **Text from JS.** Client apps read what JS passes in with `plasma.web.from_js`, which is checked (`std.bytes.to_str`) but not repaired. `std.text.from_utf8_lossy`'s repair path is 2.6 KB that never runs: TextEncoder's output is always valid UTF-8. Servers and the seroval bench keep the lossy conversion; their numbers stay as measured.
+- **Kept as is.**
+  - **`std.hot`'s boxes,** which hold the app between calls, derive a type key with Blake3 on every access: 3.3 KB, called from every export. Even a module that only makes a box and bumps it has it. std has no other way to keep a value between exported calls (`--state-type` is for hot-reload dylibs).
+  - **Out-of-line emitters** for the DOM writes (op, slot, text) took TodoMVC 1.4 KB smaller raw, but only 0.2 KB with brotli, and the DOM app 45 B larger. Brotli already folds the repeated inline code, so it was reverted; `set_text` stays inlined on the hot path.
+  - **`--opt s` and `--opt z`** give 9 and 12% less brotli, at a speed cost. That would mean changing the one documented build for every app, so it was not taken.
+- **Sizes, brotli q11 (Node's default; KB of 1,024 bytes, as the repo's scripts give them), before and after:**
+
+| Client | Before | After |
+|---|---|---|
+| hydration page | 24.0 KB | 22.4 KB (plus 1.8 KB of JS, against Solid's 22.8 KB) |
+| DOM lab | 27.6 KB | 26.1 KB |
+| TodoMVC | 33.9 KB | 31.4 KB |
+| features | 36.2 KB | 33.7 KB |
+| hackernews | 35.5 KB | 34.3 KB |
+
+- **Timed after the changes** (runner paused). The DOM lab with A/A copies (3×10 runs, click to paint): 0.91× Solid's time, with Plasma's copy at 0.91× and Solid's at 1.00×. The two stage 5 and 6 runs before gave 0.90× and 0.89×.
+  - **Append.** In the run before the insert-only path, append came out at 1.14× (copy 1.09×); with it, 0.99× (copy 0.96×).
+  - **Swap** went from 0.89× to 0.99× between those two runs, on a path the last change does not touch. `--metrics` puts Plasma's script time for a swap at 0.2 ms against Solid's 0.3 (layout 4.2 against 4.0 ms), so the difference is the browser's frame.
+  - **Script time** is at or below Solid's on every operation: create 10k 52.2 against 56.4 ms, append 4.8 against 5.8.
+- **TodoMVC** (medians of 20): 0.58× Solid's time cold (24.8 against 42.5 ms) and 0.49× warm (9.6 against 19.7 ms). The first add, cold, varies most between runs: 0.73× to 0.86×.
 
 ## Design notes
 

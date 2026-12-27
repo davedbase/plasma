@@ -159,6 +159,8 @@ priv enum K {
 priv struct S {
     dom: plasma.web.Dom
     log: Vec<u64>
+    /// The key each row's node was built for, by node.
+    keys: Vec<u64>
 }
 
 impl plasma.App<u64, S> for K {
@@ -178,7 +180,7 @@ priv fn build(mut rt: plasma.Runtime<K, u64, S>, key: u64) -> Vec<u32> {
 }
 
 test "a swap builds once per key, under its own owner, and disposes what it showed" {
-    let rt: plasma.Runtime<K, u64, S> = plasma.Runtime.new(S { dom: plasma.web.Dom.new(), log: [] })
+    let rt: plasma.Runtime<K, u64, S> = plasma.Runtime.new(S { dom: plasma.web.Dom.new(), log: [], keys: [] })
     let s = plasma.web.Swap.new(mut rt)
     assert !s.showing()
     assert s.update(mut rt, 1, build)
@@ -203,4 +205,93 @@ test "a swap builds once per key, under its own owner, and disposes what it show
     assert rt.state.log == [1, 2]
     assert !s.showing() && s.nodes.len() == 0 && s.dead.len() == 2
     assert !s.hide(mut rt)
+}
+
+// ----- lists ------------------------------------------------------------------------
+
+priv fn build_row(mut rt: plasma.Runtime<K, u64, S>, key: u64, _index: u64) -> u32 {
+    let n = rt.state.dom.element("li", plasma.web.HTML_NS)
+    while rt.state.keys.len() <= n.to_u64() { rt.state.keys.push(0) }
+    rt.state.keys[n.to_u64()] = key
+    rt.on_cleanup(.Gone(key))
+    n
+}
+
+priv fn has(xs: [u64], x: u64) -> bool {
+    for i in 0..xs.len() { if xs[i] == x { return true } }
+    false
+}
+
+test "a list keeps each key's row, builds the new ones and disposes the rest, over random edits" {
+    let rt: plasma.Runtime<K, u64, S> = plasma.Runtime.new(S { dom: plasma.web.Dom.new(), log: [], keys: [] })
+    let list = plasma.web.List.new(mut rt)
+    let r = std.rand.seeded(7)
+    let keys: Vec<u64> = []
+    // Each kept key's node, to see it stays.
+    let node_of: Vec<u64> = []
+    for round in 0..200u64 {
+        let next: Vec<u64> = []
+        for i in 0..keys.len() { if r.below(4) != 0 { next.push(keys[i]) } }
+        // Some moved: a few swaps.
+        if next.len() > 1 {
+            for _ in 0..r.below(4) {
+                let a = r.below(next.len())
+                let b = r.below(next.len())
+                let t = next[a]
+                next[a] = next[b]
+                next[b] = t
+            }
+        }
+        // New keys: random 64-bit ones, and runs of consecutive ones.
+        let fresh = r.below(if round % 50 == 0 { 120 } else { 12 })
+        for k in 0..fresh {
+            let key = if round % 3 == 0 { 1000000 + round * 1000 + k } else { r.next() }
+            if !has(next, key) {
+                let at = r.below(next.len() + 1)
+                next.insert(at, key)?
+            }
+        }
+        let before: Vec<u64> = []
+        for i in 0..keys.len() { before.push(node_of[i]) }
+        rt.state.log.clear()
+        list.update(mut rt, next, build_row)
+        assert list.nodes.len() == next.len()
+        // Every row's node is its key's; a kept key keeps its node.
+        for i in 0..next.len() {
+            let n = list.nodes[i].to_u64()
+            assert rt.state.keys[n] == next[i]
+            for j in 0..keys.len() {
+                if keys[j] == next[i] { assert before[j] == n }
+            }
+        }
+        // Exactly the keys that went were disposed.
+        let gone: u64 = 0
+        for j in 0..keys.len() { if !has(next, keys[j]) { gone += 1; assert has(rt.state.log, keys[j]) } }
+        assert rt.state.log.len() == gone && list.dead.len() == gone
+        keys = next.clone()
+        node_of.clear()
+        for i in 0..list.nodes.len() { node_of.push(list.nodes[i].to_u64()) }
+        let _ = rt.state.dom.frame()
+    }
+}
+
+
+test "a list's appends, prepends and middle inserts keep every old row" {
+    let rt: plasma.Runtime<K, u64, S> = plasma.Runtime.new(S { dom: plasma.web.Dom.new(), log: [], keys: [] })
+    let list = plasma.web.List.new(mut rt)
+    list.update(mut rt, [1, 2, 3], build_row)
+    let old = list.nodes.clone()
+    // Append.
+    list.update(mut rt, [1, 2, 3, 4, 5], build_row)
+    assert list.nodes.len() == 5 && list.nodes[0] == old[0] && list.nodes[1] == old[1] && list.nodes[2] == old[2]
+    assert rt.state.keys[list.nodes[3].to_u64()] == 4 && rt.state.keys[list.nodes[4].to_u64()] == 5
+    // Prepend.
+    list.update(mut rt, [0, 1, 2, 3, 4, 5], build_row)
+    assert rt.state.keys[list.nodes[0].to_u64()] == 0 && list.nodes[1] == old[0] && list.nodes[3] == old[2]
+    // In the middle.
+    list.update(mut rt, [0, 1, 2, 9, 8, 3, 4, 5], build_row)
+    assert list.nodes[2] == old[1] && list.nodes[5] == old[2]
+    assert rt.state.keys[list.nodes[3].to_u64()] == 9 && rt.state.keys[list.nodes[4].to_u64()] == 8
+    for i in 0..list.nodes.len() { assert rt.state.keys[list.nodes[i].to_u64()] == [0u64, 1, 2, 9, 8, 3, 4, 5][i] }
+    assert rt.state.log.len() == 0 && list.dead.len() == 0
 }

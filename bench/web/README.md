@@ -100,8 +100,10 @@ On 2026-12-27, with medians of 20:
 
 | step | Solid cold | Plasma cold | | Solid warm | Plasma warm | |
 |---|---|---|---|---|---|---|
-| add 100 | 21.7 ms | 17.3 ms | 0.80× | 6.7 ms | 4.6 ms | 0.69× |
-| complete 100 | 11.9 ms | 6.5 ms | 0.55× | 6.5 ms | 3.8 ms | 0.58× |
-| delete 100 | 10.5 ms | 2.4 ms | 0.23× | 7.0 ms | 1.4 ms | 0.20× |
-| all three | 44.0 ms | 26.0 ms | 0.59× | 20.5 ms | 9.9 ms | 0.48× |
+| add 100 | 19.1 ms | 16.5 ms | 0.86× | 6.5 ms | 4.6 ms | 0.71× |
+| complete 100 | 12.2 ms | 6.1 ms | 0.50× | 6.2 ms | 3.8 ms | 0.61× |
+| delete 100 | 10.4 ms | 2.5 ms | 0.24× | 7.0 ms | 1.4 ms | 0.20× |
+| all three | 42.5 ms | 24.8 ms | 0.58× | 19.7 ms | 9.6 ms | 0.49× |
+
+The cold add varies most from run to run: 0.73× to 0.86× of Solid's time.
 
