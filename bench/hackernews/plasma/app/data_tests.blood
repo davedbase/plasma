@@ -79,6 +79,49 @@ test "the writer's data reads back the same" {
     }
 }
 
+// What the story page's markup holds: each comment's content, a NUL after
+// each, in the payload's order.
+priv fn held_of(mut b: std.text.Builder, cs: [hn.Comment]) {
+    for k in 0..cs.len() {
+        b.push_str(cs[k].content)
+        b.push_str("\0")
+        held_of(mut b, cs[k].comments)
+    }
+}
+
+test "a story's page payload leaves out what its markup holds, and is filled from it" {
+    provide { std.sys.Host } {
+    let story = hn.read_story(fixture("story-30186326.json")?)
+    let .Some(s) = story else { assert false; return }
+    let h = plasma.web.Html.new(0)
+    hn.write_story_held(mut h, s)
+    let text = h.finish()
+    assert safe(text)
+    let full = plasma.web.Html.new(0)
+    hn.write_story(mut full, s)
+    assert std.text.len(text) < std.text.len(full.finish()) / 2
+    let .Some(read) = hn.read_story(move text) else { assert false; return }
+    let b = std.text.Builder.new()
+    held_of(mut b, s.comments)
+    let pieces = b.finish()
+    let filled = read.clone()
+    assert hn.fill_held(mut filled, plasma.web.Held.read(pieces.clone()))
+    assert filled == s
+    // One piece short, or one over: not filled.
+    let n = std.text.len(pieces)
+    let cut = n - 1
+    while cut > 0 && std.text.byte(pieces, cut - 1) != 0 { cut -= 1 }
+    let short = read.clone()
+    assert !hn.fill_held(mut short, plasma.web.Held.read(pieces[0..cut].clone()))
+    let over = read.clone()
+    let more = std.text.Builder.from_str(pieces)
+    more.push_str("x\0")
+    assert !hn.fill_held(mut over, plasma.web.Held.read(more.finish()))
+    let none = read.clone()
+    assert !hn.fill_held(mut none, plasma.web.Held.read(""))
+    }
+}
+
 test "the writer's strings" {
     let s = hn.Story { id: 1, title: "a\"b\\c\n\t\r\u{1}\u{1f}</script></SCRIPT ></p><!-- <p> é😀<", time_ago: "x", kind: "job", comments: [hn.Comment { id: 2 }] }
     let h = plasma.web.Html.new(0)

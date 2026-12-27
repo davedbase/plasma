@@ -56,6 +56,24 @@ const go = (path, push) => {
   return true;
 };
 
+// What the story page's markup holds that its payload leaves out: each
+// comment's content, as its text node holds it, in the payload's order (a
+// comment, then its replies). Walked by the view's shape, so no comment's
+// own HTML can be taken for one.
+const held = () => {
+  const out = [];
+  const walk = (ul) => {
+    for (const li of ul.children) {
+      out.push(li.children[1].innerHTML);
+      const replies = li.children[2];
+      if (replies) walk(replies.children[1]);
+    }
+  };
+  const top = document.querySelector(".page > .item-view > .item-view-comments > ul");
+  if (top) walk(top);
+  return out;
+};
+
 // The link an event is on, if it is one of the app's.
 const anchor = (e) => {
   const a = e.target.closest?.("a[href]");
@@ -71,9 +89,23 @@ window.__plasmaModule.then((module) => {
   const pending = !!document.getElementById("pl-p0");
   app = withStr(here(), (p, n) => withParts(x, transfusion(document, seen), (q, m) => x.hn_hydrate(p, n, q, m, pending ? 1 : 0, now())));
   window.__hydrated = { ready: t0, call: performance.now() - t0, done: performance.now(), pending };
+  // The story's comments' content, which its payload leaves out, goes to
+  // Wasm when the page is idle, or before the first navigation: the page is
+  // live without it, and only showing the story again needs it.
+  let heldDue = false;
+  const giveHeld = () => {
+    if (!heldDue) return;
+    heldDue = false;
+    const t = performance.now();
+    window.__hydrated.held = withParts(x, held(), (h, k) => x.hn_held(app, h, k));
+    window.__hydrated.heldMs = performance.now() - t;
+  };
+  const holdLater = () => { heldDue = true; (self.requestIdleCallback || setTimeout)(giveHeld); };
+  if (!pending) holdLater();
   self.$pfh = () => {
     withParts(x, transfusion(document, seen), (q, m) => x.hn_fill(app, q, m, now()));
     window.__hydrated.filled = performance.now();
+    holdLater();
   };
   // For bench/hackernews/browser.mjs's checks: the nodes Wasm holds.
   window.__plasmaNodes = host.nodes;
@@ -85,11 +117,12 @@ window.__plasmaModule.then((module) => {
     const path = a.pathname + a.search;
     if (document.querySelector("template[id='pl-p0'][data-place]")) return;
     if (path === here()) return e.preventDefault();
+    giveHeld();
     if (!go(path, true)) return;
     e.preventDefault();
     history.pushState(null, "", path);
   });
-  addEventListener("popstate", () => go(here(), false) || location.reload());
+  addEventListener("popstate", () => (giveHeld(), go(here(), false)) || location.reload());
 
   // Preload on intent: the pointer resting on a link for 20 ms, focus, or
   // touch; once per link until the pointer or focus moves elsewhere.

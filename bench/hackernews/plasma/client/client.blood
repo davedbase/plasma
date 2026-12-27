@@ -96,6 +96,10 @@ pub struct State {
     pending: str
     /// The key a streamed page's view waits for ("": none).
     streaming: str
+    /// The entry whose story's comments' content is still only in the
+    /// markup (`hn.write_story_held` left it out of the payload; `hn_held`
+    /// takes it from there): its generation, 0 if none.
+    held: u64 = 0
     pending_route: hn.Route
     pending_nav: u64
     // The views' and rows' shapes, for claims.
@@ -413,7 +417,8 @@ priv fn nav_of(p: str) -> u64 {
 /// Hydrate the server's page for `path` in the body, from the page's
 /// Transfusion payloads (`transfusion`, as plasma-web.js gathers them);
 /// `pending`: the page is streamed and its view has not come (`hn_fill`
-/// hydrates it). `now` is the page's clock. Answers the app's handle.
+/// hydrates it). `now` is the page's clock. Answers the app's handle. A
+/// story's comments' content comes after, with `hn_held`.
 @export("hn_hydrate")
 pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 {
     let none = plasma.web.Tpl { id: 0, slots: 0 }
@@ -433,8 +438,10 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 
         .None => if pending == 1 { Data.Pending } else { Data.Missing },
     }
     if data is .Pending { rt.state.streaming = key.clone() }
+    let story = data is .Story
     let i = store(mut rt.state, move key, now, move data)
     rt.state.shown = rt.state.cache[i].gen
+    if story { rt.state.held = rt.state.shown }
     rt.state.route = move r
     rt.state.current = rt.signal(.Num(nav_of(p)))
     rt.state.view = rt.signal(.Num(rt.state.shown))
@@ -467,8 +474,10 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 
 }
 
 /// A streamed page's view has come: the server's fill put it in the page,
-/// and its payload is in `transfusion`. Into the cache; and if the page
-/// still shows the fallback, its view is hydrated over what the fill put in.
+/// and its payload is in `transfusion`. If the page still shows the
+/// fallback, its view is hydrated over what the fill put in, and its data
+/// goes into the cache. If not, a story's is let go: the fill was dropped,
+/// so no page holds its comments' content.
 @export("hn_fill")
 pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
     let app = std.hot.box_take<App>(handle)
@@ -478,11 +487,13 @@ pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
         let data = match tf.take(key) { .Some(j) => data_from(shape_of(key), move j), .None => Data.Missing }
         let i = entry_of(app.rt.state, app.rt.state.shown)
         let waiting = i < app.rt.state.cache.len() && app.rt.state.cache[i].data is .Pending
-        let k = store(mut app.rt.state, move key, now, move data)
+        let story = data is .Story
         if waiting {
             // As the first hydration: the view claims the page's children.
+            let k = store(mut app.rt.state, move key, now, move data)
             let g = app.rt.state.cache[k].gen
             app.rt.state.shown = g
+            if story { app.rt.state.held = g }
             let page = app.rt.state.page
             app.rt.state.dom.hydrate(page)
             let v = app.rt.state.view
@@ -490,9 +501,40 @@ pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
             app.rt.flush()
             app.rt.state.dom.hydrated()
             provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+        } else if !story {
+            let _ = store(mut app.rt.state, move key, now, move data)
         }
     }
     std.hot.box_put<App>(handle, move app)
+}
+
+/// The shown story's comments' content, from its markup (`held`: each
+/// comment's, a NUL after each, as client.js gathers it), into its cache
+/// entry, so the entry can show it again. client.js calls it once the page
+/// is idle after hydration, or before its first navigation if that comes
+/// first. Answers 0 if no entry waited for it, 1 if filled, 2 if the pieces
+/// were not one for each comment: the entry is then not served again, and
+/// the story's next visit fetches it.
+@export("hn_held")
+pub fn hn_held(handle: u64, held: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let g = app.rt.state.held
+    app.rt.state.held = 0
+    let i = entry_of(app.rt.state, g)
+    let r: u32 = if g == 0 || i >= app.rt.state.cache.len() { 0 } else {
+        let data = std.mem.take(mut app.rt.state.cache[i].data)
+        match move data {
+            .Story(s) => {
+                let story = move s
+                let ok = g == app.rt.state.shown && hn.fill_held(mut story, plasma.web.Held.read(std.text.from_utf8_lossy(held)))
+                app.rt.state.cache[i].data = Data.Story(story)
+                if ok { 1 } else { app.rt.state.cache[i].key = ""; 2 }
+            }
+            other => { app.rt.state.cache[i].data = other; 0 }
+        }
+    }
+    std.hot.box_put<App>(handle, move app)
+    r
 }
 
 /// Go to `path` (client.js has put it in the history; `native`: by back or

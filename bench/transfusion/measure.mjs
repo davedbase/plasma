@@ -36,6 +36,10 @@
 // `transfusion()` and `withParts` (plasma-web.js), then `Transfusion.read`,
 // `take` and `hn.take_*`. Loading each app's code is not counted.
 //
+// Last, for reference, Transfusion only: the story as its page sends it,
+// the comments' content left out (the client takes it from the markup,
+// bench/hackernews/plasma/client.js), so no longer the same data.
+//
 // The Node part is pinned to one core (taskset), as
 // bench/hackernews/measure.mjs pins; the browser is not.
 import { spawnSync } from "node:child_process";
@@ -125,7 +129,12 @@ const PAGES = [
   ["/", "news-1.json", "/api/news?page=1"],
   ["/stories/30186326", "story-30186326.json", "/api/item/30186326"],
   ["/users/lxm", "user-lxm.json", "/api/user/lxm"],
+  // Transfusion only: as the story's page sends it.
+  ["/stories/30186326, as sent", "story-30186326.json", "/api/item/30186326"],
 ];
+const ALONE = 3;
+// The reports' first column.
+const W = 44;
 const fixtures = join(repo, "bench", "hackernews", "fixtures");
 
 // Median µs per call of `f`, over batches of about 50 ms for `MS` ms. A
@@ -157,20 +166,21 @@ for (const [which, [page, file, key]] of PAGES.entries()) {
   x.tf_write(handle, which);
   x.tf_last(handle);
   const tf = last.toString();
+  const alone = which === ALONE;
   // The same data for seroval: Transfusion's payload as JS objects.
   const value = JSON.parse(tf);
-  const sv = serovalWrite(key, value);
+  const sv = alone ? "" : serovalWrite(key, value);
   // Checks: each reads back what it wrote.
-  deepStrictEqual(serovalRead(key, sv), value, `${page}: seroval's round trip`);
+  if (!alone) deepStrictEqual(serovalRead(key, sv), value, `${page}: seroval's round trip`);
   if (!tfRead(which, key, tf)) throw new Error(`${page}: Transfusion did not read`);
   x.tf_write(handle, which);
   x.tf_last(handle);
   if (last.toString() !== tf) throw new Error(`${page}: Transfusion's round trip differs`);
 
-  const r = { page, which, key, sv, tf, value };
+  const r = { page, which, key, sv, tf, value, alone };
   rows.push(r);
   if (!PINNED) continue;
-  for (const side of ["seroval", "transfusion"]) {
+  for (const side of alone ? ["transfusion"] : ["seroval", "transfusion"]) {
     if (side === "seroval") {
       r.sWrite = time(() => serovalWrite(key, value));
       r.sRead = time(() => serovalRead(key, sv));
@@ -194,20 +204,24 @@ else report();
 
 function report() {
 console.log(`seroval ${JSON.parse(readFileSync(solid.resolve("seroval/package.json"), "utf8")).version}, node ${process.version}, one core`);
-console.log("".padEnd(36), "seroval".padStart(12), "transfusion".padStart(12), "  transfusion/seroval");
-for (const r of rows) {
+console.log("".padEnd(W), "seroval".padStart(12), "transfusion".padStart(12), "  transfusion/seroval");
+for (const r of rows.filter((r) => !r.alone)) {
   line(`${r.page}  serialize`, r.sWrite, r.tWrite, us);
   line(`${r.page}  deserialize`, r.sRead, r.tRead, us);
   line(`${r.page}  payload`, r.sBytes, r.tBytes, kb);
   line(`${r.page}  payload, brotli q4`, r.sBr, r.tBr, kb);
 }
 console.log("\nfor reference: JSON.parse of the same payload, and Transfusion's deserialize without the UTF-8 encode in JS");
-for (const r of rows) console.log(`${r.page}`.padEnd(36), us(r.jsonParse).padStart(12), us(r.tRead - r.tEncode).padStart(12));
+for (const r of rows.filter((r) => !r.alone)) console.log(`${r.page}`.padEnd(W), us(r.jsonParse).padStart(12), us(r.tRead - r.tEncode).padStart(12));
+for (const r of rows.filter((r) => r.alone)) {
+  console.log(`\nTransfusion alone: ${r.page}, its comments' content left out`);
+  for (const [what, v, f] of [["serialize", r.tWrite, us], ["deserialize", r.tRead, us], ["payload", r.tBytes, kb], ["payload, brotli q4", r.tBr, kb]]) console.log(`${r.page}  ${what}`.padEnd(W), "".padStart(12), f(v).padStart(12));
+}
 }
 
 function us(v) { return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " µs"; }
 function kb(v) { return v < 1024 ? v + " B" : (v / 1024).toFixed(1) + " KB"; }
-function line(what, s, t, f) { console.log(what.padEnd(36), f(s).padStart(12), f(t).padStart(12), `  ${(t / s).toFixed(2)}×`); }
+function line(what, s, t, f) { console.log(what.padEnd(W), f(s).padStart(12), f(t).padStart(12), `  ${(t / s).toFixed(2)}×`); }
 
 // ----- the client's half in the browser
 async function browser() {
@@ -276,7 +290,7 @@ window.__size = ok === 1 ? -1 : 0;
       const b = await launch();
       await b.send("Page.enable");
       for (const [k, r] of rows.entries()) {
-        for (const side of i % 2 ? ["transfusion", "seroval"] : ["seroval", "transfusion"]) {
+        for (const side of r.alone ? ["transfusion"] : i % 2 ? ["transfusion", "seroval"] : ["seroval", "transfusion"]) {
           await b.send("Page.navigate", { url: `${origin}/${side}/${k}` });
           let v;
           for (let t = 0; t < 400 && !v; t++) {
@@ -300,8 +314,13 @@ window.__size = ok === 1 ? -1 : 0;
   const med = (xs) => [...xs].sort((a, b) => a - b)[xs.length >> 1];
   console.log(`\nin headless Chrome, a fresh page each (medians of ${SAMPLES}): the client's deserialize`);
   console.log("Transfusion's first read compiles its reader, as on a first visit; with it compiled, as a return visit's browser has it cached");
-  console.log("".padEnd(36), "seroval".padStart(12), "transfusion".padStart(12), "  transfusion/seroval");
+  console.log("".padEnd(W), "seroval".padStart(12), "transfusion".padStart(12), "  transfusion/seroval");
   for (const [k, r] of rows.entries()) {
+    if (r.alone) {
+      console.log(`${r.page}  first visit`.padEnd(W), "".padStart(12), us(med(got[k].cold)).padStart(12));
+      console.log(`${r.page}  return visit`.padEnd(W), "".padStart(12), us(med(got[k].transfusion)).padStart(12));
+      continue;
+    }
     line(`${r.page}  first visit`, med(got[k].seroval), med(got[k].cold), us);
     line(`${r.page}  return visit`, med(got[k].seroval), med(got[k].transfusion), us);
   }

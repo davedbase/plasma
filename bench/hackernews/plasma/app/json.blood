@@ -135,7 +135,13 @@ pub fn hn.take_user(move j: plasma.web.Json) -> Option<hn.User> {
 
 /// A story as the reader reads it; its comments only if it has some (a
 /// feed's stories have none).
-pub fn hn.write_story(mut h: plasma.web.Html, s: hn.Story) {
+pub fn hn.write_story(mut h: plasma.web.Html, s: hn.Story) { write_story_with(mut h, s, false) }
+
+/// A story as its page sends it: the comments' content is left out, since
+/// the page's markup holds it (the client takes it from there, `fill_held`).
+pub fn hn.write_story_held(mut h: plasma.web.Html, s: hn.Story) { write_story_with(mut h, s, true) }
+
+priv fn write_story_with(mut h: plasma.web.Html, s: hn.Story, held: bool) {
     h.out.push_str("{\"id\":")
     h.json_u64(s.id)
     h.out.push_str(",\"title\":\"")
@@ -158,23 +164,23 @@ pub fn hn.write_story(mut h: plasma.web.Html, s: hn.Story) {
     h.json_chars(s.domain)
     if s.comments.len() != 0 {
         h.out.push_str("\",\"comments\":")
-        write_comments(mut h, s.comments)
+        write_comments(mut h, s.comments, held)
         h.out.push_str("}")
     } else {
         h.out.push_str("\"}")
     }
 }
 
-priv fn write_comments(mut h: plasma.web.Html, cs: [hn.Comment]) {
+priv fn write_comments(mut h: plasma.web.Html, cs: [hn.Comment], held: bool) {
     h.out.push_str("[")
     for k in 0..cs.len() {
         if k != 0 { h.out.push_str(",") }
-        write_comment(mut h, cs[k])
+        write_comment(mut h, cs[k], held)
     }
     h.out.push_str("]")
 }
 
-priv fn write_comment(mut h: plasma.web.Html, c: hn.Comment) {
+priv fn write_comment(mut h: plasma.web.Html, c: hn.Comment, held: bool) {
     h.out.push_str("{\"id\":")
     h.json_u64(c.id)
     h.out.push_str(",\"level\":")
@@ -190,16 +196,38 @@ priv fn write_comment(mut h: plasma.web.Html, c: hn.Comment) {
     h.json_u64(c.time)
     h.out.push_str(",\"time_ago\":\"")
     h.json_chars(c.time_ago)
-    h.out.push_str("\",\"content\":\"")
-    h.json_chars(c.content)
+    if !held {
+        h.out.push_str("\",\"content\":\"")
+        h.json_chars(c.content)
+    }
     // No replies: left out, as the reader takes none for it.
     if c.comments.len() != 0 {
         h.out.push_str("\",\"comments\":")
-        write_comments(mut h, c.comments)
+        write_comments(mut h, c.comments, held)
         h.out.push_str("}")
     } else {
         h.out.push_str("\"}")
     }
+}
+
+/// The comments' content of a story whose payload left it out
+/// (`write_story_held`), from what the page's markup holds: one piece per
+/// comment, in the payload's order (a comment, then its replies). False if
+/// there is not one piece for each.
+pub fn hn.fill_held(mut s: hn.Story, move held: plasma.web.Held) -> bool {
+    let h = move held
+    fill_comments(mut s.comments, mut h) && h.done()
+}
+
+priv fn fill_comments(mut cs: Vec<hn.Comment>, mut held: plasma.web.Held) -> bool {
+    for k in 0..cs.len() {
+        match held.next() {
+            .Some(t) => cs[k].content = move t,
+            .None => return false,
+        }
+        if !fill_comments(mut cs[k].comments, mut held) { return false }
+    }
+    true
 }
 
 pub fn hn.write_stories(mut h: plasma.web.Html, v: [hn.Story]) {

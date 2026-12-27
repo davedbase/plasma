@@ -15,7 +15,7 @@ Solid 2.0's runtime in Blood, compiled to WebAssembly, measured directly against
 
 ## Status (2026-12-27)
 
-Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them, its client hydrated from the page's data since "Stage 3 with data", and its pages streamed with a loading boundary since "Streaming".
+Stage 1 and stage 2 are done; stage 3 (Solid's hackernews example) is below them, its client hydrated from the page's data since "Stage 3 with data", and its pages streamed with a loading boundary since "Streaming". Transfusion is measured against seroval since "Transfusion against seroval", and the story's payload leaves out what its markup holds since "What the markup holds".
 
 - Stage 1 synchronous core done: signals, memos, render and user effects, owners, cleanups, disposal, release of unowned memos.
 - Stage 1 async, first part, done: async memos (`async_memo`, `ask`, `answer`, `is_pending`, `ready`) and transactions. A flush that makes async pending holds its whole update until the answer lands; superseded answers are ignored; landings apply this flush's runs first, then the held ones; creation holds too. Readers of a new flight go pending without a re-run (Solid's status propagation); dependencies are trimmed only when a pass's value commits (effect: at its apply; staged memo: at its commit; unchanged pass: when the flush commits). Not built yet: `latest`/`isPending` over a boundary, stage 3. Stage 2 below.
@@ -127,7 +127,31 @@ Solid's server streams a `<Loading>` whose data is not ready: the shell with its
   - Seroval sends code, compiled on every page. Transfusion's reader is the app's code: on a first visit Chrome compiles it on the first call, lazily and at its baseline tier, which takes 1.7 ms. That is most of the small pages' time. On a return visit it is cached compiled, which the page shows after warming the reader with 40 reads.
   - On the story, the HTML tokenizer's pass over the 600 KB inert script is about 7 ms of Transfusion's 9 ms; the read is 1.8 ms. Escaping the payload's 2,951 `<` as seroval does (`\x3C`) changes nothing measurable there.
   - Seroval's Node figure climbed run to run (13, 18, 24 ms) without a collection between batches: compiled scripts and garbage built up, which a page never sees. Hence the collection before each batch, on both sides.
-- **Next:** the payload's bytes are what the browser spends on the story: about 7 ms of tokenizing, and the second copy of the comment text. A field the markup already holds (a comment's content) need not be sent at all; the client can take it from the node it claims. That would leave the payload 192 KB instead of 600 KB.
+- **Next:** the payload's bytes are what the browser spends on the story: about 7 ms of tokenizing, and the second copy of the comment text. A field the markup already holds (a comment's content) need not be sent at all; the client can take it from the node it claims. Done in the next section: the payload is 129 KB instead of 603 KB.
+
+## What the markup holds (2026-12-27)
+
+The story's payload sent each comment's content again, right after the markup that shows it: 474 KB of its 603 KB.
+
+- **The server:** `hn.write_story_held` leaves the field out of the story page's payload.
+- **The client:** it takes the content from the comments' nodes instead (`innerHTML` of each `li.comment`'s text `div`, walked by the view's shape in the payload's order), NUL-separated through `withParts`. `hn_held` fills the story's cache entry with `hn.fill_held` and `plasma.web.Held` (web/transfusion.blood), checking one piece per comment.
+- **When:** first tried in the hydrate call, which went from 5.2 ms to 10.2 ms. The cold `innerHTML` pass over 1,406 comments is 4–11 ms (median about 6.5; 2.9 ms warm), encoding 1.0 ms, Wasm about 1 ms. Hydration needs none of it: it claims rows by the tree's shape, and only showing the story again from the cache needs the text. So `client.js` gives it once the page is idle (`requestIdleCallback`), or before the first navigation (click or popstate) if that comes first. In streaming, it is given after `hn_fill`.
+- **Kept safe:**
+  - `State.held` names the entry (by generation) and is filled only while that entry is the one shown, so the DOM's comments are its own.
+  - A count mismatch clears the entry's key, so it is never served from the cache again and the next visit fetches it.
+  - In `hn_fill`, if the view was dropped (out of order, a link clicked first), a story's data is not cached, since no page holds its content.
+- **Text:** `innerHTML` gives the browser's serialization (`&#x27;` comes back as `'`), so the same DOM but not the same bytes. Nothing compares content: the comments part is drawn again when the shown data's generation changes.
+- **Checks** (browser.mjs):
+  - `hn_held` answers 1 on the story, unstreamed and in all four streamed cases.
+  - A browser with `requestIdleCallback` disabled must give the content at the first navigation, and going back must show the server's view with no fetch but the user's. Without the call before `go()`, that check fails: "given not ... at it" and a refetch of the story.
+  - A native test: the held payload is under half the full one, filling restores the story exactly, and one piece short, one over, or none at all each fail.
+- **Results.**
+  - Story payload 603 → 129 KB (brotli 193.1 → 21.6 KB). Page as sent 255.7 → 205.3 KB against Solid's 238.2 (0.86×); raw 1,342.5 → 868.5 KB against 1,469.4.
+  - Server render 1.42 → 0.97 ms. Hydrate call 5.2 → 3.6 ms, with the idle task 6.6 ms after.
+  - Browser, unstreamed warm: story FCP 100 against 152 ms, hydrated 239 against 321 ms. Cold: hydrated 287 against 436 ms; FCP 224 against 220.
+  - At 100 ms latency in place: LCP 144 against 328, hydrated 236 (was 319) against 374. Out of order: hydrated 145 (was 165), LCP 296. Cold in place: LCP 172 (was 184) against 396, hydrated 332 (was 382) against 452.
+  - Side-by-side reference (bench/transfusion, Transfusion alone): serialize 334 µs, Chrome read 2.0 ms return and 2.6 ms first visit, against 9.0 ms and 10.9 ms for the full payload.
+- **The `\uXXXX` escapes** cost 8.4 KB as streamed while the content was in the payload, because they split brotli's matches between the two copies. With one copy, they cost only their own bytes.
 
 ## Design notes
 

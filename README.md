@@ -89,7 +89,7 @@ Seroval writes JavaScript: a script that rebuilds the JS objects, references and
 | Read by | the JS engine, running it | Wasm, straight into the app's types; nothing in the page runs |
 | Keyed by | query key (`_$HY.r["stories[\"top\",1]"]`) | any string, usually the query's (the hackernews app uses the API path) |
 | Shared references | kept (`$R[n]`) | none to keep: Blood values are not shared |
-| What is sent | the resource as the query returned it | the app's typed record: a field it doesn't have isn't sent, and fields at their default can be left out |
+| What is sent | the resource as the query returned it | the app's typed record: a field it doesn't have isn't sent, fields at their default can be left out, and so can what the markup already shows (the client reads it from there) |
 | Escaping | every `<` as `\x3C` | `</script` (any case), `<!`, and what is not ASCII (`\uXXXX`); HTML in the data is otherwise the same bytes as in the markup |
 | Streaming | chunks as promises resolve | each payload is its own script, sent when its data is ready |
 
@@ -134,17 +134,45 @@ let data = match tf.take(key) {
 ```
 
 - `Transfusion.read(text)` indexes the gathered text by its NULs, 64 bytes at a time, without reading any value; `take(key)` answers a `plasma.web.Json` reader at that key's value. A key is taken once, as Solid's hydration takes each key once. No payload holds a NUL: JSON escapes it, and the HTML parser takes it out of a script's text.
-- A payload is ASCII, since the server writes the rest as `\uXXXX`. The browser then holds its text one byte a character, and `withParts` puts the story's 600 KB into Wasm memory in one pass. With even one wider character, the whole text is two bytes a character; in Node that is 30 µs against 0.7 ms, or 1.4 ms if the parts were first joined into one string, which V8 copies flat before it encodes it.
+- A payload is ASCII, since the server writes the rest as `\uXXXX`. The browser then holds its text one byte a character, and `withParts` encodes it into Wasm memory in one pass: 30 µs for the story's whole payload (603 KB, content included). With even one wider character, the browser holds the whole text two bytes a character, and encoding it takes 0.7 ms in Node. It takes 1.4 ms if the parts are first joined into one string, which V8 copies flat before encoding.
 - The last payload taken gets the text itself; others copy only their own value.
-- `plasma.web.Json` is a small reader: objects of known keys (`j.key(["id", "title"])` answers an index, trying the key after the last one first, since a writer writes an object's keys in one order), strings, integers, arrays, `null`, and `skip` for anything else. It finds a string's end 64 bytes at a time and copies the runs between its escapes whole. It reads the hackernews story's payload with no tokens or tables in between, in 1.1 ms (V8's `JSON.parse` of the same text: 1.0 ms, making JS objects), and it is a tenth of the size of the derived `std.json` decoders in a client's Wasm.
+- `plasma.web.Json` is a small reader: objects of known keys (`j.key(["id", "title"])` answers an index, trying the key after the last one first, since a writer writes an object's keys in one order), strings, integers, arrays, `null`, and `skip` for anything else. It finds a string's end 64 bytes at a time and copies the runs between its escapes whole. It reads the hackernews story's whole payload (603 KB, content included) with no tokens or tables in between, in 1.1 ms (V8's `JSON.parse` of the same text: 1.0 ms, making JS objects), and it is a tenth of the size of the derived `std.json` decoders in a client's Wasm.
+
+### What the markup already holds
+
+The hackernews story's payload was mostly the comments' content: 474 KB of its 603 KB, sent again right below the same content in the markup. The story's page now leaves that field out, and the client reads it from the comments' nodes:
+
+```blood
+hn.write_story_held(mut h, story)  // the payload: every field but each comment's content
+```
+
+```js
+// client.js: each comment's content as its node holds it, in the payload's order.
+withParts(x, held(), (h, k) => x.hn_held(app, h, k));
+```
+
+```blood
+// hn_held (client.blood): one piece per comment into the story's cache entry.
+hn.fill_held(mut story, plasma.web.Held.read(text))
+```
+
+- **Not on the way to a live page.** Hydration needs only the tree's shape: it claims every row over the server's nodes. Only showing the story again from the cache needs the text. So `client.js` reads it once the page is idle, or before the first navigation if that comes first, and hydration does not wait for it.
+- **Checked.** The pieces go in the payload's order (a comment, then its replies), walked by the view's shape, so no comment's own HTML can be taken for one. If they are not one for one, the cache entry is not served again, and the story's next visit fetches it.
+- **What comes back** is the browser's serialization of the content (`innerHTML`), not the server's bytes: the same DOM, but `&#x27;` comes back as `'`. Nothing compares the text; a part is drawn again when its data changes.
+- `plasma.web.Held` is the reader for any such field: NUL-separated pieces, in the order the payload lists the values they fill.
+- **What it saved,** on the story page:
+  - The payload went from 603 KB to 129 KB (21.6 KB with brotli), and the page as sent from 255.7 KB to 205.3 KB.
+  - The server's render went from 1.42 ms to 0.97 ms, and the hydrate call from 5.2 ms to 3.6 ms.
+  - Streamed in place at 100 ms latency, the page hydrates at 236 ms, against 319 ms before.
+  - The idle task takes 6.6 ms (median), most of it the browser serializing 1,406 comments' HTML for the first time.
 
 ### What it costs, measured
 
 On Solid's hackernews example (`bench/hackernews`), with the story page's 1,406 comments:
 
-- **Server:** writing the payload is most of Plasma's render now: 1.42 ms with it, 0.59 ms without, against Solid's 26.2 ms.
-- **Client:** hydrating from the payload takes about 5 ms in Chrome. That is 0.6 ms to put the payload's text into Wasm memory and 1.3 ms to read it into the app's types; the rest is claiming every row.
-- **Bytes:** the user page sends 0.6 KB, against Solid's 47.1 KB. That page shows four fields; Solid's query returns the API's whole record, 15,000 submitted-item ids included, and seroval sends all of it. On the story page, the comment text is in the page twice, in the markup and in the payload. Compressed in one go, the page is 219.5 KB against Solid's 238.2 KB. As streamed through brotli q4, the encoder reaches few of the copies about 700 KB apart, and it is 255.7 KB against Solid's 238.2 KB. The `\uXXXX` escapes cost 8.4 KB of that (4.6 KB in one go): they split the matches between the two copies.
+- **Server:** the story's render takes 0.97 ms, the payload 0.38 ms of it, against Solid's 26.0 ms.
+- **Client:** hydrating takes 3.6 ms in Chrome, from the client's module being ready, instantiation included. Reading the payload into the app's types is about 0.6 ms of that; the rest is claiming every row. The comments' content, 6.6 ms, comes after, in idle time.
+- **Bytes:** the user page sends 0.6 KB, against Solid's 47.1 KB. That page shows four fields; Solid's query returns the API's whole record, 15,000 submitted-item ids included, and seroval sends all of it. The story page sends 205.3 KB against Solid's 238.2 KB (0.86×), 868.5 KB raw against 1,469.4 KB; the comments' text is in it once, in the markup.
 
 ### Against seroval, side by side
 
@@ -185,6 +213,7 @@ Deserializing in headless Chrome, a fresh page each time (medians of 15). Serova
 - **Seroval sends code, and Transfusion sends data.** Seroval's script is compiled on every page. Transfusion's reader is the app's own code: on a first visit, the browser compiles it on its first call, at its baseline tier. That is most of the time on the small pages: 1.7 ms of the feed's 2.1 ms. On a return visit, the browser has the reader's code cached compiled.
 - **The browser's HTML tokenizer takes most of the story's time,** going through the 600 KB script: about 7 ms of Transfusion's 9 ms. The read itself is 1.8 ms: 0.6 ms to put the text into Wasm memory, 1.2 ms in Wasm. Seroval's 20 ms includes the same tokenizing of its 609 KB script. Its `\x3C` escapes are not what makes the difference: escaping Transfusion's 2,951 `<` the same way changes nothing measurable.
 - **In Node** (one core, a full collection before each batch), deserializing the story takes 21.5 ms against 1.27 ms (0.06×), the feed 142 µs against 29 µs, the user 19.5 µs against 1.6 µs.
+- **As the story's page sends it,** its payload leaves the comments' content out ([above](#what-the-markup-already-holds)). That is not the same data as seroval's, so it is not in the tables. It is 128.9 KB, 21.6 KB with brotli. It is written in 334 µs, and Chrome reads it in 2.0 ms on a return visit and 2.6 ms on a first.
 
 `bench/hackernews/browser.mjs` checks the result is live. After hydration, Wasm holds every story and comment row. Going back to a page uses its own payload without fetching. Rows are released when their view goes, and a hover preload is the fetch its click then uses.
 
@@ -219,19 +248,20 @@ h.raw("</body></html>")
 
 ### What it costs, measured
 
-On Solid's hackernews example, with both servers taking 100 ms to get a page's data (`node browser.mjs --latency 100`, warm loads, medians of 10). The story page has 1,406 comments:
+On Solid's hackernews example, with both servers taking 100 ms to get a page's data (`node browser.mjs --latency 100`, and `--swap` for out of order; warm loads, medians of 20). The story page has 1,406 comments:
 
 | Story page | Solid | Plasma, in place | Plasma, out of order |
 |---|---|---|---|
-| First contentful paint (the fallback) | 40 ms | 36 ms | 36 ms |
-| Largest contentful paint (the view) | 344 ms | **144 ms** | 324 ms |
-| Hydrated | 392 ms | 319 ms | 165 ms |
-| Sent, brotli | 291.8 KB | 256.3 KB | 256.9 KB |
+| First contentful paint (the fallback) | 32 ms | 36 ms | 36 ms |
+| Largest contentful paint (the view) | 328 ms | **144 ms** | 296 ms |
+| Hydrated | 374 ms | 236 ms | **145 ms** |
+| Sent, brotli | 291.8 KB | 205.7 KB | 205.7 KB |
 
-- **In place**, the view paints 2.4× sooner than Solid's. Out of order, Plasma hydrates sooner but paints when Solid does: the browser lays the view out only after the script that swapped it in, hydration included. Either way the page is done at about 320 ms. In place, its content shows 180 ms sooner.
-- **Cold** (new profile): the story's view paints at 184 ms against Solid's 396 ms, and hydrates at 382 ms against 457 ms.
+- **In place**, the view paints 2.3× sooner than Solid's, and the page hydrates at 236 ms against 374 ms.
+- **Out of order**, Plasma hydrates sooner still, at 145 ms, but the view paints at 296 ms, near Solid's. The browser lays the view out only after the script that swapped it in, hydration included.
+- **Cold** (new profile, `--cold 5`): the story's view paints at 172 ms against Solid's 396 ms, and hydrates at 332 ms against 452 ms.
 - **The smaller pages** paint and hydrate within a few ms of their data: feed 120 ms against 128 ms (largest paint), user 120 against 124.
-- **Bytes:** streaming makes Solid's story page 54 KB larger than its unstreamed one (238.2 KB). Plasma's is about the same size either way (255.7 KB unstreamed). The sizes are from after Transfusion's `\uXXXX` escapes; the times were measured just before them.
+- **Bytes:** streaming makes Solid's story page 54 KB larger than its unstreamed one (238.2 KB). Plasma's is the same size within 0.4 KB either way (205.3 KB unstreamed).
 
 ## Check and test
 

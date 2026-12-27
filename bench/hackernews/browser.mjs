@@ -97,6 +97,12 @@ async function open(extra = "") {
 // surely comes before it does.
 const HOLD = `(() => { let m; Object.defineProperty(window, "__plasmaModule", { configurable: true, get: () => m,
   set(v) { m = v.then((x) => new Promise((ok) => setTimeout(() => ok(x), 800))); } }); })();`;
+// For a check: the page is never idle, so a story's comments' content goes
+// to Wasm only when the first navigation comes.
+const BUSY = "self.requestIdleCallback = () => 0;";
+// Plasma's story: its comments' content, which its payload leaves out,
+// went to Wasm and filled its cache entry (client.js's hn_held, 1).
+const heldGiven = "new Promise((ok) => { const t = setInterval(() => { if (window.__hydrated?.held !== undefined) { clearInterval(t); ok(__hydrated.held); } }, 10); setTimeout(() => ok('never'), 3000); })";
 async function load(b, origin, path) {
   await b.send("Page.navigate", { url: origin + path });
   for (let i = 0; i < 800; i++) {
@@ -181,6 +187,23 @@ try {
       const [all, claimed] = await b.evaluate(held(sel));
       if (!all || claimed !== all) problems.push(`${p}: ${claimed} of ${all} ${sel} held by Wasm`);
     }
+    const given = await b.evaluate(heldGiven);
+    if (given !== 1) problems.push(`the story: its comments' content given to Wasm: ${given}, want 1 (filled)`);
+    // Navigated away before the page is idle: the content goes first.
+    {
+      const busy = await open(BUSY);
+      await load(busy, check[0], "/stories/30186326");
+      const before = await busy.evaluate("window.__hydrated.held");
+      await busy.evaluate(`__nav("/users/lxm", ".user-view", true)`);
+      const after = await busy.evaluate("window.__hydrated.held");
+      await busy.evaluate(`history.back(), new Promise((ok) => setTimeout(ok, 500))`);
+      const [, v] = await busy.evaluate(dom);
+      const fetched = await busy.evaluate(apiFetches);
+      if (before !== undefined || after !== 1) problems.push(`never idle: the content given ${before ?? "not"} before the navigation and ${after ?? "not"} at it, want not and 1`);
+      if (v !== parsed["/stories/30186326"][1]) problems.push("never idle: back to the story, the view differs from the server's");
+      if (fetched.join() !== "/api/user/lxm") problems.push(`never idle: fetched ${JSON.stringify(fetched)}, want only the user's`);
+      await busy.close();
+    }
     // Back to the story within the cache's keeping: no fetch, the
     // payload's data shows it. The rows that left are let go.
     await b.evaluate(`__nav("/users/lxm", ".user-view", true)`);
@@ -223,6 +246,10 @@ try {
           for (const sel of p === "/" ? ["li.news-item"] : p === "/users/lxm" ? [] : ["li.comment", "ul.comment-children"]) {
             const [all, claimed] = await browser.evaluate(held(sel));
             if (!all || claimed !== all) problems.push(`${p} (${at} ms): ${claimed} of ${all} ${sel} held by Wasm`);
+          }
+          if (p.startsWith("/stories/")) {
+            const given = await browser.evaluate(heldGiven);
+            if (given !== 1) problems.push(`${p} (${at} ms): its comments' content given to Wasm: ${given}, want 1`);
           }
         }
       }

@@ -182,7 +182,7 @@ priv fn data(mut h: plasma.web.Html, s: Server, r: hn.Route) {
         .Story { id } => {
             if story_found(s, id) {
                 h.transfusion_begin(hn.api(r))
-                hn.write_story(mut h, s.story)
+                hn.write_story_held(mut h, s.story)
                 h.transfusion_end()
             }
         }
