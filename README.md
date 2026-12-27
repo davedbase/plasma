@@ -8,8 +8,9 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 
 | Folder | Contents |
 |---|---|
-| `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal. Same semantics as `@solidjs/signals` |
-| `bench/` | The P0 reactivity workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
+| `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal, and async memos with the transactions that hold a flush until its async lands. Same semantics as `@solidjs/signals` |
+| `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
+| `bench/oracle/` | A differential test of the async layer: random programs run on Solid and on Plasma, effect logs compared line by line |
 
 ## How it differs from Solid's API
 
@@ -36,11 +37,27 @@ impl plasma.App<i64, State> for Calc {
 
 Each runtime has one value type (`V`, often an enum) and the app's own state (`S`), which effects' apply halves and cleanups may change.
 
+An async memo has no promise to return either. Its run asks, keeps the ticket, and the app answers it later. Until then the memo is pending, and a flush that made it pending is held until the answer lands, as in Solid:
+
+```blood
+.Data(page) => {
+    let v = rt.get(page)
+    rt.state.ticket = rt.ask()   // later: rt.answer(ticket, value); rt.flush()
+    v
+}
+```
+
+`rt.async_memo(kind)` makes one. `rt.ready()` says whether the run has read only ready values so far; a run that read a pending one asks nothing, just as Solid's stops at that read.
+
 ## Check and test
 
 ```sh
 blood check
 blood test --engine vm --timeout 600   # without Clang; native needs Clang 16+
+
+# The async oracle: build the interpreter, then compare 2000 random programs.
+blood build oracle.main --release -o /tmp/oracle
+cd bench/oracle && node diff.mjs /tmp/oracle 2000   # ORACLE_CACHE=<dir> keeps Solid's logs
 ```
 
 ## Benchmarks
