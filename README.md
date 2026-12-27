@@ -12,7 +12,7 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 | `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
 | `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`), `Swap` (`<Show>`, `<Switch>`, `<Dynamic>`), spreads, portals, events with fields, Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
-| `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration; `bench/web/features`: forms, spreads, Dynamic and portals checked against Solid's (see its README) |
+| `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration; `bench/web/features`: forms, spreads, Dynamic and portals checked against Solid's; `bench/web/todomvc`: TodoMVC on both, checked and timed (see its README) |
 | `bench/hackernews/` | Stage 3: Solid's hackernews example against the same app on Plasma (server, hydration, client navigation; see its README) |
 | `bench/transfusion/` | Transfusion against seroval on the hackernews data: serializing in Node, deserializing in headless Chrome (see [Against seroval](#against-seroval-side-by-side)) |
 | `bench/oracle/` | A differential test of the async layer: random programs run on Solid and on Plasma, effect logs compared line by line |
@@ -89,8 +89,20 @@ Solid's web runtime does more than templates, lists and clicks. The host has the
 | `<Show>`, `<Switch>`, `<Dynamic component={...}>` | `plasma.web.Swap`: one thing at a time, built for a key under its own owner, disposed when the key changes; `dom.element(tag, ns)` for a tag name |
 | `<Portal mount={...}>` | `dom.portal(mount, host)`: its content goes between two markers in the mount, and its delegated events go on to `host`, as Solid's go on from the portal's place in the tree |
 
+- **Events during a frame:** removing a focused element fires `focusout`, and a `focus()` call fires `focusin`. An event like this, fired while a frame is being applied, has its fields taken at once, and its handler runs in a microtask after the call into Wasm returns. Wasm is never re-entered.
 - **Hydrating:** writes are dropped, and handlers and calls are kept. An element made by tag claims the server's next node, as Solid's `<Dynamic>` does. A portal's content is made with claiming paused (`dom.pause_claim()`), since Solid renders portals on the client only.
 - **Spreads** follow Solid's `assign`. When no style prop is left, the `style` attribute goes whole; when no class prop is left, so does `class`.
+
+### TodoMVC
+
+`bench/web/todomvc` is TodoMVC on Solid 2.0.4 and on Plasma. Both follow the TodoMVC spec, use `todomvc-app-css` and route by the hash. `lab.mjs --check` drives both with real input through the spec's interactions, and they are the same after each of its 20 steps. Timed, Speedometer's three steps on 100 items count script, render, style and layout (medians of 20, a fresh browser each):
+
+| | Solid | Plasma | Plasma/Solid |
+|---|---|---|---|
+| cold (the first round on a page, as Speedometer runs it): add, complete, delete | 44.0 ms | 26.0 ms | 0.59× |
+| warm (rounds 2 to 4) | 20.5 ms | 9.9 ms | 0.48× |
+
+Per step, warm, against Solid's time: add 0.69×, complete 0.58×, delete 0.20×.
 
 ## Transfusion
 

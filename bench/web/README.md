@@ -65,3 +65,43 @@ node check.mjs           # --show prints Solid's state after each step
 - the input's value and the checkbox's checked;
 - the location's hash.
 
+## TodoMVC (`todomvc/`)
+
+TodoMVC to [its spec](https://github.com/tastejs/todomvc/blob/master/app-spec.md) and markup (`todomvc-app-css`), on Solid 2.0.4 (`todomvc/solid/src/main.jsx`) and on Plasma (`todomvc/plasma/app.blood`):
+
+- **Solid's** is written as a Solid 2 app is: a store of todos, a keyed `<For>` over the filtered ones, `<Show>` for the main section, footer, clear button and edit input, and a class object per row.
+- **Plasma's** has a signal per todo field, a version signal for the list, a memo of how many are left, `Swap` for the `<Show>`s and `List` for the `<For>`.
+- **Rendering:** both render once per task. A handler's writes wait for a flush queued as a microtask: Solid 2 does this itself; Plasma's `main.js` queues `app_flush`.
+
+```sh
+cd bench/web/todomvc
+node solid/build.mjs     # PLAIN=1 for an unminified build, to read errors by
+blood build bench.todomvc.root --emit cdylib --target wasm32-unknown-unknown --lto full -o ../../out/todomvc.wasm
+node lab.mjs --check     # --show prints each step's state
+node lab.mjs             # --samples 20 --rounds 4 --items 100 --settle 1500
+```
+
+**`--check`** goes through the spec's interactions with CDP's mouse, typed text and keys: add (and an empty Enter), complete, the three filters, toggle all, edit by double click (Enter, Escape, emptied, focus out), clear completed, and destroy on hover. After each step it compares:
+- the DOM, in a canonical form;
+- which element has focus;
+- the location's hash;
+- the new todo's and the edit input's values;
+- every checkbox's `checked`;
+- any page error.
+
+**Timed** runs Speedometer's three TodoMVC steps on one page, as Speedometer dispatches them: add N (each with its value set, then `input` and `keydown` Enter), complete each, delete each. Each step is timed from its start until the app has rendered (both render in a microtask) and the browser has done style and layout (forced). It leaves out:
+- **the wait for the next vsync,** 0 to 17 ms, which Speedometer's async measure holds;
+- **a tracer's cost,** which the DOM lab's measure would add, and not equally to both apps;
+- **paint,** which is the browser's, the same for the same DOM.
+
+The first round on a fresh page is cold, as in Speedometer; rounds 2 on are warm.
+
+On 2026-12-27, with medians of 20:
+
+| step | Solid cold | Plasma cold | | Solid warm | Plasma warm | |
+|---|---|---|---|---|---|---|
+| add 100 | 21.7 ms | 17.3 ms | 0.80× | 6.7 ms | 4.6 ms | 0.69× |
+| complete 100 | 11.9 ms | 6.5 ms | 0.55× | 6.5 ms | 3.8 ms | 0.58× |
+| delete 100 | 10.5 ms | 2.4 ms | 0.23× | 7.0 ms | 1.4 ms | 0.20× |
+| all three | 44.0 ms | 26.0 ms | 0.59× | 20.5 ms | 9.9 ms | 0.48× |
+

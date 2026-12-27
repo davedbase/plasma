@@ -10,6 +10,7 @@
   },
   "devDependencies": {
     "@solidjs/compiler": "2.0.3",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "todomvc-app-css": "2.4.3"
   }
 }

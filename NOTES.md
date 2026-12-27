@@ -182,6 +182,30 @@ What Solid's web runtime has beyond templates, lists and clicks, checked against
   - The DOM lab after the dispatch and insert changes, with A/A copies (3×10 runs): 0.90× Solid's time (Plasma's copy 0.90×, Solid's 1.01×), against 0.88× before. A first run without the copies showed "update every 10th" at 1.10×; with them it is 0.96× (its copy 0.99×), so that was noise.
 - Not built: a select's `value` picking among several options (`multiple`); namespaced attributes (`xlink:`); `<Portal useShadow>`. A node moved out of a portal into the main tree keeps its `$$host`.
 
+### TodoMVC (`bench/web/todomvc`)
+
+- **The app on both.** Solid's is written as a Solid 2 app is: a store, `<For>`, `<Show>`, a class object per row. Plasma's has a signal per todo field and a version signal for the list. Both render once per task, Solid 2 by itself, Plasma by `main.js` queueing `app_flush` as a microtask.
+  - Each row writes only what changed of its `completed` and `editing` (and the checkbox's `checked`), as Solid's class object does. A new row writes none of them, since its template's state is already right.
+- **The first check failed in Plasma: a trap, re-entering Wasm.** Saving an edit removes the edit input. Chrome fires `focusout` on the focused element as it goes, synchronously, inside the frame apply. The handler then called into the app while `app_flush` still held it.
+  - Solid runs that handler at the same point; its `save` returns, as the todo is no longer being edited.
+  - The host now takes such an event's fields at once and runs its handler in a microtask, after the call into Wasm returns, so Wasm is never re-entered (see `plasma-web.js`'s header). The check then passes all 20 steps.
+  - A mutation check: with a row's `checked` never set, 5 steps differ.
+- **Choosing the measure.**
+  - **Speedometer's own async measure** waits for the next frame, so each step holds 0 to 17 ms of waiting for the vsync. With 4 samples, Plasma's add came out at 1.49×, which was noise.
+  - **A trace,** as the DOM lab reads js-framework-benchmark's measure, slows the handlers, and not equally: Solid's complete step went from 8 to 30 ms of script, Plasma's from 3 to 12.
+  - **The lab's measure:** from the step's start until the microtasks have run (both apps render there) and style and layout are forced. Paint is left out; for the same DOM it is the browser's.
+- **Noise.** For a while after the page loads, a fresh browser runs one or another step up to 3× slower, in either app and even in pure script. The lab waits 1.5 s first. With that, Plasma's first add still varies: its handlers took 2.9 to 11.9 ms.
+  - This is the first call of each Wasm function: V8 compiles each lazily and starts on baseline code. With eager optimized compilation (`--no-wasm-lazy-compilation --no-wasm-dynamic-tiering`, a diagnostic only), the first add was a steady 1.9 ms of handlers.
+  - The lab reports the first round (cold, as Speedometer runs it) apart from rounds 2 to 4 (warm).
+- **Measured** (100 items, medians of 20, a fresh browser each): all three steps take 0.59× Solid's time cold (26.0 against 44.0 ms) and 0.48× warm (9.9 against 20.5 ms).
+  - Warm, per step: add 0.69×, complete 0.58×, delete 0.20×.
+  - Delete: Solid's handlers find and splice each todo through the store's proxy, 6.2 ms for 100.
+  - Add: style and layout take most of the step in both apps (about 2.5 ms of the 4.6 in Plasma, profiled). Plasma's own share is about 0.5 ms applying frames and 1 ms in Wasm.
+- **Size.** `todomvc.wasm` is 113.6 KB (42.5 KB gzipped), against 67.8 KB (26.3 KB) for Solid's bundle.
+  - In its code section (111 KB, 187 functions), the largest are the core's `recompute` (8.2 KB) and `apply_effect` (6.9 KB), `List.update` (6.7 KB) and the app's `app_event` (6.1 KB).
+  - UTF-8 validation of the text JS sends (`from_utf8_lossy`, `validate_utf8_slow`) takes 6.4 KB, though TextEncoder's output is always valid.
+  - Client Wasm size is its own piece of work, across all the apps.
+
 ## Design notes
 
 - Blood stores only capture-free functions and has no trait objects, so computations are app values (an enum) run through `plasma.App<V, S>` (`run`, `apply`, `clean`). One value type `V` per runtime; the app's state `S` is where effects and cleanups write.

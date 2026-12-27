@@ -8,7 +8,11 @@
 //
 // Wasm calls `web_apply` at the end of each call into it, with its op words
 // and the text they name; nothing here calls back into Wasm while a frame
-// is applied.
+// is applied. The browser can fire an event while a frame is being
+// applied: removing the focused element fires `focusout`, and a `focus()`
+// call fires `focusin`. Such an event has its fields taken at once, but its
+// handler runs in a microtask, once the call into Wasm has returned. Its
+// flags then come too late to matter, since the event is over.
 //
 // A handler's call gets its number, its data number, the fields its event
 // asked for (`Dom.event_with`: one string, each field followed by a NUL;
@@ -40,7 +44,22 @@ export function createHost(root) {
   const templates = []; // [element, hole paths]
   const events = []; // event number (and a delegated one's name) -> [key, data key, fields, name, direct]
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-  let exports, onEvent;
+  let exports, handle;
+  // Events that came while a frame was applied, run once the call into
+  // Wasm has returned.
+  let applying = false;
+  let late = [];
+  const runLate = () => {
+    const now = late;
+    late = [];
+    for (let k = 0; k < now.length; k += 4) handle(now[k], now[k + 1], now[k + 2], now[k + 3]);
+  };
+  function onEvent(h, data, fields, e) {
+    if (!applying) return handle(h, data, fields, e);
+    if (late.length === 0) queueMicrotask(runLate);
+    late.push(h, data, fields, e);
+    return 0;
+  }
 
   // Delegated: walk from the target to the mount root, as Solid does; from
   // a portal's content, on from the portal's place in the tree (`$$host`).
@@ -60,6 +79,15 @@ export function createHost(root) {
   }
 
   function apply(opsAt, opsLen, textAt, textLen) {
+    applying = true;
+    try {
+      applyFrame(opsAt, opsLen, textAt, textLen);
+    } finally {
+      applying = false;
+    }
+  }
+
+  function applyFrame(opsAt, opsLen, textAt, textLen) {
     const buffer = exports.memory.buffer;
     const ops = new Uint32Array(buffer, opsAt >>> 0, opsLen >>> 0);
     const bytes = new Uint8Array(buffer, textAt >>> 0, textLen >>> 0);
@@ -294,9 +322,9 @@ export function createHost(root) {
 
   return {
     imports: { env: { web_apply: apply } },
-    attach(x, handle) {
+    attach(x, h) {
       exports = x;
-      onEvent = handle;
+      handle = h;
       x.__wasm_call_ctors?.();
     },
     nodes,
