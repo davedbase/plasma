@@ -5,7 +5,8 @@ namespace bench.hydrate
 // selected row (`row.id === props.selected ? "danger" : undefined`), as
 // Solid's hydrating client builds it. `app_hydrate` claims the server's
 // page (bench/web/ssr/plasma/page.blood writes it, without hydration
-// keys); `app_select` changes the selected row afterwards.
+// keys); `app_select` changes the selected row afterwards. Both sides'
+// markup is bench/web/probe/probe.tpl's.
 
 @derive(Eq, Default)
 pub enum Val {
@@ -66,14 +67,13 @@ priv fn update_rows(mut rt: plasma.Runtime<Kind, Val, State>) {
     rt.state.ids = move keys
 }
 
-/// The template's slots: the row, the id's text, the label's text.
 priv fn build_row(mut rt: plasma.Runtime<Kind, Val, State>, id: u64, index: u64) -> u32 {
-    let tr = rt.state.dom.stamp(rt.state.row)
-    rt.state.dom.set_text_u64(tr + 1, id)
+    let r = bench.probe.Row.stamp(mut rt.state.dom, rt.state.row)
+    rt.state.dom.set_text_u64(r.id, id)
     let label = rt.state.labels[index].clone()
-    rt.state.dom.set_text(tr + 2, label)
-    rt.render_effect(Kind.Selected { id, slot: tr })
-    tr
+    rt.state.dom.set_text(r.label, label)
+    rt.render_effect(Kind.Selected { id, slot: r.selected })
+    r.root
 }
 
 priv const A: [str; 10] = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint"]
@@ -97,18 +97,12 @@ pub fn app_hydrate(count: u32, selected: u32) -> u64 {
         rt.state.labels.push("${A[i % 10]} ${C[(i * 7) % 10]} ${N[(i * 3) % 10]}")
     }
     rt.state.selected = rt.signal(.Num(selected.to_u64()))
-    let page = rt.state.dom.template(
-        "<div class=\"container\"><h1>SSR probe &amp; table</h1><table class=\"table table-hover table-striped test-data\"><tbody></tbody></table></div>",
-        [[1, 0]],
-    )
-    rt.state.row = rt.state.dom.template(
-        "<tr><td class=\"col-md-1\"> </td><td class=\"col-md-4\"><a> </a></td><td class=\"col-md-1\"><a><span class=\"glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></a></td><td class=\"col-md-6\"></td></tr>",
-        [[0, 0], [1, 0, 0]],
-    )
+    let page = bench.probe.Page.template(mut rt.state.dom)
+    rt.state.row = bench.probe.Row.template(mut rt.state.dom)
     rt.state.dom.hydrate(plasma.web.ROOT)
-    let root = rt.state.dom.stamp(page)
-    rt.state.tbody = root + 1
-    rt.state.dom.insert(plasma.web.ROOT, plasma.web.NONE, [root])
+    let p = bench.probe.Page.stamp(mut rt.state.dom, page)
+    rt.state.tbody = p.rows
+    rt.state.dom.insert(plasma.web.ROOT, plasma.web.NONE, [p.root])
     rt.state.list = plasma.web.List.new(mut rt)
     rt.render_effect(Kind.Rows)
     rt.state.dom.hydrated()

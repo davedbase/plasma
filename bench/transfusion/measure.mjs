@@ -14,9 +14,10 @@
 // objects). Seroval runs as Solid's server runs it: `crossSerializeStream`
 // with Solid's plugins, disabled features and a scope id, and its output
 // keyed into `_$HY.r` as the page's script does. Transfusion runs as
-// Plasma's does: `hn.write_*` in Wasm on the server; on the client, the
-// payload's script text put in Wasm memory by plasma-web.js's `withParts`,
-// then `Transfusion.read`, `take` and `hn.take_*`.
+// Plasma's does: the generated writers (`hn.Story.write_json`, ...) in Wasm
+// on the server; on the client, the payload's script text put in Wasm
+// memory by plasma-web.js's `withParts`, then `Transfusion.read`, `take`
+// and the generated readers (`hn.Story.take_json`, ...).
 //
 // Reports, per page and side, the median µs per call over batches of about
 // 50 ms, each after a full collection: serialize (server), deserialize

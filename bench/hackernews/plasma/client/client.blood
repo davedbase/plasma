@@ -97,7 +97,7 @@ pub struct State {
     /// The key a streamed page's view waits for ("": none).
     streaming: str
     /// The entry whose story's comments' content is still only in the
-    /// markup (`hn.write_story_held` left it out of the payload; `hn_held`
+    /// markup (`hn.Story.write_json_held` left it out of the payload; `hn_held`
     /// takes it from there): its generation, 0 if none.
     held: u64 = 0
     pending_route: hn.Route
@@ -235,11 +235,11 @@ priv fn shape_of(key: str) -> u32 {
 /// no stories, or nothing (as the server shows a route without data).
 priv fn data_from(shape: u32, move j: plasma.web.Json) -> Data {
     if shape == 1 {
-        match hn.take_story(move j) { .Some(s) => .Story(s), .None => .Missing }
+        match hn.Story.take_json(move j) { .Some(s) => .Story(s), .None => .Missing }
     } else if shape == 2 {
-        match hn.take_user(move j) { .Some(u) => .User(u), .None => .Missing }
+        match hn.User.take_json(move j) { .Some(u) => .User(u), .None => .Missing }
     } else {
-        .Stories(hn.take_stories(move j) ?? [])
+        .Stories(hn.Story.take_json_list(move j) ?? [])
     }
 }
 

@@ -4,7 +4,7 @@ Package {
     name: "bench-ssr"
     src: "."
     entry: "bench.ssr.root"
-    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../../web" } }]
+    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../../web" } }, Dep { name: "bench-probe", source: .Path { path: "../../probe" } }]
     caps: []
     test_caps: []
     ffi: Ffi { symbols: ["ssr_*"] }

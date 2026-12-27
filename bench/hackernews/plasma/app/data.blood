@@ -1,7 +1,9 @@
 namespace hn
 
 // The HN API's shapes (node-hnapi, as the example's ~/types.ts has them),
-// decoded from the fixtures.
+// decoded from the fixtures. Their readers and writers for the page's
+// hydration data are generated into data_json.blood:
+// json: generate
 
 @derive(std.Json, Eq, Show)
 pub struct Story {
@@ -27,6 +29,9 @@ pub struct Comment {
     pub user: Option<str> = .None
     pub time: u64 = 0
     pub time_ago: str = ""
+    /// The story page's markup holds it: `Story.write_json_held` leaves it
+    /// out, and the client takes it from there (`hn.fill_held`).
+    // json: held
     pub content: str = ""
     pub comments: Vec<Comment> = []
 }

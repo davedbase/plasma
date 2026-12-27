@@ -1,0 +1,194 @@
+namespace bench.templates
+
+// Each case writes cases.tpl's templates as the server would (`T.write`,
+// into #a as HTML), claims that markup as a hydrating client would
+// (`T.stamp` while hydrating, `claim_from` and `claim_after` for the
+// children), and stamps the same templates fresh into #b with the same
+// values written through their slots. check.mjs compares #a and #b, then
+// has `app_update` write new values and add a child to each children hole,
+// through both sets of slots, and compares them again: a slot a claim got
+// wrong shows there.
+
+/// One side's slots.
+@derive(Copy)
+pub struct Side {
+    texts: Texts
+    attrs: Attrs
+    lists: Lists
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    a: u32
+    b: u32
+    texts_t: plasma.web.Tpl
+    attrs_t: plasma.web.Tpl
+    lists_t: plasma.web.Tpl
+    item_t: plasma.web.Tpl
+    tag_t: plasma.web.Tpl
+    claimed: Side
+    fresh: Side
+}
+
+// ----- the cases' values ------------------------------------------------------------
+
+priv const WORDS: [str; 6] = ["ann", "", "<b>&amp;\"", "x", "", "long text with spaces"]
+
+priv fn word(c: u64, k: u64) -> str { WORDS[(c + k) % 6] }
+
+priv fn tip(c: u64) -> Option<str> { if c % 2 == 0 { .Some(word(c, 2)) } else { .None } }
+
+/// How many children each hole has: 0 to 2.
+priv fn count(c: u64, k: u64) -> u64 { (c + k) % 3 }
+
+// ----- the server's markup ------------------------------------------------------------
+
+priv fn write_all(mut h: plasma.web.Html, c: u64) {
+    Texts.write(mut h, word(c, 0), word(c, 1), word(c, 2), word(c, 3), c * 7, 3 - c.to_i64(), word(c, 4))
+    Attrs.write(mut h, tip(c), word(c, 1), c % 3 == 0, word(c, 3), word(c, 5))
+    Lists.write(mut h)
+    for k in 0..count(c, 0) { Item.write(mut h, word(c, k)) }
+    Lists.write_after_items(mut h)
+    for k in 0..count(c, 1) { Tag.write(mut h, word(c, k + 1)) }
+    Lists.write_after_middle(mut h, word(c, 1), word(c, 4))
+    for k in 0..count(c, 2) { Tag.write(mut h, word(c, k + 2)) }
+    Lists.write_after_tail(mut h)
+}
+
+// ----- the client ---------------------------------------------------------------------
+
+/// The case's values through the slots (dropped while hydrating, as a
+/// hydrating client's first writes are).
+priv fn set_all(mut s: State, side: Side, c: u64) {
+    let d = std.mem.replace(mut s.dom, plasma.web.Dom.new())
+    let t = side.texts
+    d.set_text(t.alone, word(c, 0))
+    d.set_text(t.name, word(c, 1))
+    d.set_text(t.first, word(c, 2))
+    d.set_text(t.last, word(c, 3))
+    d.set_text_u64(t.n, c * 7)
+    d.set_text(t.m, "${3 - c.to_i64()}")
+    d.set_text(t.tail, word(c, 4))
+    let a = side.attrs
+    match tip(c) {
+        .Some(v) => d.set_attr(a.tip, "title", v),
+        .None => d.remove_attr(a.tip, "title"),
+    }
+    d.set_attr(a.name, "name", word(c, 1))
+    if c % 3 == 0 { d.set_attr(a.off, "disabled", "") } else { d.remove_attr(a.off, "disabled") }
+    d.set_attr(a.href, "href", word(c, 3))
+    d.set_text(a.label, word(c, 5))
+    d.set_text(side.lists.note, word(c, 1))
+    d.set_text(side.lists.heading, word(c, 4))
+    s.dom = move d
+}
+
+/// The children of each hole, made (or claimed) and put in.
+priv fn children(mut s: State, side: Side, c: u64) {
+    let l = side.lists
+    s.dom.claim_from(l.items)
+    let items: Vec<u32> = []
+    for k in 0..count(c, 0) {
+        let r = Item.stamp(mut s.dom, s.item_t)
+        s.dom.set_text(r.text, word(c, k))
+        items.push(r.root)
+    }
+    s.dom.insert(l.items, plasma.web.NONE, items)
+    s.dom.claim_after(l.middle_parent, l.middle_start)
+    let middle: Vec<u32> = []
+    for k in 0..count(c, 1) {
+        let r = Tag.stamp(mut s.dom, s.tag_t)
+        s.dom.set_text(r.text, word(c, k + 1))
+        middle.push(r.root)
+    }
+    s.dom.insert(l.middle_parent, l.middle, middle)
+    s.dom.claim_after(l.tail_parent, l.tail_start)
+    let tail: Vec<u32> = []
+    for k in 0..count(c, 2) {
+        let r = Tag.stamp(mut s.dom, s.tag_t)
+        s.dom.set_text(r.text, word(c, k + 2))
+        tail.push(r.root)
+    }
+    s.dom.insert(l.tail_parent, l.tail, tail)
+}
+
+/// The three templates, stamped (or claimed) into `into`.
+priv fn build(mut s: State, into: u32, c: u64) -> Side {
+    s.dom.claim_from(into)
+    let side = Side {
+        texts: Texts.stamp(mut s.dom, s.texts_t),
+        attrs: Attrs.stamp(mut s.dom, s.attrs_t),
+        lists: Lists.stamp(mut s.dom, s.lists_t),
+    }
+    s.dom.insert(into, plasma.web.NONE, [side.texts.root, side.attrs.root, side.lists.root])
+    set_all(mut s, side, c)
+    children(mut s, side, c)
+    side
+}
+
+pub struct App {
+    s: State
+}
+
+@export("app_start")
+pub fn app_start() -> u64 {
+    let d = plasma.web.Dom.new()
+    let s = State {
+        texts_t: Texts.template(mut d), attrs_t: Attrs.template(mut d), lists_t: Lists.template(mut d),
+        item_t: Item.template(mut d), tag_t: Tag.template(mut d),
+        a: 0, b: 0, dom: plasma.web.Dom.new(), claimed: Side { texts: std.Default.default<Texts>(), attrs: std.Default.default<Attrs>(), lists: std.Default.default<Lists>() },
+        fresh: Side { texts: std.Default.default<Texts>(), attrs: std.Default.default<Attrs>(), lists: std.Default.default<Lists>() },
+    }
+    s.a = d.find("#a")
+    s.b = d.find("#b")
+    s.dom = move d
+    provide { plasma.web.WebHost } { plasma.web.flush(mut s.dom) }
+    std.hot.box_new<App>(App { s })
+}
+
+/// Case `c`: #a written as the server writes it and claimed, #b stamped.
+@export("app_case")
+pub fn app_case(handle: u64, c: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let s = std.mem.replace(mut app.s.dom, plasma.web.Dom.new())
+    let at = s.text_len()
+    let h = s.html_begin()
+    write_all(mut h, c.to_u64())
+    s.html_end(app.s.a, at, move h)
+    s.clear(app.s.b)
+    app.s.dom = move s
+    let a = app.s.a
+    let b = app.s.b
+    app.s.dom.hydrate(a)
+    app.s.claimed = build(mut app.s, a, c.to_u64())
+    app.s.dom.hydrated()
+    app.s.fresh = build(mut app.s, b, c.to_u64())
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.s.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// New values, and one more child in each children hole, through both
+/// sides' slots.
+@export("app_update")
+pub fn app_update(handle: u64, c: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let next = c.to_u64() + 1
+    for k in 0..2u64 {
+        let side = if k == 0 { app.s.claimed } else { app.s.fresh }
+        set_all(mut app.s, side, next)
+        let l = side.lists
+        let i = Item.stamp(mut app.s.dom, app.s.item_t)
+        app.s.dom.set_text(i.text, "new")
+        app.s.dom.insert(l.items, plasma.web.NONE, [i.root])
+        let m = Tag.stamp(mut app.s.dom, app.s.tag_t)
+        app.s.dom.set_text(m.text, "")
+        app.s.dom.insert(l.middle_parent, l.middle, [m.root])
+        let t = Tag.stamp(mut app.s.dom, app.s.tag_t)
+        app.s.dom.set_text(t.text, "end")
+        app.s.dom.insert(l.tail_parent, l.tail, [t.root])
+    }
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.s.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+pub fn root() {}

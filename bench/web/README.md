@@ -15,7 +15,7 @@ blood build bench.ssr.root --emit cdylib --target wasm32-unknown-unknown --lto f
 node plasma.mjs ../../out/plasma_ssr.wasm
 ```
 
-`plasma.mjs` first checks that Plasma's page is Solid's, byte for byte. Plasma's page (`ssr/plasma/page.blood`) is written the way Solid's compiler writes its server template: static parts joined with escaped values. Plasma has no compiler, so it is written by hand. `us_to_bytes` is Solid's render plus encoding it to UTF-8, which is what a server sends; Plasma's page is UTF-8 bytes already.
+`plasma.mjs` first checks that Plasma's page is Solid's, byte for byte. Plasma's page (`ssr/plasma/page.blood`) is written the way Solid's compiler writes its server template: static parts joined with escaped values. Its markup comes from `probe/probe.tpl`, through Plasma's template compiler (`tools/tpl.mjs`), and the hydration page claims it with the same module's templates. `us_to_bytes` is Solid's render plus encoding it to UTF-8, which is what a server sends; Plasma's page is UTF-8 bytes already.
 
 ## DOM (`dom/`)
 
@@ -107,3 +107,13 @@ On 2026-12-27, with medians of 20:
 
 The cold add varies most from run to run: 0.73× to 0.86× of Solid's time.
 
+
+## Templates (`templates/`)
+
+The template compiler's check (`tools/tpl.mjs`; see the top README's "Templates"). `templates/plasma/cases.tpl` holds a template for each shape: text holes alone, between static text and side by side, numbers, value, optional and boolean attributes, refs, and children both as an element's only child and between siblings. Each of 12 cases writes the markup the generated server writers write into one element and claims it, and stamps the same templates fresh into another with the same values. The two DOMs, compared without comments, must be the same, and again after new values, and a new child in each children hole, go in through both sides' slots. The values include empty text and `None`.
+
+```sh
+node tools/tpl.mjs bench/web/templates/plasma/cases.tpl
+blood build bench.templates.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/templates.wasm
+node bench/web/templates/check.mjs
+```

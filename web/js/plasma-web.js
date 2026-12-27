@@ -14,6 +14,14 @@
 // handler runs in a microtask, once the call into Wasm has returned. Its
 // flags then come too late to matter, since the event is over.
 //
+// A claim (hydrating) finds a template's holes in the server's markup by
+// the template's paths. Two things in that markup are not in the template:
+// a text hole whose value was empty has no node, so one is made where the
+// template has it; and a children region (`<!--$-->` to `<!--/-->`, as
+// tools/tpl.mjs writes them) holds whatever the server wrote, so the walk
+// steps from its start to its end. A template without regions keeps the
+// plain walk.
+//
 // A handler's call gets its number, its data number, the fields its event
 // asked for (`Dom.event_with`: one string, each field followed by a NUL;
 // pass it to Wasm with `withStr`) and the event. What it answers is flags:
@@ -22,10 +30,54 @@
 const TEMPLATE = 1, STAMP = 2, TEXT = 3, CLASS = 4, ATTR = 5, DEL_ATTR = 6, INSERTS = 7, REMOVE = 8, CLEAR = 9;
 const HANDLER = 10, EVENT = 11, RELEASE = 12, CLAIM = 13, HTML = 14;
 const PROP = 15, PROP_FLAG = 16, TOGGLE = 17, STYLE = 18, DEL_STYLE = 19, CALL = 20, ELEMENT = 21, TEXT_NODE = 22;
-const PORTAL = 23, REMOVE_RANGE = 24, FIND = 25, CLAIM_NODE = 26;
+const PORTAL = 23, REMOVE_RANGE = 24, FIND = 25, CLAIM_NODE = 26, CLAIM_AT = 27;
 const FIELD_VALUE = 1, FIELD_CHECKED = 2, FIELD_KEY = 3;
 const PREVENT = 1, STOP = 2;
 const NS = [null, "http://www.w3.org/2000/svg", "http://www.w3.org/1998/Math/MathML"];
+
+// A claimed text hole the server's markup has no node for (its value was
+// empty): an empty one, made where the template has it, before `at` (the
+// node the walk found there, or null at the end of its parent).
+function makeText(root, path, at) {
+  let p = root;
+  if (at !== null) p = at.parentNode;
+  else {
+    for (let s = 0; s < path.length - 1; s++) {
+      p = p.firstChild;
+      for (let k = path[s]; k > 0; k--) p = p.nextSibling;
+    }
+  }
+  const t = document.createTextNode("");
+  p.insertBefore(t, at);
+  return t;
+}
+
+// A claim of a template with children regions (`<!--$-->` to `<!--/-->`):
+// each region is two nodes in the template, whatever the server wrote in
+// it, so the walk steps from its start to its end.
+function claimRegions(nodes, root, holes, texts, slot) {
+  for (let h = 0; h < holes.length; h++) {
+    const path = holes[h];
+    let n = root;
+    for (let s = 0; s < path.length; s++) {
+      n = n.firstChild;
+      for (let k = path[s]; k > 0; k--) n = n.nodeType === 8 && n.data === "$" ? regionEnd(n) : n.nextSibling;
+    }
+    if (texts[h] && (n === null || n.nodeType !== 3)) n = makeText(root, path, n);
+    nodes[++slot] = n;
+  }
+}
+
+// The `<!--/-->` that closes the region `start` (a `<!--$-->`) opens.
+function regionEnd(start) {
+  let depth = 0;
+  for (let n = start.nextSibling; n !== null; n = n.nextSibling) {
+    if (n.nodeType !== 8) continue;
+    if (n.data === "$") depth++;
+    else if (n.data === "/" && depth-- === 0) return n;
+  }
+  return null;
+}
 
 // The fields an event asked for, from the node that handles it.
 function fieldsOf(fields, e, node) {
@@ -112,16 +164,34 @@ export function createHost(root) {
             holes.push(Array.from(ops.subarray(i, i + len)));
             i += len;
           }
-          templates[id] = [t.content.firstChild, holes];
+          // Which holes are text: a claim makes one the server's markup has
+          // not (an empty value writes no text node).
+          const root = t.content.firstChild;
+          const texts = holes.map((path) => {
+            let n = root;
+            for (const k of path) {
+              n = n.firstChild;
+              for (let j = k; j > 0; j--) n = n.nextSibling;
+            }
+            return n.nodeType === 3;
+          });
+          // Whether it has a children region (`<!--$-->`): only then does
+          // a claim's walk look for one.
+          const regions = t.innerHTML.includes("<!--$-->");
+          templates[id] = [root, holes, texts, regions];
           break;
         }
         case STAMP:
         case CLAIM: {
-          const [el, holes] = templates[ops[i + 1]];
+          // Indexed, not destructured: a page's first frame runs mostly in
+          // the interpreter, where destructuring walks an iterator.
+          const tp = templates[ops[i + 1]];
+          const holes = tp[1];
           let slot = ops[i + 2];
           let clone;
-          if (ops[i] === STAMP) {
-            clone = el.cloneNode(true);
+          const claimed = ops[i] === CLAIM;
+          if (!claimed) {
+            clone = tp[0].cloneNode(true);
             i += 3;
           } else {
             // Hydrating: the claim parent's next child not yet claimed.
@@ -131,6 +201,11 @@ export function createHost(root) {
             i += 4;
           }
           nodes[slot] = clone;
+          const texts = tp[2];
+          if (claimed && tp[3]) {
+            claimRegions(nodes, clone, holes, texts, slot);
+            break;
+          }
           for (let h = 0; h < holes.length; h++) {
             const path = holes[h];
             let n = clone;
@@ -138,10 +213,17 @@ export function createHost(root) {
               n = n.firstChild;
               for (let k = path[s]; k > 0; k--) n = n.nextSibling;
             }
+            // Claimed: an empty text hole the server wrote no node for.
+            if (claimed && texts[h] && (n === null || n.nodeType !== 3)) n = makeText(clone, path, n);
             nodes[++slot] = n;
           }
           break;
         }
+        case CLAIM_AT:
+          // The parent's next claim is the node after `start`.
+          nodes[ops[i + 1]].$$next = nodes[ops[i + 2]].nextSibling;
+          i += 3;
+          break;
         case TEXT:
           nodes[ops[i + 1]].data = str(ops[i + 2], ops[i + 3]);
           i += 4;

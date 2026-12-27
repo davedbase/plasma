@@ -37,7 +37,7 @@ pub enum Kind {
     /// The <Dynamic> by component.
     Comp
     /// A component's text, over the count.
-    CompText { slot: u32, letter: str }
+    CompText { slot: u32 }
     /// The spread, over the bag.
     Bag
     /// The <Show> around the portal.
@@ -181,7 +181,7 @@ impl plasma.App<Val, State> for Kind {
                 let input = rt.state.input
                 let echo = rt.state.echo
                 rt.state.dom.set_prop(input, "value", s)
-                rt.state.dom.set_text(echo, "Hello, ${s}")
+                rt.state.dom.set_text(echo, s)
             }
             .Agree => {
                 let on = num(value) == 1
@@ -212,7 +212,7 @@ impl plasma.App<Val, State> for Kind {
                 rt.state.dom.set_text(t, "dynamic ${count}")
                 rt.state.dyn_props = move next
             }
-            .CompText { slot, letter } => rt.state.dom.set_text(slot, "${letter} x${num(value)}"),
+            .CompText { slot } => rt.state.dom.set_text(slot, "x${num(value)}"),
             .Bag => {
                 let next = bag_of(num(value))
                 let prev = std.mem.take(mut rt.state.bag_props)
@@ -220,7 +220,7 @@ impl plasma.App<Val, State> for Kind {
                 rt.state.dom.spread(div, prev, next)
                 rt.state.bag_props = move next
             }
-            .Inside { slot } => rt.state.dom.set_text(slot, "inside ${num(value)}"),
+            .Inside { slot } => rt.state.dom.set_text_u64(slot, num(value)),
             _ => {}
         }
     }
@@ -255,10 +255,11 @@ priv fn build_tag(mut rt: plasma.Runtime<Kind, Val, State>, tag: u64) -> Vec<u32
 /// The <Dynamic> by component: A or B.
 priv fn build_comp(mut rt: plasma.Runtime<Kind, Val, State>, c: u64) -> Vec<u32> {
     let t = if c == 0 { rt.state.a } else { rt.state.b }
-    let root = rt.state.dom.stamp(t)
-    rt.on_cleanup(Kind.Release { first: root, count: t.slots })
-    rt.render_effect(Kind.CompText { slot: root + 1, letter: if c == 0 { "A" } else { "B" } })
-    [root]
+    // CompA and CompB have the same slots.
+    let comp = if c == 0 { CompA.stamp(mut rt.state.dom, t) } else { CompA.at(CompB.stamp(mut rt.state.dom, t).root) }
+    rt.on_cleanup(Kind.Release { first: comp.root, count: t.slots })
+    rt.render_effect(Kind.CompText { slot: comp.label })
+    [comp.root]
 }
 
 /// The <Portal> in the <Show>: its content in #modal-root, its events on
@@ -267,12 +268,12 @@ priv fn build_portal(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec
     let mount = rt.state.modal_root
     let host = rt.state.portal_section
     let p = rt.state.dom.portal(mount, host)
-    let m = rt.state.dom.stamp(rt.state.modal)
+    let m = Modal.stamp(mut rt.state.dom, rt.state.modal)
     let click = rt.state.click
-    rt.state.dom.handler(m + 1, click, INSIDE, 0)
-    rt.state.dom.insert(mount, p.end, [m])
-    rt.on_cleanup(Kind.ClosePortal { p, modal: m })
-    rt.render_effect(Kind.Inside { slot: m + 2 })
+    rt.state.dom.handler(m.inside, click, INSIDE, 0)
+    rt.state.dom.insert(mount, p.end, [m.root])
+    rt.on_cleanup(Kind.ClosePortal { p, modal: m.root })
+    rt.render_effect(Kind.Inside { slot: m.n })
     []
 }
 
@@ -289,10 +290,10 @@ priv fn update_items(mut rt: plasma.Runtime<Kind, Val, State>) {
 }
 
 priv fn build_item(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u64) -> u32 {
-    let li = rt.state.dom.stamp(rt.state.item)
+    let li = Item.stamp(mut rt.state.dom, rt.state.item)
     let s = rt.state.items[index].clone()
-    rt.state.dom.set_text(li + 1, s)
-    li
+    rt.state.dom.set_text(li.text, s)
+    li.root
 }
 
 // ----- handlers ---------------------------------------------------------------------
@@ -382,54 +383,51 @@ priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
     // The DOM out of the state while the page is set up, back before the
     // effects run.
     let d = std.mem.replace(mut rt.state.dom, plasma.web.Dom.new())
-    let form = d.template(
-        "<section class=\"form\"><input class=\"name\"><p class=\"echo\">Hello, </p><label><input type=\"checkbox\" class=\"agree\">agree</label><div class=\"status\">no</div><button class=\"focus\">focus</button><ul class=\"items\"></ul><button class=\"clear\">clear</button></section>",
-        [[0], [1, 0], [2, 0], [3], [3, 0], [4], [5], [6]],
-    )
-    let dyn = d.template("<section class=\"dyn\"><button class=\"next\">next</button><button class=\"swap\">swap</button></section>", [[0], [1]])
-    let spread = d.template("<section class=\"spread\"><button class=\"bag\">bag</button><div>spread</div></section>", [[0], [1]])
-    let portal = d.template("<section class=\"portal\"><button class=\"open\">open</button></section>", [[0]])
-    let flags = d.template("<section class=\"flags\"><a class=\"link\" href=\"#moved\">link</a><button class=\"stop\">stop</button></section>", [[0], [1]])
-    rt.state.item = d.template("<li> </li>", [[0]])
-    rt.state.a = d.template("<em class=\"a\">A </em>", [[0]])
-    rt.state.b = d.template("<strong class=\"b\">B </strong>", [[0]])
-    rt.state.modal = d.template("<div class=\"modal\"><button class=\"inside\">inside </button></div>", [[0], [0, 0]])
+    let form = Form.template(mut d)
+    let dyn = Dyn.template(mut d)
+    let spread = Spread.template(mut d)
+    let portal = PortalSection.template(mut d)
+    let flags = Flags.template(mut d)
+    rt.state.item = Item.template(mut d)
+    rt.state.a = CompA.template(mut d)
+    rt.state.b = CompB.template(mut d)
+    rt.state.modal = Modal.template(mut d)
     let click = d.event("click")
     let input = d.event_with("input", [plasma.web.FIELD_VALUE])
     let keydown = d.event_with("keydown", [plasma.web.FIELD_KEY])
     let change = d.event_direct("change", [plasma.web.FIELD_CHECKED])
     rt.state.click = click
-    let f = d.stamp(form)
-    rt.state.input = f + 1
-    rt.state.echo = f + 2
-    rt.state.checkbox = f + 3
-    rt.state.status = f + 4
-    rt.state.status_text = f + 5
-    rt.state.ul = f + 7
-    rt.state.clear = f + 8
-    d.handler(f + 1, input, INPUT, 0)
-    d.handler(f + 1, keydown, KEY, 0)
-    d.handler(f + 3, change, AGREE, 0)
-    d.handler(f + 6, click, FOCUS, 0)
-    d.handler(f + 8, click, CLEAR, 0)
-    let y = d.stamp(dyn)
-    rt.state.dyn_section = y
-    rt.state.swap_button = y + 2
-    d.handler(y + 1, click, NEXT, 0)
-    d.handler(y + 2, click, SWAP, 0)
-    let s = d.stamp(spread)
-    rt.state.spread_div = s + 2
-    d.handler(s + 1, click, BAG, 0)
-    let p = d.stamp(portal)
-    rt.state.portal_section = p
-    d.handler(p, click, SECTION, 0)
-    d.handler(p + 1, click, OPEN, 0)
-    let g = d.stamp(flags)
-    d.handler(g, click, FLAGS, 0)
-    d.handler(g + 1, click, LINK, 0)
-    d.handler(g + 2, click, STOP, 0)
+    let f = Form.stamp(mut d, form)
+    rt.state.input = f.input
+    rt.state.echo = f.name
+    rt.state.checkbox = f.checkbox
+    rt.state.status = f.status
+    rt.state.status_text = f.status_text
+    rt.state.ul = f.items
+    rt.state.clear = f.clear
+    d.handler(f.input, input, INPUT, 0)
+    d.handler(f.input, keydown, KEY, 0)
+    d.handler(f.checkbox, change, AGREE, 0)
+    d.handler(f.focus, click, FOCUS, 0)
+    d.handler(f.clear, click, CLEAR, 0)
+    let y = Dyn.stamp(mut d, dyn)
+    rt.state.dyn_section = y.root
+    rt.state.swap_button = y.swap
+    d.handler(y.next, click, NEXT, 0)
+    d.handler(y.swap, click, SWAP, 0)
+    let s = Spread.stamp(mut d, spread)
+    rt.state.spread_div = s.target
+    d.handler(s.bag, click, BAG, 0)
+    let p = PortalSection.stamp(mut d, portal)
+    rt.state.portal_section = p.root
+    d.handler(p.root, click, SECTION, 0)
+    d.handler(p.open, click, OPEN, 0)
+    let g = Flags.stamp(mut d, flags)
+    d.handler(g.root, click, FLAGS, 0)
+    d.handler(g.link, click, LINK, 0)
+    d.handler(g.stop, click, STOP, 0)
     rt.state.modal_root = d.find("#modal-root")
-    d.insert(plasma.web.ROOT, plasma.web.NONE, [f, y, s, p, g])
+    d.insert(plasma.web.ROOT, plasma.web.NONE, [f.root, y.root, s.root, p.root, g.root])
     rt.state.dom = move d
     rt.state.name = rt.signal(.Text(""))
     rt.state.agree = rt.signal(.Num(0))

@@ -103,21 +103,20 @@ priv fn update_rows(mut rt: plasma.Runtime<Kind, Val, State>) {
     rt.state.keys = move keys
 }
 
-/// One row (`index` in `data`): the template's slots are the row, the id's
-/// text, the label's link, the label's text and the remove link.
+/// One row (`index` in `data`), jfb.tpl's `Row`.
 priv fn build_row(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u64) -> u32 {
     let r = rt.state.data[index]
-    let tr = rt.state.dom.stamp(rt.state.row)
+    let row = Row.stamp(mut rt.state.dom, rt.state.row)
     let id = rt.state.recs[r.to_u64()].id
     let label = rt.state.recs[r.to_u64()].label
     let sel = rt.state.recs[r.to_u64()].sel
     let click = rt.state.click
-    rt.state.dom.set_text_u64(tr + 1, id)
-    rt.state.dom.handler(tr + 2, click, SELECT, r)
-    rt.state.dom.handler(tr + 4, click, REMOVE, r)
-    rt.render_effect(Kind.Label { sig: label, slot: tr + 3 })
-    rt.render_effect(Kind.Selected { sel, slot: tr })
-    tr
+    rt.state.dom.set_text_u64(row.id, id)
+    rt.state.dom.handler(row.select, click, SELECT, r)
+    rt.state.dom.handler(row.remove, click, REMOVE, r)
+    rt.render_effect(Kind.Label { sig: label, slot: row.label })
+    rt.render_effect(Kind.Selected { sel, slot: row.root })
+    row.root
 }
 
 // ----- data ---------------------------------------------------------------------
@@ -236,32 +235,17 @@ priv fn on_event(mut rt: plasma.Runtime<Kind, Val, State>, handler: u32, data: u
 
 // ----- the page -------------------------------------------------------------------
 
-priv const BUTTONS: [str; 6] = ["run", "runlots", "add", "update", "clear", "swaprows"]
-priv const TEXTS: [str; 6] = ["Create 1,000 rows", "Create 10,000 rows", "Append 1,000 rows", "Update every 10th row", "Clear", "Swap Rows"]
-
-priv fn page_html() -> str {
-    let h = "<div class=\"container\"><div class=\"jumbotron\"><div class=\"row\"><div class=\"col-md-6\"><h1>Plasma</h1></div><div class=\"col-md-6\"><div class=\"row\">"
-    for k in 0..6u64 {
-        h = "${h}<div class=\"col-sm-6 smallpad\"><button id=\"${BUTTONS[k]}\" class=\"btn btn-primary btn-block\" type=\"button\">${TEXTS[k]}</button></div>"
-    }
-    "${h}</div></div></div></div><table class=\"table table-hover table-striped test-data\"><tbody></tbody></table><span class=\"preloadicon glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></div>"
-}
-
 priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
-    let holes: Vec<Vec<u32>> = []
-    for k in 0..6u64 { holes.push([0, 0, 1, 0, k.to_u32(), 0]) }
-    holes.push([1, 0])
-    let page = rt.state.dom.template(page_html(), holes)
-    rt.state.row = rt.state.dom.template(
-        "<tr><td class=\"col-md-1\"> </td><td class=\"col-md-4\"><a> </a></td><td class=\"col-md-1\"><a><span class=\"glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></a></td><td class=\"col-md-6\"></td></tr>",
-        [[0, 0], [1, 0], [1, 0, 0], [2, 0]],
-    )
+    let page = Page.template(mut rt.state.dom)
+    rt.state.row = Row.template(mut rt.state.dom)
     rt.state.click = rt.state.dom.event("click")
-    let root = rt.state.dom.stamp(page)
+    let p = Page.stamp(mut rt.state.dom, page)
     let click = rt.state.click
-    for k in 0..6u64 { rt.state.dom.handler(root + 1 + k.to_u32(), click, (k + 1).to_u32(), 0) }
-    rt.state.tbody = root + 7
-    rt.state.dom.insert(plasma.web.ROOT, plasma.web.NONE, [root])
+    // The buttons' handlers are 1 to 6, in the page's order.
+    let buttons = [p.run, p.runlots, p.add, p.update, p.clear, p.swaprows]
+    for k in 0..6u64 { rt.state.dom.handler(buttons[k], click, (k + 1).to_u32(), 0) }
+    rt.state.tbody = p.rows
+    rt.state.dom.insert(plasma.web.ROOT, plasma.web.NONE, [p.root])
     rt.state.data_sig = rt.signal(.Num(0))
     rt.state.list = plasma.web.List.new(mut rt)
     rt.render_effect(Kind.Rows)
