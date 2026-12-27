@@ -1,0 +1,558 @@
+namespace bench.todomvc
+
+// TodoMVC (bench/web/todomvc/solid/src/main.jsx) on Plasma. Where Solid's
+// store tracks each todo's fields, each todo here has a signal per field
+// (title, done, and whether it is being edited); the list itself has a
+// version signal, bumped when todos come or go. `remaining` is a memo over
+// every todo's `done`, as Solid's is. The main section and the footer are a
+// <Show> (`Swap`), the rows a keyed <For> (`List`) over the filtered todos,
+// and a row's edit input comes and goes with its editing signal.
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(u64)
+    Text(str)
+}
+
+pub enum Kind {
+    /// How many todos are not done (a memo).
+    Remaining
+    /// The <Show> of the main section and the footer.
+    Body
+    /// The <For> over the shown todos.
+    Rows
+    /// toggle-all's `checked`.
+    ToggleAll
+    /// The count and its "item(s) left".
+    Count
+    /// Which filter link is selected.
+    Filters
+    /// The <Show> of the clear button.
+    ClearShow
+    /// A row's class (completed, editing) and its checkbox, over `done` and
+    /// `editing`.
+    RowState { t: u32 }
+    /// A row's label text.
+    RowTitle { t: u32 }
+    /// A row's edit input, while it is edited.
+    RowEdit { t: u32 }
+    /// Cleanups.
+    Release { first: u32, count: u32 }
+    RowGone { t: u32 }
+}
+
+pub struct Todo {
+    id: u64
+    title: plasma.Id
+    done: plasma.Id
+    editing: plasma.Id
+    /// The row's slots, and its edit input's (`NONE` when not edited).
+    li: u32
+    edit: u32
+    /// What the row shows of `done` (bit 0) and `editing` (bit 1): a write
+    /// goes only to what changed, as Solid's class object writes only the
+    /// keys that changed. A new row is the template's: neither.
+    shown: u64
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    todos: Vec<Todo>
+    free: Vec<u32>
+    /// The todos, in order: indices into `todos`.
+    order: Vec<u32>
+    list_sig: plasma.Id
+    version: u64
+    mode: plasma.Id
+    /// The todo being edited (an index into `todos`), or `NONE`.
+    editing: u32
+    remaining: plasma.Id
+    next_id: u64
+    // The rows shown, in order, and their keys.
+    shown: Vec<u32>
+    keys: Vec<u64>
+    list: plasma.web.List
+    body: plasma.web.Swap
+    clear: plasma.web.Swap
+    // Slots.
+    app: u32
+    new_todo: u32
+    toggle_all: u32
+    ul: u32
+    strong: u32
+    left: u32
+    links: u32
+    footer: u32
+    // Templates and events.
+    main_t: plasma.web.Tpl
+    footer_t: plasma.web.Tpl
+    clear_t: plasma.web.Tpl
+    row_t: plasma.web.Tpl
+    edit_t: plasma.web.Tpl
+    click: u32
+    input: u32
+    dblclick: u32
+    keyup: u32
+    focusout: u32
+}
+
+priv const NONE: u32 = 4294967295
+
+// Handlers.
+priv const NEW: u32 = 1
+priv const TOGGLE_ALL: u32 = 2
+priv const TOGGLE: u32 = 3
+priv const EDIT: u32 = 4
+priv const REMOVE: u32 = 5
+priv const CLEAR: u32 = 6
+priv const EDIT_KEY: u32 = 7
+priv const EDIT_OUT: u32 = 8
+
+priv fn num(v: Val) -> u64 { match v { .Num(n) => n, _ => 0 } }
+priv fn text(v: Val) -> str { match v { .Text(s) => s.clone(), _ => "" } }
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Remaining => {
+                let s = rt.state.list_sig
+                let _ = rt.get(s)
+                let n: u64 = 0
+                for i in 0..rt.state.order.len() {
+                    let d = rt.state.todos[rt.state.order[i].to_u64()].done
+                    if num(rt.get(d)) == 0 { n += 1 }
+                }
+                .Num(n)
+            }
+            .Body => {
+                let s = rt.state.list_sig
+                let _ = rt.get(s)
+                let any = rt.state.order.len() != 0
+                let sw = std.mem.take(mut rt.state.body)
+                let _ = if any { sw.update(mut rt, 1, build_body) } else { sw.hide(mut rt) }
+                let app = rt.state.app
+                rt.state.dom.place(app, NONE, sw)
+                rt.state.body = move sw
+                .Nil
+            }
+            .Rows => {
+                update_rows(mut rt)
+                .Nil
+            }
+            .ToggleAll => { let r = rt.state.remaining; rt.get(r) }
+            .Count => { let r = rt.state.remaining; rt.get(r) }
+            .Filters => { let m = rt.state.mode; rt.get(m) }
+            .ClearShow => {
+                let s = rt.state.list_sig
+                let _ = rt.get(s)
+                let r = rt.state.remaining
+                let left = num(rt.get(r))
+                let any = rt.state.order.len() > left
+                let sw = std.mem.take(mut rt.state.clear)
+                let _ = if any { sw.update(mut rt, 1, build_clear) } else { sw.hide(mut rt) }
+                let f = rt.state.footer
+                rt.state.dom.place(f, NONE, sw)
+                rt.state.clear = move sw
+                .Nil
+            }
+            .RowState { t } => {
+                let d = rt.state.todos[t.to_u64()].done
+                let e = rt.state.todos[t.to_u64()].editing
+                .Num(num(rt.get(d)) | (num(rt.get(e)) << 1))
+            }
+            .RowTitle { t } => { let s = rt.state.todos[t.to_u64()].title; rt.get(s) }
+            .RowEdit { t } => { let e = rt.state.todos[t.to_u64()].editing; rt.get(e) }
+            _ => .Nil,
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .ToggleAll => {
+                let s = rt.state.toggle_all
+                rt.state.dom.set_flag(s, "checked", num(value) == 0)
+            }
+            .Count => {
+                let n = num(value)
+                let strong = rt.state.strong
+                let left = rt.state.left
+                rt.state.dom.set_text_u64(strong, n)
+                rt.state.dom.set_text(left, if n == 1 { " item left" } else { " items left" })
+            }
+            .Filters => {
+                let m = num(value)
+                let a = rt.state.links
+                for k in 0..3u64 { rt.state.dom.toggle_class(a + k.to_u32(), "selected", k == m) }
+            }
+            .RowState { t } => {
+                let v = num(value)
+                let x = t.to_u64()
+                let li = rt.state.todos[x].li
+                let was = rt.state.todos[x].shown
+                rt.state.todos[x].shown = v
+                if (v ^ was) & 1 != 0 {
+                    rt.state.dom.toggle_class(li, "completed", v & 1 == 1)
+                    rt.state.dom.set_flag(li + 1, "checked", v & 1 == 1)
+                }
+                if (v ^ was) & 2 != 0 { rt.state.dom.toggle_class(li, "editing", v & 2 == 2) }
+            }
+            .RowTitle { t } => {
+                let li = rt.state.todos[t.to_u64()].li
+                rt.state.dom.set_text(li + 2, text(value))
+            }
+            .RowEdit { t } => {
+                let on = num(value) == 1
+                let edit = rt.state.todos[t.to_u64()].edit
+                if on && edit == NONE {
+                    let e = rt.state.dom.stamp(rt.state.edit_t)
+                    let title = rt.state.todos[t.to_u64()].title
+                    let s = rt.untrack { rt => text(rt.get(title)) }
+                    rt.state.dom.set_prop(e, "value", s)
+                    let ku = rt.state.keyup
+                    let fo = rt.state.focusout
+                    rt.state.dom.handler(e, ku, EDIT_KEY, t)
+                    rt.state.dom.handler(e, fo, EDIT_OUT, t)
+                    let li = rt.state.todos[t.to_u64()].li
+                    rt.state.dom.insert(li, NONE, [e])
+                    rt.state.dom.call(e, "focus")
+                    rt.state.todos[t.to_u64()].edit = e
+                } else if !on && edit != NONE {
+                    drop_edit(mut rt, t)
+                }
+            }
+            _ => {}
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {
+        match k {
+            .Release { first, count } => rt.state.dom.release(first, count),
+            .RowGone { t } => {
+                let e = rt.state.todos[t.to_u64()].edit
+                if e != NONE {
+                    let n = rt.state.edit_t.slots
+                    rt.state.dom.release(e, n)
+                    rt.state.todos[t.to_u64()].edit = NONE
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn drop_edit(mut rt: plasma.Runtime<Kind, Val, State>, t: u32) {
+    let e = rt.state.todos[t.to_u64()].edit
+    rt.state.dom.remove(e)
+    let n = rt.state.edit_t.slots
+    rt.state.dom.release(e, n)
+    rt.state.todos[t.to_u64()].edit = NONE
+}
+
+// ----- the parts that come and go -----------------------------------------------------
+
+/// The main section and the footer.
+priv fn build_body(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec<u32> {
+    let m = rt.state.dom.stamp(rt.state.main_t)
+    let f = rt.state.dom.stamp(rt.state.footer_t)
+    rt.on_cleanup(Kind.Release { first: m, count: rt.state.main_t.slots })
+    rt.on_cleanup(Kind.Release { first: f, count: rt.state.footer_t.slots })
+    let input = rt.state.input
+    rt.state.dom.handler(m + 1, input, TOGGLE_ALL, 0)
+    rt.state.toggle_all = m + 1
+    rt.state.ul = m + 2
+    rt.state.footer = f
+    rt.state.strong = f + 1
+    rt.state.left = f + 2
+    rt.state.links = f + 3
+    // A new list: no rows yet.
+    rt.state.list = plasma.web.List.new(mut rt)
+    rt.state.clear = plasma.web.Swap.new(mut rt)
+    rt.render_effect(Kind.ToggleAll)
+    rt.render_effect(Kind.Rows)
+    rt.render_effect(Kind.Count)
+    rt.render_effect(Kind.Filters)
+    rt.render_effect(Kind.ClearShow)
+    [m, f]
+}
+
+priv fn build_clear(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec<u32> {
+    let b = rt.state.dom.stamp(rt.state.clear_t)
+    rt.on_cleanup(Kind.Release { first: b, count: rt.state.clear_t.slots })
+    let click = rt.state.click
+    rt.state.dom.handler(b, click, CLEAR, 0)
+    [b]
+}
+
+/// The <For>: the shown todos by id, then the DOM moved to match.
+priv fn update_rows(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let s = rt.state.list_sig
+    let _ = rt.get(s)
+    let m = rt.state.mode
+    let mode = num(rt.get(m))
+    rt.state.shown.clear()
+    rt.state.keys.clear()
+    for i in 0..rt.state.order.len() {
+        let t = rt.state.order[i]
+        let keep = if mode == 0 { true } else {
+            let d = rt.state.todos[t.to_u64()].done
+            let done = num(rt.get(d)) == 1
+            if mode == 1 { !done } else { done }
+        }
+        if keep {
+            rt.state.shown.push(t)
+            rt.state.keys.push(rt.state.todos[t.to_u64()].id)
+        }
+    }
+    let keys = std.mem.take(mut rt.state.keys)
+    let list = std.mem.take(mut rt.state.list)
+    list.update(mut rt, keys, build_row)
+    let ul = rt.state.ul
+    rt.state.dom.reconcile(ul, list.last, list.nodes, NONE, true)
+    let n = rt.state.row_t.slots
+    for k in 0..list.dead.len() { rt.state.dom.release(list.dead[k], n) }
+    rt.state.list = move list
+    rt.state.keys = move keys
+}
+
+/// A row: its slots are the li, the checkbox, the label's text, the label
+/// and the destroy button.
+priv fn build_row(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u64) -> u32 {
+    let t = rt.state.shown[index]
+    let li = rt.state.dom.stamp(rt.state.row_t)
+    rt.state.todos[t.to_u64()].li = li
+    rt.state.todos[t.to_u64()].shown = 0
+    let input = rt.state.input
+    let dbl = rt.state.dblclick
+    let click = rt.state.click
+    rt.state.dom.handler(li + 1, input, TOGGLE, t)
+    rt.state.dom.handler(li + 3, dbl, EDIT, t)
+    rt.state.dom.handler(li + 4, click, REMOVE, t)
+    rt.on_cleanup(Kind.RowGone { t })
+    rt.render_effect(Kind.RowState { t })
+    rt.render_effect(Kind.RowTitle { t })
+    rt.render_effect(Kind.RowEdit { t })
+    li
+}
+
+// ----- the todos ---------------------------------------------------------------------
+
+priv fn changed(mut rt: plasma.Runtime<Kind, Val, State>) {
+    rt.state.version += 1
+    let s = rt.state.list_sig
+    rt.set(s, .Num(rt.state.version))
+}
+
+priv fn add(mut rt: plasma.Runtime<Kind, Val, State>, move title: str) {
+    let id = rt.state.next_id
+    rt.state.next_id += 1
+    let todo = Todo { id, title: rt.signal(.Text(title)), done: rt.signal(.Num(0)), editing: rt.signal(.Num(0)), li: NONE, edit: NONE, shown: 0 }
+    let t = if rt.state.free.len() != 0 { rt.state.free.pop() ?? NONE } else { NONE }
+    if t == NONE {
+        rt.state.order.push(rt.state.todos.len().to_u32())
+        rt.state.todos.push(move todo)
+    } else {
+        rt.state.todos[t.to_u64()] = move todo
+        rt.state.order.push(t)
+    }
+    changed(mut rt)
+}
+
+/// Take todo `t` out of the order and free it.
+priv fn remove(mut rt: plasma.Runtime<Kind, Val, State>, t: u32) {
+    for k in 0..rt.state.order.len() {
+        if rt.state.order[k] == t {
+            rt.state.order.remove(k) ?? 0
+            break
+        }
+    }
+    free_todo(mut rt, t)
+    changed(mut rt)
+}
+
+priv fn free_todo(mut rt: plasma.Runtime<Kind, Val, State>, t: u32) {
+    if rt.state.editing == t { rt.state.editing = NONE }
+    let x = t.to_u64()
+    let a = rt.state.todos[x].title
+    let b = rt.state.todos[x].done
+    let c = rt.state.todos[x].editing
+    rt.dispose(a)
+    rt.dispose(b)
+    rt.dispose(c)
+    rt.state.free.push(t)
+}
+
+priv fn set_editing(mut rt: plasma.Runtime<Kind, Val, State>, t: u32) {
+    let old = rt.state.editing
+    if old == t { return }
+    if old != NONE {
+        let e = rt.state.todos[old.to_u64()].editing
+        rt.set(e, .Num(0))
+    }
+    if t != NONE {
+        let e = rt.state.todos[t.to_u64()].editing
+        rt.set(e, .Num(1))
+    }
+    rt.state.editing = t
+}
+
+priv fn save(mut rt: plasma.Runtime<Kind, Val, State>, t: u32, value: str) {
+    if rt.state.editing != t { return }
+    set_editing(mut rt, NONE)
+    let title = std.text.trim(value)
+    if title == "" {
+        remove(mut rt, t)
+    } else {
+        let s = rt.state.todos[t.to_u64()].title
+        rt.set(s, .Text(title.clone()))
+    }
+}
+
+// ----- handlers -----------------------------------------------------------------------
+
+priv fn on_event(mut rt: plasma.Runtime<Kind, Val, State>, handler: u32, data: u32, move fields: str) {
+    let f = plasma.web.Pieces.read(move fields)
+    if handler == NEW {
+        let key = f.next() ?? ""
+        let value = f.next() ?? ""
+        let title = std.text.trim(value)
+        if key == "Enter" && title != "" {
+            add(mut rt, title.clone())
+            let n = rt.state.new_todo
+            rt.state.dom.set_prop(n, "value", "")
+        }
+    } else if handler == TOGGLE_ALL {
+        let on: u64 = if (f.next() ?? "") == "1" { 1 } else { 0 }
+        for k in 0..rt.state.order.len() {
+            let d = rt.state.todos[rt.state.order[k].to_u64()].done
+            rt.set(d, .Num(on))
+        }
+    } else if handler == TOGGLE {
+        let on: u64 = if (f.next() ?? "") == "1" { 1 } else { 0 }
+        let d = rt.state.todos[data.to_u64()].done
+        rt.set(d, .Num(on))
+    } else if handler == EDIT {
+        set_editing(mut rt, data)
+    } else if handler == REMOVE {
+        remove(mut rt, data)
+    } else if handler == CLEAR {
+        let keep: Vec<u32> = []
+        for k in 0..rt.state.order.len() {
+            let t = rt.state.order[k]
+            let d = rt.state.todos[t.to_u64()].done
+            if num(rt.untrack { rt => rt.get(d) }) == 1 { free_todo(mut rt, t) } else { keep.push(t) }
+        }
+        rt.state.order = move keep
+        changed(mut rt)
+    } else if handler == EDIT_KEY {
+        let key = f.next() ?? ""
+        let value = f.next() ?? ""
+        if key == "Enter" {
+            save(mut rt, data, value)
+        } else if key == "Escape" {
+            set_editing(mut rt, NONE)
+        }
+    } else if handler == EDIT_OUT {
+        let value = f.next() ?? ""
+        save(mut rt, data, value)
+    }
+}
+
+/// The route from the location's hash: 0 all, 1 active, 2 completed.
+priv fn mode_of(hash: str) -> u64 {
+    if hash == "#/active" { 1 } else if hash == "#/completed" { 2 } else { 0 }
+}
+
+// ----- the page -----------------------------------------------------------------------
+
+priv fn start(mut rt: plasma.Runtime<Kind, Val, State>, hash: str) {
+    let d = std.mem.replace(mut rt.state.dom, plasma.web.Dom.new())
+    let app_t = d.template(
+        "<section class=\"todoapp\"><header class=\"header\"><h1>todos</h1><input class=\"new-todo\" placeholder=\"What needs to be done?\"></header></section>",
+        [[0, 1]],
+    )
+    rt.state.main_t = d.template(
+        "<section class=\"main\"><input id=\"toggle-all\" class=\"toggle-all\" type=\"checkbox\"><label for=\"toggle-all\">Mark all as complete</label><ul class=\"todo-list\"></ul></section>",
+        [[0], [2]],
+    )
+    rt.state.footer_t = d.template(
+        "<footer class=\"footer\"><span class=\"todo-count\"><strong>0</strong> items left</span><ul class=\"filters\"><li><a href=\"#/\">All</a></li><li><a href=\"#/active\">Active</a></li><li><a href=\"#/completed\">Completed</a></li></ul></footer>",
+        [[0, 0, 0], [0, 1], [1, 0, 0], [1, 1, 0], [1, 2, 0]],
+    )
+    rt.state.clear_t = d.template("<button class=\"clear-completed\">Clear completed</button>", [])
+    rt.state.row_t = d.template(
+        "<li><div class=\"view\"><input class=\"toggle\" type=\"checkbox\"><label> </label><button class=\"destroy\"></button></div></li>",
+        [[0, 0], [0, 1, 0], [0, 1], [0, 2]],
+    )
+    rt.state.edit_t = d.template("<input class=\"edit\">", [])
+    rt.state.click = d.event("click")
+    rt.state.input = d.event_with("input", [plasma.web.FIELD_CHECKED])
+    rt.state.dblclick = d.event("dblclick")
+    rt.state.keyup = d.event_with("keyup", [plasma.web.FIELD_KEY, plasma.web.FIELD_VALUE])
+    rt.state.focusout = d.event_with("focusout", [plasma.web.FIELD_VALUE])
+    let keydown = d.event_with("keydown", [plasma.web.FIELD_KEY, plasma.web.FIELD_VALUE])
+    let a = d.stamp(app_t)
+    rt.state.app = a
+    rt.state.new_todo = a + 1
+    d.handler(a + 1, keydown, NEW, 0)
+    d.insert(plasma.web.ROOT, NONE, [a])
+    rt.state.dom = move d
+    rt.state.list_sig = rt.signal(.Num(0))
+    rt.state.mode = rt.signal(.Num(mode_of(hash)))
+    rt.state.remaining = rt.memo(Kind.Remaining)
+    rt.state.body = plasma.web.Swap.new(mut rt)
+    rt.render_effect(Kind.Body)
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+@export("app_start")
+pub fn app_start(hash: [u8]) -> u64 {
+    let t = plasma.web.Tpl { id: 0, slots: 0 }
+    let state = State {
+        dom: plasma.web.Dom.new(), todos: [], free: [], order: [], list_sig: plasma.Id { index: 0, generation: 0 }, version: 0,
+        mode: plasma.Id { index: 0, generation: 0 }, editing: NONE, remaining: plasma.Id { index: 0, generation: 0 }, next_id: 0,
+        shown: [], keys: [], list: std.Default.default<plasma.web.List>(), body: std.Default.default<plasma.web.Swap>(), clear: std.Default.default<plasma.web.Swap>(),
+        app: 0, new_todo: 0, toggle_all: 0, ul: 0, strong: 0, left: 0, links: 0, footer: 0,
+        main_t: t, footer_t: t, clear_t: t, row_t: t, edit_t: t, click: 0, input: 0, dblclick: 0, keyup: 0, focusout: 0,
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    start(mut rt, std.text.from_utf8_lossy(hash))
+    rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// An event: run its handler. Its writes, and the DOM's, land at the next
+/// `app_flush`, which main.js queues as a microtask: as in Solid 2, the
+/// events of one task are rendered once.
+@export("app_event")
+pub fn app_event(handle: u64, handler: u32, data: u32, fields: [u8]) {
+    let app = std.hot.box_take<App>(handle)
+    on_event(mut app.rt, handler, data, std.text.from_utf8_lossy(fields))
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// Run what the events since the last flush changed, and apply the frame.
+@export("app_flush")
+pub fn app_flush(handle: u64) {
+    let app = std.hot.box_take<App>(handle)
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// The location's hash changed: the filter follows it.
+@export("app_hash")
+pub fn app_hash(handle: u64, hash: [u8]) {
+    let app = std.hot.box_take<App>(handle)
+    let m = app.rt.state.mode
+    app.rt.set(m, .Num(mode_of(std.text.from_utf8_lossy(hash))))
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+pub fn root() {}

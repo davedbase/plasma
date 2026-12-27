@@ -10,9 +10,9 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 |---|---|
 | `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal; async memos with the transactions that hold a flush until its async lands; optimistic memos and actions; stores, projections and reconcile; error and loading boundaries. Same semantics as `@solidjs/signals` |
 | `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
-| `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`), Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
+| `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`), `Swap` (`<Show>`, `<Switch>`, `<Dynamic>`), spreads, portals, events with fields, Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
-| `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration (see its README) |
+| `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration; `bench/web/features`: forms, spreads, Dynamic and portals checked against Solid's; `bench/web/todomvc`: TodoMVC on both, checked and timed (see its README) |
 | `bench/hackernews/` | Stage 3: Solid's hackernews example against the same app on Plasma (server, hydration, client navigation; see its README) |
 | `bench/transfusion/` | Transfusion against seroval on the hackernews data: serializing in Node, deserializing in headless Chrome (see [Against seroval](#against-seroval-side-by-side)) |
 | `bench/oracle/` | A differential test of the async layer: random programs run on Solid and on Plasma, effect logs compared line by line |
@@ -72,6 +72,37 @@ To hydrate, the app runs as it would to render, with `dom.hydrate(root)` first: 
 What the server's render read goes in the page with it, so the client's components start from the same data: see [Transfusion](#transfusion) below. A page whose data is slow streams, with the fallback first: see [Streaming](#streaming).
 
 A region can be written as HTML with the same `Html` writers the server uses: `dom.html_begin()` answers an `Html` writing straight into the frame's text, and `dom.html_end(slot, at, h)` sets it as the element's `innerHTML`. Claiming it afterwards (`dom.hydrate(slot)`, the stamps, `dom.hydrated()`) builds its components over what was just written, as hydration does over the server's markup. `bench/hackernews/plasma/client/client.blood` hydrates its whole component tree from the page's Transfusion payload, and draws each navigated view and each changed region that way.
+
+### Forms, spreads, Dynamic and portals
+
+Solid's web runtime does more than templates, lists and clicks. The host has the rest. `bench/web/features` checks each piece against Solid 2.0.4 in Chrome with real input, comparing the two pages after every step:
+
+| Solid | Plasma |
+|---|---|
+| `e.currentTarget.value`, `.checked`, `e.key` in a handler | `dom.event_with("input", [FIELD_VALUE])`: the handler's call gets the fields, NUL-separated (`plasma.web.Pieces`) |
+| `e.preventDefault()`, `e.stopPropagation()` | the handler answers `PREVENT`, `STOP` |
+| `onChange`, `onBlur`, `onSubmit` (not delegated) | `dom.event_direct(name, fields)`: a listener on the node |
+| `value={...}`, `prop:name`, `checked={...}` | `dom.set_prop(slot, name, value)`, `dom.set_flag(slot, name, on)` |
+| `class={{ name: on }}`, `style={{ name: value }}` | `dom.toggle_class(slot, name, on)`, `dom.set_style(slot, name, value)` |
+| a ref's `el.focus()` | `dom.call(slot, "focus")` |
+| `{...props}` | `dom.spread(slot, prev, next)` over `[plasma.web.Prop]`: what went is taken off, what changed is put on |
+| `<Show>`, `<Switch>`, `<Dynamic component={...}>` | `plasma.web.Swap`: one thing at a time, built for a key under its own owner, disposed when the key changes; `dom.element(tag, ns)` for a tag name |
+| `<Portal mount={...}>` | `dom.portal(mount, host)`: its content goes between two markers in the mount, and its delegated events go on to `host`, as Solid's go on from the portal's place in the tree |
+
+- **Events during a frame:** removing a focused element fires `focusout`, and a `focus()` call fires `focusin`. An event like this, fired while a frame is being applied, has its fields taken at once, and its handler runs in a microtask after the call into Wasm returns. Wasm is never re-entered.
+- **Hydrating:** writes are dropped, and handlers and calls are kept. An element made by tag claims the server's next node, as Solid's `<Dynamic>` does. A portal's content is made with claiming paused (`dom.pause_claim()`), since Solid renders portals on the client only.
+- **Spreads** follow Solid's `assign`. When no style prop is left, the `style` attribute goes whole; when no class prop is left, so does `class`.
+
+### TodoMVC
+
+`bench/web/todomvc` is TodoMVC on Solid 2.0.4 and on Plasma. Both follow the TodoMVC spec, use `todomvc-app-css` and route by the hash. `lab.mjs --check` drives both with real input through the spec's interactions, and they are the same after each of its 20 steps. Timed, Speedometer's three steps on 100 items count script, render, style and layout (medians of 20, a fresh browser each):
+
+| | Solid | Plasma | Plasma/Solid |
+|---|---|---|---|
+| cold (the first round on a page, as Speedometer runs it): add, complete, delete | 44.0 ms | 26.0 ms | 0.59× |
+| warm (rounds 2 to 4) | 20.5 ms | 9.9 ms | 0.48× |
+
+Per step, warm, against Solid's time: add 0.69×, complete 0.58×, delete 0.20×.
 
 ## Transfusion
 
@@ -153,13 +184,13 @@ withParts(x, held(), (h, k) => x.hn_held(app, h, k));
 
 ```blood
 // hn_held (client.blood): one piece per comment into the story's cache entry.
-hn.fill_held(mut story, plasma.web.Held.read(text))
+hn.fill_held(mut story, plasma.web.Pieces.read(text))
 ```
 
 - **Not on the way to a live page.** Hydration needs only the tree's shape: it claims every row over the server's nodes. Only showing the story again from the cache needs the text. So `client.js` reads it once the page is idle, or before the first navigation if that comes first, and hydration does not wait for it.
 - **Checked.** The pieces go in the payload's order (a comment, then its replies), walked by the view's shape, so no comment's own HTML can be taken for one. If they are not one for one, the cache entry is not served again, and the story's next visit fetches it.
 - **What comes back** is the browser's serialization of the content (`innerHTML`), not the server's bytes: the same DOM, but `&#x27;` comes back as `'`. Nothing compares the text; a part is drawn again when its data changes.
-- `plasma.web.Held` is the reader for any such field: NUL-separated pieces, in the order the payload lists the values they fill.
+- `plasma.web.Pieces` is the reader for any such field: NUL-separated pieces, in the order the payload lists the values they fill.
 - **What it saved,** on the story page:
   - The payload went from 603 KB to 129 KB (21.6 KB with brotli), and the page as sent from 255.7 KB to 205.3 KB.
   - The server's render went from 1.42 ms to 0.97 ms, and the hydrate call from 5.2 ms to 3.6 ms.

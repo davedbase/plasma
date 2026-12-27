@@ -1,0 +1,102 @@
+namespace plasma.web
+
+// Spreads (Solid's `{...props}` on an element, `spread` and `assign`): a
+// bag of props applied to a node, diffed against the bag it had, so only
+// what changed is written: props gone are taken off, then props new or
+// changed are put on. Each prop says how it lands on the node; two props
+// are the same prop if they are the same kind with the same name (a
+// handler: the same event).
+
+@derive(Eq)
+pub enum Prop {
+    /// An attribute.
+    Attr { name: str, value: str }
+    /// The class attribute whole (Solid's `class` with a string).
+    Class(str)
+    /// One class on or off (Solid's `class` with an object).
+    Toggle { name: str, on: bool }
+    /// One style property (Solid's `style` with an object).
+    Style { name: str, value: str }
+    /// A property (`prop:name`; an input's `value`). Taken off, it is set
+    /// to "".
+    Prop { name: str, value: str }
+    /// A boolean property (`checked`, `disabled`...).
+    Flag { name: str, on: bool }
+    /// A handler: the event's number (`Dom.event`...), the handler and its
+    /// data.
+    On { event: u32, handler: u32, data: u32 }
+}
+
+priv fn same_prop(a: Prop, b: Prop) -> bool {
+    match a {
+        .Attr { name, .. } => b is .Attr { name: n, .. } && n == name,
+        .Class(_) => b is .Class(_),
+        .Toggle { name, .. } => b is .Toggle { name: n, .. } && n == name,
+        .Style { name, .. } => b is .Style { name: n, .. } && n == name,
+        .Prop { name, .. } => b is .Prop { name: n, .. } && n == name,
+        .Flag { name, .. } => b is .Flag { name: n, .. } && n == name,
+        .On { event, .. } => b is .On { event: e, .. } && e == event,
+    }
+}
+
+priv fn find_prop(props: [Prop], p: Prop) -> u64 {
+    for k in 0..props.len() { if same_prop(props[k], p) { return k } }
+    props.len()
+}
+
+/// Apply `next` to `slot`, which has `prev` on it (`[]` the first time).
+/// As Solid's: when `next` has no style at all, the style attribute goes
+/// whole, and so does the class attribute when it has no class at all.
+pub fn Dom.spread(mut d: Dom, slot: u32, prev: [Prop], next: [Prop]) {
+    let styles = false
+    let classes = false
+    for k in 0..next.len() {
+        if next[k] is .Style { .. } { styles = true }
+        if next[k] is .Class(_) || next[k] is .Toggle { .. } { classes = true }
+    }
+    let style_gone = false
+    let class_gone = false
+    for k in 0..prev.len() {
+        if find_prop(next, prev[k]) != next.len() { continue }
+        if !styles && prev[k] is .Style { .. } {
+            if !style_gone { d.remove_attr(slot, "style") }
+            style_gone = true
+        } else if !classes && (prev[k] is .Class(_) || prev[k] is .Toggle { .. }) {
+            if !class_gone { d.remove_attr(slot, "class") }
+            class_gone = true
+        } else {
+            d.unset_prop(slot, prev[k])
+        }
+    }
+    for k in 0..next.len() {
+        let j = find_prop(prev, next[k])
+        if j < prev.len() && prev[j] == next[k] { continue }
+        d.put_prop(slot, next[k])
+    }
+}
+
+/// Put one prop on `slot`.
+pub fn Dom.put_prop(mut d: Dom, slot: u32, p: Prop) {
+    match p {
+        .Attr { name, value } => d.set_attr(slot, name, value),
+        .Class(c) => d.set_class(slot, c),
+        .Toggle { name, on } => d.toggle_class(slot, name, on),
+        .Style { name, value } => d.set_style(slot, name, value),
+        .Prop { name, value } => d.set_prop(slot, name, value),
+        .Flag { name, on } => d.set_flag(slot, name, on),
+        .On { event, handler, data } => d.handler(slot, event, handler, data),
+    }
+}
+
+/// Take one prop off `slot`.
+pub fn Dom.unset_prop(mut d: Dom, slot: u32, p: Prop) {
+    match p {
+        .Attr { name, .. } => d.remove_attr(slot, name),
+        .Class(_) => d.remove_attr(slot, "class"),
+        .Toggle { name, .. } => d.toggle_class(slot, name, false),
+        .Style { name, .. } => d.remove_style(slot, name),
+        .Prop { name, .. } => d.set_prop(slot, name, ""),
+        .Flag { name, .. } => d.set_flag(slot, name, false),
+        .On { event, .. } => d.unhandle(slot, event),
+    }
+}

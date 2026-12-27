@@ -1,0 +1,493 @@
+namespace bench.features
+
+// The feature page (bench/web/features/solid/src/main.jsx) on Plasma, as
+// Solid's compiled code builds it: templates with holes, a render effect
+// per reactive part, a keyed list, swaps for each <Dynamic>, <Show> and the
+// portal in it, a spread diffed against the bag it had. Handlers log what
+// Solid's log through `features_log`.
+
+pub extern service Log {
+    fn log(bytes: [u8]) = "features_log"
+}
+
+priv fn log(move s: str) needs { bench.features.Log } {
+    let b = std.text.into_bytes(move s)
+    bench.features.Log.log(b.view_of())
+}
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(u64)
+    Text(str)
+}
+
+pub enum Kind {
+    /// The input's value and the echo.
+    Name
+    /// The checkbox, and the status' class, style and text.
+    Agree
+    /// The `<For>` over the items, and the clear button's `disabled`.
+    Items
+    /// The <Dynamic> by tag: made again when the tag changes.
+    DynTag
+    /// Its element's props and text, over the count.
+    DynProps { el: u32, text: u32, tag: u64 }
+    /// The <Dynamic> by component.
+    Comp
+    /// A component's text, over the count.
+    CompText { slot: u32, letter: str }
+    /// The spread, over the bag.
+    Bag
+    /// The <Show> around the portal.
+    Open
+    /// The portal's button text, over n.
+    Inside { slot: u32 }
+    /// Cleanups: free a stamp's slots; close a portal.
+    Release { first: u32, count: u32 }
+    ClosePortal { p: plasma.web.Portal, modal: u32 }
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    // Signals.
+    name: plasma.Id
+    agree: plasma.Id
+    items_sig: plasma.Id
+    tag: plasma.Id
+    count: plasma.Id
+    comp: plasma.Id
+    bag: plasma.Id
+    open: plasma.Id
+    n: plasma.Id
+    // The list.
+    items: Vec<str>
+    ids: Vec<u64>
+    next_id: u64
+    list: plasma.web.List
+    // The swaps, and what the spreads have on.
+    dyn_tag: plasma.web.Swap
+    dyn_comp: plasma.web.Swap
+    portal: plasma.web.Swap
+    dyn_props: Vec<plasma.web.Prop>
+    bag_props: Vec<plasma.web.Prop>
+    // Slots: the form's holes, the sections, the portal's mount.
+    input: u32
+    echo: u32
+    checkbox: u32
+    status: u32
+    status_text: u32
+    ul: u32
+    clear: u32
+    dyn_section: u32
+    swap_button: u32
+    spread_div: u32
+    portal_section: u32
+    modal_root: u32
+    // Templates and events.
+    item: plasma.web.Tpl
+    a: plasma.web.Tpl
+    b: plasma.web.Tpl
+    modal: plasma.web.Tpl
+    click: u32
+}
+
+priv const TAGS: [str; 3] = ["h1", "h2", "button"]
+
+// Handlers.
+priv const FOCUS: u32 = 1
+priv const CLEAR: u32 = 2
+priv const NEXT: u32 = 3
+priv const DYN: u32 = 4
+priv const SWAP: u32 = 5
+priv const BAG: u32 = 6
+priv const OPEN: u32 = 7
+priv const INSIDE: u32 = 8
+priv const SECTION: u32 = 9
+priv const INPUT: u32 = 10
+priv const KEY: u32 = 11
+priv const AGREE: u32 = 12
+priv const FLAGS: u32 = 13
+priv const LINK: u32 = 14
+priv const STOP: u32 = 15
+
+priv fn num(v: Val) -> u64 { match v { .Num(n) => n, _ => 0 } }
+priv fn text(v: Val) -> str { match v { .Text(s) => s.clone(), _ => "" } }
+
+priv fn bag_of(k: u64) -> Vec<plasma.web.Prop> {
+    if k == 0 {
+        [.Attr { name: "title", value: "a" }, .Attr { name: "data-x", value: "1" }, .Class("s1"), .Style { name: "color", value: "red" }]
+    } else {
+        [.Attr { name: "title", value: "b" }, .Attr { name: "aria-label", value: "lbl" }, .Class("s2")]
+    }
+}
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Name => { let s = rt.state.name; rt.get(s) }
+            .Agree => { let s = rt.state.agree; rt.get(s) }
+            .Items => {
+                let s = rt.state.items_sig
+                let _ = rt.get(s)
+                update_items(mut rt)
+                .Num(rt.state.ids.len())
+            }
+            .DynTag => {
+                let s = rt.state.tag
+                let tag = num(rt.get(s))
+                let sw = std.mem.take(mut rt.state.dyn_tag)
+                let _ = sw.update(mut rt, tag, build_tag)
+                let sec = rt.state.dyn_section
+                let before = rt.state.swap_button
+                rt.state.dom.place(sec, before, sw)
+                rt.state.dyn_tag = move sw
+                .Nil
+            }
+            .DynProps { .. } => { let s = rt.state.count; rt.get(s) }
+            .Comp => {
+                let s = rt.state.comp
+                let c = num(rt.get(s))
+                let sw = std.mem.take(mut rt.state.dyn_comp)
+                let _ = sw.update(mut rt, c, build_comp)
+                let sec = rt.state.dyn_section
+                rt.state.dom.place(sec, plasma.web.NONE, sw)
+                rt.state.dyn_comp = move sw
+                .Nil
+            }
+            .CompText { .. } => { let s = rt.state.count; rt.get(s) }
+            .Bag => { let s = rt.state.bag; rt.get(s) }
+            .Open => {
+                let s = rt.state.open
+                let open = num(rt.get(s))
+                let sw = std.mem.take(mut rt.state.portal)
+                let _ = if open == 1 { sw.update(mut rt, 1, build_portal) } else { sw.hide(mut rt) }
+                let sec = rt.state.portal_section
+                rt.state.dom.place(sec, plasma.web.NONE, sw)
+                rt.state.portal = move sw
+                .Nil
+            }
+            .Inside { .. } => { let s = rt.state.n; rt.get(s) }
+            .Release { .. } => .Nil,
+            .ClosePortal { .. } => .Nil,
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Name => {
+                let s = text(value)
+                let input = rt.state.input
+                let echo = rt.state.echo
+                rt.state.dom.set_prop(input, "value", s)
+                rt.state.dom.set_text(echo, "Hello, ${s}")
+            }
+            .Agree => {
+                let on = num(value) == 1
+                let c = rt.state.checkbox
+                let st = rt.state.status
+                let t = rt.state.status_text
+                rt.state.dom.set_flag(c, "checked", on)
+                rt.state.dom.toggle_class(st, "ok", on)
+                rt.state.dom.toggle_class(st, "bad", !on)
+                rt.state.dom.set_style(st, "color", if on { "green" } else { "red" })
+                rt.state.dom.set_text(t, if on { "yes" } else { "no" })
+            }
+            .Items => {
+                let b = rt.state.clear
+                if num(value) == 0 { rt.state.dom.set_attr(b, "disabled", "") } else { rt.state.dom.remove_attr(b, "disabled") }
+            }
+            .DynProps { el, text: t, tag } => {
+                let count = num(value)
+                let click = rt.state.click
+                let next: Vec<plasma.web.Prop> = [
+                    .Class("dynamic"),
+                    .Attr { name: "title", value: "t${tag}" },
+                    .Attr { name: "data-count", value: "${count}" },
+                    .On { event: click, handler: DYN, data: 0 },
+                ]
+                let prev = std.mem.take(mut rt.state.dyn_props)
+                rt.state.dom.spread(el, prev, next)
+                rt.state.dom.set_text(t, "dynamic ${count}")
+                rt.state.dyn_props = move next
+            }
+            .CompText { slot, letter } => rt.state.dom.set_text(slot, "${letter} x${num(value)}"),
+            .Bag => {
+                let next = bag_of(num(value))
+                let prev = std.mem.take(mut rt.state.bag_props)
+                let div = rt.state.spread_div
+                rt.state.dom.spread(div, prev, next)
+                rt.state.bag_props = move next
+            }
+            .Inside { slot } => rt.state.dom.set_text(slot, "inside ${num(value)}"),
+            _ => {}
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {
+        match k {
+            .Release { first, count } => rt.state.dom.release(first, count),
+            .ClosePortal { p, modal } => {
+                rt.state.dom.portal_close(p)
+                let n = rt.state.modal.slots
+                rt.state.dom.release(modal, n)
+            }
+            _ => {}
+        }
+    }
+}
+
+// ----- the parts that are made again ------------------------------------------------
+
+/// The <Dynamic> by tag: an element of the tag, its props spread on it.
+priv fn build_tag(mut rt: plasma.Runtime<Kind, Val, State>, tag: u64) -> Vec<u32> {
+    let el = rt.state.dom.element(TAGS[tag], plasma.web.HTML_NS)
+    let t = rt.state.dom.text_node("")
+    rt.state.dom.insert(el, plasma.web.NONE, [t])
+    rt.on_cleanup(Kind.Release { first: el, count: 1 })
+    rt.on_cleanup(Kind.Release { first: t, count: 1 })
+    // A new element has no props on it yet.
+    rt.state.dyn_props.clear()
+    rt.render_effect(Kind.DynProps { el, text: t, tag })
+    [el]
+}
+
+/// The <Dynamic> by component: A or B.
+priv fn build_comp(mut rt: plasma.Runtime<Kind, Val, State>, c: u64) -> Vec<u32> {
+    let t = if c == 0 { rt.state.a } else { rt.state.b }
+    let root = rt.state.dom.stamp(t)
+    rt.on_cleanup(Kind.Release { first: root, count: t.slots })
+    rt.render_effect(Kind.CompText { slot: root + 1, letter: if c == 0 { "A" } else { "B" } })
+    [root]
+}
+
+/// The <Portal> in the <Show>: its content in #modal-root, its events on
+/// to its section. Nothing of it is in the app's tree.
+priv fn build_portal(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64) -> Vec<u32> {
+    let mount = rt.state.modal_root
+    let host = rt.state.portal_section
+    let p = rt.state.dom.portal(mount, host)
+    let m = rt.state.dom.stamp(rt.state.modal)
+    let click = rt.state.click
+    rt.state.dom.handler(m + 1, click, INSIDE, 0)
+    rt.state.dom.insert(mount, p.end, [m])
+    rt.on_cleanup(Kind.ClosePortal { p, modal: m })
+    rt.render_effect(Kind.Inside { slot: m + 2 })
+    []
+}
+
+/// The `<For>` over the items.
+priv fn update_items(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let keys = rt.state.ids.clone()
+    let list = std.mem.take(mut rt.state.list)
+    list.update(mut rt, keys, build_item)
+    let ul = rt.state.ul
+    rt.state.dom.reconcile(ul, list.last, list.nodes, plasma.web.NONE, true)
+    let n = rt.state.item.slots
+    for k in 0..list.dead.len() { rt.state.dom.release(list.dead[k], n) }
+    rt.state.list = move list
+}
+
+priv fn build_item(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u64) -> u32 {
+    let li = rt.state.dom.stamp(rt.state.item)
+    let s = rt.state.items[index].clone()
+    rt.state.dom.set_text(li + 1, s)
+    li
+}
+
+// ----- handlers ---------------------------------------------------------------------
+
+priv fn bump(mut rt: plasma.Runtime<Kind, Val, State>, id: plasma.Id, by: u64, wrap: u64) {
+    let v = num(rt.get(id))
+    rt.set(id, .Num((v + by) % wrap))
+}
+
+priv fn items_changed(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let s = rt.state.items_sig
+    bump(mut rt, s, 1, 18446744073709551615)
+}
+
+/// Answers the handler's flags (`plasma.web.PREVENT`, `plasma.web.STOP`).
+priv fn on_event(mut rt: plasma.Runtime<Kind, Val, State>, handler: u32, move fields: str) -> u32 needs { bench.features.Log } {
+    let f = plasma.web.Pieces.read(move fields)
+    if handler == INPUT {
+        let v = f.next() ?? ""
+        let s = rt.state.name
+        rt.set(s, .Text(v))
+    } else if handler == KEY {
+        let key = f.next() ?? ""
+        let s = rt.state.name
+        let name = text(rt.get(s))
+        if key == "Enter" && name != "" {
+            log("enter ${name}")
+            rt.state.items.push(name.clone())
+            rt.state.ids.push(rt.state.next_id)
+            rt.state.next_id += 1
+            items_changed(mut rt)
+            rt.set(s, .Text(""))
+        }
+    } else if handler == AGREE {
+        let on = (f.next() ?? "") == "1"
+        let s = rt.state.agree
+        rt.set(s, .Num(if on { 1 } else { 0 }))
+        log(if on { "agree true" } else { "agree false" })
+    } else if handler == FOCUS {
+        let i = rt.state.input
+        rt.state.dom.call(i, "focus")
+    } else if handler == CLEAR {
+        rt.state.items.clear()
+        rt.state.ids.clear()
+        items_changed(mut rt)
+    } else if handler == NEXT {
+        let s = rt.state.tag
+        bump(mut rt, s, 1, 3)
+    } else if handler == DYN {
+        let s = rt.state.count
+        bump(mut rt, s, 1, 18446744073709551615)
+        let t = rt.state.tag
+        let tag = num(rt.get(t))
+        log("dynamic ${TAGS[tag]}")
+    } else if handler == SWAP {
+        let s = rt.state.comp
+        bump(mut rt, s, 1, 2)
+    } else if handler == BAG {
+        let s = rt.state.bag
+        bump(mut rt, s, 1, 2)
+    } else if handler == OPEN {
+        let s = rt.state.open
+        let open = num(rt.get(s))
+        log(if open == 0 { "open true" } else { "open false" })
+        rt.set(s, .Num(1 - open))
+    } else if handler == INSIDE {
+        log("inside")
+        let s = rt.state.n
+        bump(mut rt, s, 1, 18446744073709551615)
+    } else if handler == SECTION {
+        log("section")
+    } else if handler == FLAGS {
+        log("flags")
+    } else if handler == LINK {
+        log("link")
+        return plasma.web.PREVENT
+    } else if handler == STOP {
+        log("stop")
+        return plasma.web.STOP
+    }
+    0
+}
+
+// ----- the page -----------------------------------------------------------------------
+
+priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
+    // The DOM out of the state while the page is set up, back before the
+    // effects run.
+    let d = std.mem.replace(mut rt.state.dom, plasma.web.Dom.new())
+    let form = d.template(
+        "<section class=\"form\"><input class=\"name\"><p class=\"echo\">Hello, </p><label><input type=\"checkbox\" class=\"agree\">agree</label><div class=\"status\">no</div><button class=\"focus\">focus</button><ul class=\"items\"></ul><button class=\"clear\">clear</button></section>",
+        [[0], [1, 0], [2, 0], [3], [3, 0], [4], [5], [6]],
+    )
+    let dyn = d.template("<section class=\"dyn\"><button class=\"next\">next</button><button class=\"swap\">swap</button></section>", [[0], [1]])
+    let spread = d.template("<section class=\"spread\"><button class=\"bag\">bag</button><div>spread</div></section>", [[0], [1]])
+    let portal = d.template("<section class=\"portal\"><button class=\"open\">open</button></section>", [[0]])
+    let flags = d.template("<section class=\"flags\"><a class=\"link\" href=\"#moved\">link</a><button class=\"stop\">stop</button></section>", [[0], [1]])
+    rt.state.item = d.template("<li> </li>", [[0]])
+    rt.state.a = d.template("<em class=\"a\">A </em>", [[0]])
+    rt.state.b = d.template("<strong class=\"b\">B </strong>", [[0]])
+    rt.state.modal = d.template("<div class=\"modal\"><button class=\"inside\">inside </button></div>", [[0], [0, 0]])
+    let click = d.event("click")
+    let input = d.event_with("input", [plasma.web.FIELD_VALUE])
+    let keydown = d.event_with("keydown", [plasma.web.FIELD_KEY])
+    let change = d.event_direct("change", [plasma.web.FIELD_CHECKED])
+    rt.state.click = click
+    let f = d.stamp(form)
+    rt.state.input = f + 1
+    rt.state.echo = f + 2
+    rt.state.checkbox = f + 3
+    rt.state.status = f + 4
+    rt.state.status_text = f + 5
+    rt.state.ul = f + 7
+    rt.state.clear = f + 8
+    d.handler(f + 1, input, INPUT, 0)
+    d.handler(f + 1, keydown, KEY, 0)
+    d.handler(f + 3, change, AGREE, 0)
+    d.handler(f + 6, click, FOCUS, 0)
+    d.handler(f + 8, click, CLEAR, 0)
+    let y = d.stamp(dyn)
+    rt.state.dyn_section = y
+    rt.state.swap_button = y + 2
+    d.handler(y + 1, click, NEXT, 0)
+    d.handler(y + 2, click, SWAP, 0)
+    let s = d.stamp(spread)
+    rt.state.spread_div = s + 2
+    d.handler(s + 1, click, BAG, 0)
+    let p = d.stamp(portal)
+    rt.state.portal_section = p
+    d.handler(p, click, SECTION, 0)
+    d.handler(p + 1, click, OPEN, 0)
+    let g = d.stamp(flags)
+    d.handler(g, click, FLAGS, 0)
+    d.handler(g + 1, click, LINK, 0)
+    d.handler(g + 2, click, STOP, 0)
+    rt.state.modal_root = d.find("#modal-root")
+    d.insert(plasma.web.ROOT, plasma.web.NONE, [f, y, s, p, g])
+    rt.state.dom = move d
+    rt.state.name = rt.signal(.Text(""))
+    rt.state.agree = rt.signal(.Num(0))
+    rt.state.items_sig = rt.signal(.Num(0))
+    rt.state.tag = rt.signal(.Num(0))
+    rt.state.count = rt.signal(.Num(0))
+    rt.state.comp = rt.signal(.Num(0))
+    rt.state.bag = rt.signal(.Num(0))
+    rt.state.open = rt.signal(.Num(0))
+    rt.state.n = rt.signal(.Num(0))
+    rt.state.list = plasma.web.List.new(mut rt)
+    rt.state.dyn_tag = plasma.web.Swap.new(mut rt)
+    rt.state.dyn_comp = plasma.web.Swap.new(mut rt)
+    rt.state.portal = plasma.web.Swap.new(mut rt)
+    rt.render_effect(Kind.Name)
+    rt.render_effect(Kind.Agree)
+    rt.render_effect(Kind.Items)
+    rt.render_effect(Kind.DynTag)
+    rt.render_effect(Kind.Comp)
+    rt.render_effect(Kind.Bag)
+    rt.render_effect(Kind.Open)
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+priv fn none() -> plasma.Id { plasma.Id { index: 0, generation: 0 } }
+
+@export("app_start")
+pub fn app_start() -> u64 {
+    let t = plasma.web.Tpl { id: 0, slots: 0 }
+    let state = State {
+        dom: plasma.web.Dom.new(),
+        name: none(), agree: none(), items_sig: none(), tag: none(), count: none(), comp: none(), bag: none(), open: none(), n: none(),
+        items: [], ids: [], next_id: 1, list: std.Default.default<plasma.web.List>(),
+        dyn_tag: std.Default.default<plasma.web.Swap>(), dyn_comp: std.Default.default<plasma.web.Swap>(), portal: std.Default.default<plasma.web.Swap>(),
+        dyn_props: [], bag_props: [],
+        input: 0, echo: 0, checkbox: 0, status: 0, status_text: 0, ul: 0, clear: 0, dyn_section: 0, swap_button: 0, spread_div: 0, portal_section: 0, modal_root: 0,
+        item: t, a: t, b: t, modal: t, click: 0,
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    start(mut rt)
+    rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// An event: run its handler with the fields its event asked for, flush,
+/// apply the frame. Answers the handler's flags.
+@export("app_event")
+pub fn app_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let r = provide { bench.features.Log } { on_event(mut app.rt, handler, std.text.from_utf8_lossy(fields)) }
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+    r
+}
+
+pub fn root() {}

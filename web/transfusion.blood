@@ -516,22 +516,22 @@ pub fn Transfusion.take(mut p: Transfusion, key: str) -> Option<Json> {
     .Some(Json { s: p.s[a..e].clone(), i: 0, n: e - a, depth: 0, bad: false })
 }
 
-// ----- what the markup holds --------------------------------------------------------
+// ----- NUL-separated pieces ----------------------------------------------------
 
-/// Text the page's markup holds, for fields a payload leaves out rather
-/// than send twice (a comment's content, which its node shows): the client
-/// gathers it from the nodes it claims, each piece followed by a NUL
-/// (`withParts`), in the order the payload lists the values it fills. A
-/// parsed page has no NUL in it.
-pub struct Held {
+/// Text from JS in pieces, each followed by a NUL: what the page's markup
+/// holds that a payload leaves out rather than send twice (a comment's
+/// content, which its node shows: the client gathers it from the nodes it
+/// claims, in the order the payload lists the values it fills), or an
+/// event's fields (`Dom.event_with`). A parsed page has no NUL in it.
+pub struct Pieces {
     s: str
     i: u64
 }
 
-pub fn Held.read(move s: str) -> Held { Held { s, i: 0 } }
+pub fn Pieces.read(move s: str) -> Pieces { Pieces { s, i: 0 } }
 
 /// The next piece (none past the last).
-pub fn Held.next(mut h: Held) -> Option<str> {
+pub fn Pieces.next(mut h: Pieces) -> Option<str> {
     let n = std.text.len(h.s)
     if h.i >= n { return .None }
     let e = std.text.find_byte_in(h.s, h.i, n, 0)
@@ -541,4 +541,4 @@ pub fn Held.next(mut h: Held) -> Option<str> {
 }
 
 /// Whether every piece was taken.
-pub fn Held.done(h: Held) -> bool { h.i >= std.text.len(h.s) }
+pub fn Pieces.done(h: Pieces) -> bool { h.i >= std.text.len(h.s) }

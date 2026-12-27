@@ -1,3 +1,3 @@
 Workspace {
-    members: ["plasma", "web", "web/host", "bench", "bench/oracle", "bench/web/ssr/plasma", "bench/web/dom/plasma", "bench/web/hydrate/plasma", "bench/hackernews/plasma/app", "bench/hackernews/plasma/server", "bench/hackernews/plasma/client", "bench/transfusion"]
+    members: ["plasma", "web", "web/host", "bench", "bench/oracle", "bench/web/ssr/plasma", "bench/web/dom/plasma", "bench/web/hydrate/plasma", "bench/web/features/plasma", "bench/web/todomvc/plasma", "bench/hackernews/plasma/app", "bench/hackernews/plasma/server", "bench/hackernews/plasma/client", "bench/transfusion"]
 }

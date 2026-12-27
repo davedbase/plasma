@@ -1,0 +1,13 @@
+/// TodoMVC on Plasma, for bench/web/todomvc/lab.mjs.
+Package {
+    name: "bench-todomvc"
+    src: "."
+    entry: "bench.todomvc.root"
+    deps: [
+        Dep { name: "plasma-web", source: .Path { path: "../../../../web" } },
+        Dep { name: "plasma-web-host", source: .Path { path: "../../../../web/host" }, allow_ffi: true },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["app_*"] }
+}
