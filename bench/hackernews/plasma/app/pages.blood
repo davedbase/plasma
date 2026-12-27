@@ -1,0 +1,224 @@
+namespace hn
+
+// The example's pages, as its server writes them (components/nav.tsx,
+// story.tsx, comment.tsx; routes/stories.tsx, story.tsx, user.tsx), without
+// Solid's hydration keys and markers: Plasma's client needs neither. The
+// parts a view redraws on its own when its data changes (a feed's nav and
+// stories, a story's header and comments, a user) are written by their own
+// functions, for the client's render effects.
+
+/// The header, with the link for `path` marked as the router marks it.
+pub fn nav(mut h: plasma.web.Html, path: str) {
+    h.raw("<header class=\"header\"><nav class=\"inner\">")
+    nav_link(mut h, path, "/", "HN")
+    nav_link(mut h, path, "/new", "New")
+    nav_link(mut h, path, "/show", "Show")
+    nav_link(mut h, path, "/ask", "Ask")
+    nav_link(mut h, path, "/job", "Jobs")
+    h.raw("<a class=\"github\" href=\"http://github.com/solidjs/solid\" target=\"_blank\" rel=\"noreferrer\">Built with Solid</a></nav></header>")
+}
+
+priv fn nav_link(mut h: plasma.web.Html, path: str, href: str, text: str) {
+    h.raw("<a href=\"")
+    h.raw(href)
+    h.raw(if path == href { "\" data-active aria-current=\"page\"><strong>" } else { "\"><strong>" })
+    h.raw(text)
+    h.raw("</strong></a>")
+}
+
+/// A feed's page: `stories` is what the API gave for it.
+pub fn stories_view(mut h: plasma.web.Html, kind: str, page: u64, stories: [hn.Story]) {
+    h.raw("<div class=\"news-view\"><div class=\"news-list-nav\">")
+    feed_nav(mut h, kind, page, stories.len())
+    h.raw("</div><main class=\"news-list\">")
+    story_items(mut h, stories)
+    h.raw("</main></div>")
+}
+
+/// What is in a feed's `news-list-nav`: its prev and more links, and the
+/// page number (`count` stories on this page).
+pub fn feed_nav(mut h: plasma.web.Html, kind: str, page: u64, count: u64) {
+    if page > 1 {
+        h.raw("<a class=\"page-link\" href=\"/")
+        h.attr_value(kind)
+        h.raw("?page=")
+        h.int((page - 1).to_i64())
+        h.raw("\" aria-label=\"Previous Page\">&lt; prev</a>")
+    } else {
+        h.raw("<span class=\"page-link disabled\" aria-disabled=\"true\">&lt; prev</span>")
+    }
+    h.raw("<span>page ")
+    h.int(page.to_i64())
+    h.raw("</span>")
+    if count >= 29 {
+        h.raw("<a class=\"page-link\" href=\"/")
+        h.attr_value(kind)
+        h.raw("?page=")
+        h.int((page + 1).to_i64())
+        h.raw("\" aria-label=\"Next Page\">more ></a>")
+    } else {
+        h.raw("<span class=\"page-link disabled\" aria-disabled=\"true\">more ></span>")
+    }
+}
+
+/// A feed's stories (what is in its `news-list`).
+pub fn story_items(mut h: plasma.web.Html, stories: [hn.Story]) {
+    for k in 0..stories.len() { story_item(mut h, stories[k]) }
+}
+
+priv fn story_link(mut h: plasma.web.Html, id: u64) {
+    h.raw("<a href=\"/stories/")
+    h.int(id.to_i64())
+    h.raw("\">")
+}
+
+/// One story in a feed (components/story.tsx).
+pub fn story_item(mut h: plasma.web.Html, s: hn.Story) {
+    h.raw("<li class=\"news-item\"><span class=\"score\">")
+    h.int(s.points.to_i64())
+    h.raw("</span><span class=\"title\">")
+    if s.url != "" {
+        h.raw("<a href=\"")
+        h.attr_value(s.url)
+        h.raw("\" target=\"_blank\" rel=\"noreferrer\">")
+        h.text(s.title)
+        h.raw("</a><span class=\"host\"> (")
+        h.text(s.domain)
+        h.raw(")</span>")
+    } else {
+        story_link(mut h, s.id)
+        h.text(s.title)
+        h.raw("</a>")
+    }
+    h.raw("</span><br><span class=\"meta\">")
+    if s.kind != "job" {
+        h.raw("by <a href=\"/users/")
+        h.attr_value(s.user)
+        h.raw("\">")
+        h.text(s.user)
+        h.raw("</a> ")
+        h.text(s.time_ago)
+        h.raw(" | ")
+        story_link(mut h, s.id)
+        if s.comments_count != 0 {
+            h.int(s.comments_count.to_i64())
+            h.raw(" comments")
+        } else {
+            h.raw("discuss")
+        }
+        h.raw("</a>")
+    } else {
+        story_link(mut h, s.id)
+        h.text(s.time_ago)
+        h.raw("</a>")
+    }
+    h.raw("</span>")
+    if s.kind != "link" {
+        h.raw(" <span class=\"label\">")
+        h.text(s.kind)
+        h.raw("</span>")
+    }
+    h.raw("</li>")
+}
+
+/// A story and its comments (routes/story.tsx).
+pub fn story_view(mut h: plasma.web.Html, s: hn.Story) {
+    h.raw("<div class=\"item-view\"><div class=\"item-view-header\">")
+    story_header(mut h, s)
+    h.raw("</div><div class=\"item-view-comments\"><p class=\"item-view-comments-header\">")
+    comments_header(mut h, s)
+    h.raw("</p><ul class=\"comment-children\">")
+    comments(mut h, s.comments)
+    h.raw("</ul></div></div>")
+}
+
+/// What is in a story's `item-view-header`.
+pub fn story_header(mut h: plasma.web.Html, s: hn.Story) {
+    h.raw("<a href=\"")
+    h.attr_value(s.url)
+    h.raw("\" target=\"_blank\"><h1>")
+    h.text(s.title)
+    h.raw("</h1></a>")
+    if s.domain != "" {
+        h.raw("<span class=\"host\">(")
+        h.text(s.domain)
+        h.raw(")</span>")
+    }
+    h.raw("<p class=\"meta\">")
+    h.int(s.points.to_i64())
+    h.raw(" points | by <a href=\"/users/")
+    h.attr_value(s.user)
+    h.raw("\">")
+    h.text(s.user)
+    h.raw("</a> ")
+    h.text(s.time_ago)
+    h.raw("</p>")
+}
+
+/// The text of a story's `item-view-comments-header`.
+pub fn comments_header(mut h: plasma.web.Html, s: hn.Story) {
+    if s.comments_count != 0 {
+        h.int(s.comments_count.to_i64())
+        h.raw(" comments")
+    } else {
+        h.raw("No comments yet.")
+    }
+}
+
+/// Comments, in order (what is in a `comment-children` list).
+pub fn comments(mut h: plasma.web.Html, cs: [hn.Comment]) {
+    for k in 0..cs.len() { comment(mut h, cs[k]) }
+}
+
+/// A comment and its replies (components/comment.tsx); its content is
+/// HTML from the API, written as it is (`innerHTML`).
+pub fn comment(mut h: plasma.web.Html, c: hn.Comment) {
+    h.raw("<li class=\"comment\"><div class=\"by\"><a href=\"/users/")
+    match c.user {
+        .Some(u) => {
+            h.attr_value(u)
+            h.raw("\">")
+            h.text(u)
+        }
+        .None => h.raw("undefined\">"),
+    }
+    h.raw("</a> ")
+    h.text(c.time_ago)
+    h.raw("</div><div class=\"text\">")
+    h.raw(c.content)
+    h.raw("</div>")
+    if c.comments.len() != 0 {
+        h.raw("<details class=\"toggle\" open><summary><span class=\"open-label\">[-]</span><span class=\"closed-label\">[+] comments collapsed</span></summary><ul class=\"comment-children\">")
+        comments(mut h, c.comments)
+        h.raw("</ul></details>")
+    }
+    h.raw("</li>")
+}
+
+/// A user (routes/user.tsx).
+pub fn user_view(mut h: plasma.web.Html, u: hn.User) {
+    h.raw("<div class=\"user-view\">")
+    user_body(mut h, u)
+    h.raw("</div>")
+}
+
+/// What is in a `user-view`.
+pub fn user_body(mut h: plasma.web.Html, u: hn.User) {
+    h.raw("<h1>User : ")
+    h.text(u.id)
+    h.raw("</h1><ul class=\"meta\"><li><span class=\"label\">Created:</span> ")
+    h.int(u.created.to_i64())
+    h.raw("</li><li><span class=\"label\">Karma:</span> ")
+    h.int(u.karma)
+    h.raw("</li>")
+    if u.about != "" {
+        h.raw("<li class=\"about\">")
+        h.raw(u.about)
+        h.raw("</li>")
+    }
+    h.raw("</ul><p class=\"links\"><a href=\"https://news.ycombinator.com/submitted?id=")
+    h.attr_value(u.id)
+    h.raw("\">submissions</a> | <a href=\"https://news.ycombinator.com/threads?id=")
+    h.attr_value(u.id)
+    h.raw("\">comments</a></p>")
+}

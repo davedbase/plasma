@@ -1,0 +1,75 @@
+namespace bench.ssr
+
+// The probe page of bench/web/ssr/page.jsx, written as Solid's compiled
+// server template writes it: static parts, escaped values.
+
+priv const A: [str; 10] = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint"]
+priv const C: [str; 10] = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black"]
+priv const N: [str; 10] = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger"]
+
+pub struct Row {
+    id: i64
+    label: str
+}
+
+pub fn rows(count: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..count {
+        out.push(Row { id: (i + 1).to_i64(), label: "${A[i % 10]} ${C[(i * 7) % 10]} ${N[(i * 3) % 10]}" })
+    }
+    out
+}
+
+pub fn page(mut h: plasma.web.Html, rows: Vec<Row>, selected: i64) {
+    h.raw("<div class=\"container\"><h1>SSR probe &amp; table</h1><table class=\"table table-hover table-striped test-data\"><tbody>")
+    for k in 0..rows.len() {
+        h.raw("<tr")
+        h.attr("class", if rows[k].id == selected { .Some("danger") } else { .None })
+        h.raw("><td class=\"col-md-1\">")
+        h.int(rows[k].id)
+        h.raw("</td><td class=\"col-md-4\"><a>")
+        h.text(rows[k].label)
+        h.raw("</a></td><td class=\"col-md-1\"><a><span class=\"glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></a></td><td class=\"col-md-6\"></td></tr>")
+    }
+    h.raw("</tbody></table></div>")
+}
+
+pub struct Probe {
+    rows: Vec<Row>
+    /// The last page rendered.
+    html: str
+    /// How big the last page was: the next starts with that much room.
+    size: u64
+}
+
+@export("ssr_setup")
+pub fn ssr_setup(count: u32) -> u64 {
+    std.hot.box_new<Probe>(Probe { rows: rows(count.to_u64()), html: "", size: 1024 })
+}
+
+/// Render the page `n` times (each into a new string, as Solid's
+/// `renderToString` makes one); answers the last one's length.
+@export("ssr_render")
+pub fn ssr_render(handle: u64, n: u32) -> u32 {
+    let p = std.hot.box_take<Probe>(handle)
+    for _ in 0..n.to_u64() {
+        let h = plasma.web.Html.new(p.size)
+        page(mut h, p.rows, 5)
+        p.size = h.len()
+        p.html = h.finish()
+    }
+    let len = p.size.to_u32()
+    std.hot.box_put<Probe>(handle, move p)
+    len
+}
+
+/// Byte `i` of the last page (to check it against Solid's).
+@export("ssr_byte")
+pub fn ssr_byte(handle: u64, i: u32) -> u32 {
+    let p = std.hot.box_take<Probe>(handle)
+    let b = std.text.byte(p.html, i.to_u64()).to_u32()
+    std.hot.box_put<Probe>(handle, move p)
+    b
+}
+
+pub fn root() {}

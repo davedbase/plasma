@@ -1,0 +1,7 @@
+/// Runs the differential test's random programs on Plasma (see diff.mjs).
+Package {
+    name: "oracle-plasma"
+    src: "."
+    entry: "oracle.main"
+    deps: [Dep { name: "plasma", source: .Path { path: "../../plasma" } }]
+}

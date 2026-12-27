@@ -1,0 +1,610 @@
+namespace hn.client
+
+// The hackernews client: the example's components, hydrated from the
+// server's page and the data it was rendered from, and live from then on.
+//
+// Hydration reads the page's Transfusion payload (web/transfusion.blood)
+// into the query cache, as Solid's router seeds its `query` cache from
+// seroval's, and builds the component tree over the server's nodes: the
+// nav's links, the page's view (made again when the route's kind changes),
+// and in each view its parts as render effects over the shown data. Every
+// story and every comment is a row: an owner of its own holding its nodes,
+// a comment's replies under it, as `<For>` makes them. Rows are keyed by
+// the data they show (Solid's `<For>` keys by reference), so new data is
+// new rows.
+//
+// Navigation: client.js intercepts the app's links and the history, and
+// preloads a link on hover, focus or touch (the example's `intentPreload`).
+// `hn_go` shows a route from the cache when its data is fresh (5 s; 3
+// minutes going back or forward: Solid's query cache rules) and otherwise
+// asks JS for it (`hn_fetch`). The old view stays until the data lands
+// (`hn_loaded`), as it does in Solid. A view, or a part of one whose data
+// changed, is written as HTML by the server's own page code and then
+// claimed, as hydration claims the server's.
+
+pub extern service Net {
+    /// Fetch `url` (JS fetches a URL once at a time), and answer with
+    /// `hn_loaded`.
+    fn fetch(url: [u8]) = "hn_fetch"
+}
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Flag(bool)
+    Num(u64)
+}
+
+pub enum Kind {
+    /// Nav link `k` (its slot): marked while it is the current path's.
+    Active { k: u32, slot: u32 }
+    /// Memo: the shown data's kind (0 a feed, 1 a story, 2 a user, 3 none,
+    /// 4 not come yet).
+    RouteKind
+    /// The page's view, made for the route's kind.
+    Page
+    /// A feed's prev and more links and its page number.
+    FeedNav { slot: u32 }
+    /// A feed's stories, a row each.
+    FeedRows { slot: u32 }
+    /// A story's header, and its comment count.
+    StoryHead { slot: u32, count: u32 }
+    /// A story's comments, a row each, replies under the comments they answer.
+    Comments { slot: u32 }
+    /// A user.
+    UserView { slot: u32 }
+    /// Cleanup: a row's or a view's slots go back.
+    Release { first: u32, count: u32 }
+}
+
+@derive(Default)
+pub enum Data {
+    @std.Default(default)
+    Missing
+    /// Streamed, not come yet: the view's place has its fallback.
+    Pending
+    Stories(Vec<hn.Story>)
+    Story(hn.Story)
+    User(hn.User)
+}
+
+/// A query's data in the cache, under its API path.
+pub struct Entry {
+    key: str
+    gen: u64
+    /// When it was asked for (ms on the page's clock).
+    stamp: u32
+    data: Data
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    /// Which of the nav's links is the current path's (5: none).
+    current: plasma.Id
+    /// The shown data's generation.
+    view: plasma.Id
+    kind: plasma.Id
+    /// The page's container.
+    page: u32
+    /// The shown route, and its data's generation.
+    route: hn.Route
+    shown: u64
+    cache: Vec<Entry>
+    gens: u64
+    /// The navigation waiting for its data ("": none).
+    pending: str
+    /// The key a streamed page's view waits for ("": none).
+    streaming: str
+    /// The entry whose story's comments' content is still only in the
+    /// markup (`hn.write_story_held` left it out of the payload; `hn_held`
+    /// takes it from there): its generation, 0 if none.
+    held: u64 = 0
+    pending_route: hn.Route
+    pending_nav: u64
+    // The views' and rows' shapes, for claims.
+    feed: plasma.web.Tpl
+    item: plasma.web.Tpl
+    story: plasma.web.Tpl
+    leaf: plasma.web.Tpl
+    parent: plasma.web.Tpl
+    user: plasma.web.Tpl
+}
+
+/// How long data is fresh for a navigation, and kept for back and forward.
+priv const FRESH: u32 = 5000
+priv const KEEP: u32 = 180000
+
+priv const NAV: [str; 5] = ["/", "/new", "/show", "/ask", "/job"]
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Active { k, .. } => {
+                let c = rt.state.current
+                .Flag(rt.get(c) == .Num(k.to_u64()))
+            }
+            .RouteKind => {
+                let i = shown_entry(mut rt)
+                if i == rt.state.cache.len() { return .Num(3) }
+                match rt.state.cache[i].data {
+                    .Stories(_) => .Num(0),
+                    .Story(_) => .Num(1),
+                    .User(_) => .Num(2),
+                    .Missing => .Num(3),
+                    .Pending => .Num(4),
+                }
+            }
+            .Page => {
+                build_page(mut rt)
+                .Nil
+            }
+            .FeedRows { slot } => {
+                feed_rows(mut rt, slot)
+                .Nil
+            }
+            .Comments { slot } => {
+                comment_rows(mut rt, slot)
+                .Nil
+            }
+            .FeedNav { .. } => .Num(shown_entry(mut rt)),
+            .StoryHead { .. } => .Num(shown_entry(mut rt)),
+            .UserView { .. } => .Num(shown_entry(mut rt)),
+            .Release { .. } => .Nil,
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Active { slot, .. } => {
+                if value == .Flag(true) {
+                    rt.state.dom.set_attr(slot, "data-active", "")
+                    rt.state.dom.set_attr(slot, "aria-current", "page")
+                } else {
+                    rt.state.dom.remove_attr(slot, "data-active")
+                    rt.state.dom.remove_attr(slot, "aria-current")
+                }
+            }
+            .FeedNav { slot } => { if value is .Num(i) { feed_nav(mut rt, slot, i) } }
+            .StoryHead { slot, count } => { if value is .Num(i) { story_head(mut rt, slot, count, i) } }
+            .UserView { slot } => { if value is .Num(i) { user_view(mut rt, slot, i) } }
+            _ => {}
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {
+        if k is .Release { first, count } { rt.state.dom.release(first, count) }
+    }
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+// ----- the cache ---------------------------------------------------------------------
+
+/// The shown data's entry, tracked (the cache's length for none).
+priv fn shown_entry(mut rt: plasma.Runtime<Kind, Val, State>) -> u64 {
+    let v = rt.state.view
+    let g = match rt.get(v) { .Num(g) => g, _ => 0 }
+    entry_of(rt.state, g)
+}
+
+priv fn entry_of(s: State, g: u64) -> u64 {
+    for i in 0..s.cache.len() { if s.cache[i].gen == g { return i } }
+    s.cache.len()
+}
+
+/// `key`'s newest entry if it may be shown now (the cache's length if
+/// not): fresh, or kept, going back or forward. A streamed view's entry
+/// before its data comes is not one.
+priv fn fresh(s: State, key: str, native: bool, now: u32) -> u64 {
+    let n = s.cache.len()
+    let best = n
+    for i in 0..n {
+        if s.cache[i].key == key && !(s.cache[i].data is .Pending) && (best == n || s.cache[i].gen > s.cache[best].gen) { best = i }
+    }
+    if best == n { return n }
+    let age = if now > s.cache[best].stamp { now - s.cache[best].stamp } else { 0 }
+    if age < FRESH || (native && age < KEEP) { best } else { n }
+}
+
+/// Put `key`'s data in the cache: answers its entry. It takes the place of
+/// an older entry of the same key, or of one past keeping, unless that is
+/// the one shown.
+priv fn store(mut s: State, move key: str, stamp: u32, move data: Data) -> u64 {
+    s.gens += 1
+    let g = s.gens
+    for i in 0..s.cache.len() {
+        let age = if stamp > s.cache[i].stamp { stamp - s.cache[i].stamp } else { 0 }
+        if s.cache[i].gen != s.shown && (s.cache[i].key == key || age >= KEEP) {
+            s.cache[i] = Entry { key, gen: g, stamp, data }
+            return i
+        }
+    }
+    s.cache.push(Entry { key, gen: g, stamp, data })
+    s.cache.len() - 1
+}
+
+/// The data's shape for an API path: 0 a feed, 1 a story, 2 a user.
+priv fn shape_of(key: str) -> u32 {
+    let n = std.text.len(key)
+    if n > 10 && key[0..10] == "/api/item/" { 1 } else if n > 10 && key[0..10] == "/api/user/" { 2 } else { 0 }
+}
+
+/// Data of `shape` from a reader at it: what does not read is a feed with
+/// no stories, or nothing (as the server shows a route without data).
+priv fn data_from(shape: u32, move j: plasma.web.Json) -> Data {
+    if shape == 1 {
+        match hn.take_story(move j) { .Some(s) => .Story(s), .None => .Missing }
+    } else if shape == 2 {
+        match hn.take_user(move j) { .Some(u) => .User(u), .None => .Missing }
+    } else {
+        .Stories(hn.take_stories(move j) ?? [])
+    }
+}
+
+/// Show cache entry `i` for route `r`, its nav link `nav`.
+priv fn show(mut rt: plasma.Runtime<Kind, Val, State>, i: u64, move r: hn.Route, nav: u64) {
+    let g = rt.state.cache[i].gen
+    rt.state.route = move r
+    rt.state.shown = g
+    rt.state.pending = ""
+    let v = rt.state.view
+    rt.set(v, .Num(g))
+    let c = rt.state.current
+    rt.set(c, .Num(nav))
+    rt.flush()
+}
+
+// ----- the views ----------------------------------------------------------------------
+
+/// The page's view for the route's kind. Hydrating, it claims the server's;
+/// otherwise it writes the view's HTML into the page and claims that.
+priv fn build_page(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let kc = rt.state.kind
+    let kind = match rt.get(kc) { .Num(k) => k, _ => 3 }
+    let page = rt.state.page
+    let own = !rt.state.dom.claiming
+    if own {
+        let i = entry_of(rt.state, rt.state.shown)
+        let at = rt.state.dom.text_len()
+        let h = rt.state.dom.html_begin()
+        if i < rt.state.cache.len() {
+            match rt.state.cache[i].data {
+                .Stories(v) => {
+                    if rt.state.route is .Stories { kind, page } { hn.stories_view(mut h, kind, page, v) }
+                }
+                .Story(s) => hn.story_view(mut h, s),
+                .User(u) => hn.user_view(mut h, u),
+                _ => {}
+            }
+        }
+        rt.state.dom.html_end(page, at, move h)
+        rt.state.dom.hydrate(page)
+    } else {
+        rt.state.dom.claim_from(page)
+    }
+    if kind == 0 {
+        let v = rt.state.dom.stamp(rt.state.feed)
+        rt.on_cleanup(Kind.Release { first: v, count: rt.state.feed.slots })
+        rt.render_effect(Kind.FeedNav { slot: v + 1 })
+        rt.render_effect(Kind.FeedRows { slot: v + 2 })
+    } else if kind == 1 {
+        let v = rt.state.dom.stamp(rt.state.story)
+        rt.on_cleanup(Kind.Release { first: v, count: rt.state.story.slots })
+        rt.render_effect(Kind.StoryHead { slot: v + 1, count: v + 2 })
+        rt.render_effect(Kind.Comments { slot: v + 3 })
+    } else if kind == 2 {
+        let v = rt.state.dom.stamp(rt.state.user)
+        rt.on_cleanup(Kind.Release { first: v, count: rt.state.user.slots })
+        rt.render_effect(Kind.UserView { slot: v })
+    }
+    if own { rt.state.dom.hydrated() }
+}
+
+priv fn feed_nav(mut rt: plasma.Runtime<Kind, Val, State>, slot: u32, i: u64) {
+    if rt.state.dom.claiming || i >= rt.state.cache.len() { return }
+    let .Stories(v) = rt.state.cache[i].data else { return }
+    let .Stories { kind, page } = rt.state.route else { return }
+    let at = rt.state.dom.text_len()
+    let h = rt.state.dom.html_begin()
+    hn.feed_nav(mut h, kind, page, v.len())
+    rt.state.dom.html_end(slot, at, move h)
+}
+
+priv fn story_head(mut rt: plasma.Runtime<Kind, Val, State>, slot: u32, count: u32, i: u64) {
+    if rt.state.dom.claiming || i >= rt.state.cache.len() { return }
+    let .Story(s) = rt.state.cache[i].data else { return }
+    let at = rt.state.dom.text_len()
+    let h = rt.state.dom.html_begin()
+    hn.story_header(mut h, s)
+    rt.state.dom.html_end(slot, at, move h)
+    let at = rt.state.dom.text_len()
+    let h = rt.state.dom.html_begin()
+    hn.comments_header(mut h, s)
+    rt.state.dom.html_end(count, at, move h)
+}
+
+priv fn user_view(mut rt: plasma.Runtime<Kind, Val, State>, slot: u32, i: u64) {
+    if rt.state.dom.claiming || i >= rt.state.cache.len() { return }
+    let .User(u) = rt.state.cache[i].data else { return }
+    let at = rt.state.dom.text_len()
+    let h = rt.state.dom.html_begin()
+    hn.user_body(mut h, u)
+    rt.state.dom.html_end(slot, at, move h)
+}
+
+/// A feed's rows. Made with the view, they claim what it wrote; made again
+/// for new data, their HTML goes in first.
+priv fn feed_rows(mut rt: plasma.Runtime<Kind, Val, State>, slot: u32) {
+    let i = shown_entry(mut rt)
+    if i >= rt.state.cache.len() { return }
+    let n = match rt.state.cache[i].data { .Stories(v) => v.len(), _ => { return } }
+    let own = !rt.state.dom.claiming
+    if own {
+        let at = rt.state.dom.text_len()
+        let h = rt.state.dom.html_begin()
+        if rt.state.cache[i].data is .Stories(v) { hn.story_items(mut h, v) }
+        rt.state.dom.html_end(slot, at, move h)
+        rt.state.dom.hydrate(slot)
+    } else {
+        rt.state.dom.claim_from(slot)
+    }
+    let o = rt.root { _rt, move o => o }
+    for _k in 0..n {
+        let s = rt.enter_root(o)
+        let li = rt.state.dom.stamp(rt.state.item)
+        rt.on_cleanup(Kind.Release { first: li, count: 1 })
+        rt.leave(s)
+    }
+    if own { rt.state.dom.hydrated() }
+}
+
+/// A story's comment rows, as `feed_rows`.
+priv fn comment_rows(mut rt: plasma.Runtime<Kind, Val, State>, slot: u32) {
+    let i = shown_entry(mut rt)
+    if i >= rt.state.cache.len() { return }
+    if !(rt.state.cache[i].data is .Story(_)) { return }
+    let own = !rt.state.dom.claiming
+    if own {
+        let at = rt.state.dom.text_len()
+        let h = rt.state.dom.html_begin()
+        if rt.state.cache[i].data is .Story(s) { hn.comments(mut h, s.comments) }
+        rt.state.dom.html_end(slot, at, move h)
+        rt.state.dom.hydrate(slot)
+    } else {
+        rt.state.dom.claim_from(slot)
+    }
+    let o = rt.root { _rt, move o => o }
+    // The rows need only the tree's shape, and the runtime while they are
+    // made: the data is out of the cache meanwhile.
+    let data = std.mem.take(mut rt.state.cache[i].data)
+    if data is .Story(s) { claim_comments(mut rt, o, slot, s.comments) }
+    rt.state.cache[i].data = move data
+    if own { rt.state.dom.hydrated() }
+}
+
+/// A row for each of `cs` under `owner`, claiming `ul`'s children.
+priv fn claim_comments(mut rt: plasma.Runtime<Kind, Val, State>, owner: plasma.Id, ul: u32, cs: [hn.Comment]) {
+    for k in 0..cs.len() {
+        let s = rt.enter_root(owner)
+        if cs[k].comments.len() == 0 {
+            let li = rt.state.dom.stamp(rt.state.leaf)
+            rt.on_cleanup(Kind.Release { first: li, count: 1 })
+        } else {
+            let li = rt.state.dom.stamp(rt.state.parent)
+            rt.on_cleanup(Kind.Release { first: li, count: 2 })
+            rt.state.dom.claim_from(li + 1)
+            claim_comments(mut rt, s.root, li + 1, cs[k].comments)
+            rt.state.dom.claim_from(ul)
+        }
+        rt.leave(s)
+    }
+}
+
+// ----- the exports ---------------------------------------------------------------------
+
+/// Which nav link is `path`'s (its query left out): 5 for none.
+priv fn nav_of(p: str) -> u64 {
+    let n = std.text.len(p)
+    let q = n
+    for i in 0..n { if std.text.byte(p, i) == 63 { q = i; break } }
+    let path = p[0..q]
+    for k in 0..5u64 { if path == NAV[k] { return k } }
+    5
+}
+
+/// Hydrate the server's page for `path` in the body, from the page's
+/// Transfusion payloads (`transfusion`, as plasma-web.js gathers them);
+/// `pending`: the page is streamed and its view has not come (`hn_fill`
+/// hydrates it). `now` is the page's clock. Answers the app's handle. A
+/// story's comments' content comes after, with `hn_held`.
+@export("hn_hydrate")
+pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 {
+    let none = plasma.web.Tpl { id: 0, slots: 0 }
+    let state = State {
+        dom: plasma.web.Dom.new(), current: plasma.Id { index: 0, generation: 0 }, view: plasma.Id { index: 0, generation: 0 },
+        kind: plasma.Id { index: 0, generation: 0 }, page: 0, route: .NotFound, shown: 0, cache: [], gens: 0,
+        pending: "", pending_route: .NotFound, pending_nav: 5, streaming: "",
+        feed: none, item: none, story: none, leaf: none, parent: none, user: none,
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    let p = std.text.from_utf8_lossy(path)
+    let r = hn.route(p)
+    let key = hn.api(r)
+    let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(transfusion))
+    let data = match tf.take(key) {
+        .Some(j) => data_from(shape_of(key), move j),
+        .None => if pending == 1 { Data.Pending } else { Data.Missing },
+    }
+    if data is .Pending { rt.state.streaming = key.clone() }
+    let story = data is .Story
+    let i = store(mut rt.state, move key, now, move data)
+    rt.state.shown = rt.state.cache[i].gen
+    if story { rt.state.held = rt.state.shown }
+    rt.state.route = move r
+    rt.state.current = rt.signal(.Num(nav_of(p)))
+    rt.state.view = rt.signal(.Num(rt.state.shown))
+    rt.state.kind = rt.memo(Kind.RouteKind)
+    // The header (its links are holes 0-4) and the page's container; then
+    // the views' and rows' shapes: a claim walks only the holes, so a
+    // shape is its root and the nodes Wasm holds.
+    let header = rt.state.dom.template(
+        "<header class=\"header\"><nav class=\"inner\"><a></a><a></a><a></a><a></a><a></a></nav></header>",
+        [[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]],
+    )
+    let page = rt.state.dom.template("<div class=\"page\"></div>", [])
+    // div.news-view > div.news-list-nav, main.news-list
+    rt.state.feed = rt.state.dom.template("<div><div></div><main></main></div>", [[0], [1]])
+    rt.state.item = rt.state.dom.template("<li></li>", [])
+    // div.item-view > div.item-view-header, div.item-view-comments > p, ul
+    rt.state.story = rt.state.dom.template("<div><div></div><div><p></p><ul></ul></div></div>", [[0], [1, 0], [1, 1]])
+    // li.comment > div.by, div.text, details > summary, ul
+    rt.state.leaf = rt.state.dom.template("<li></li>", [])
+    rt.state.parent = rt.state.dom.template("<li><div></div><div></div><details><summary></summary><ul></ul></details></li>", [[2, 1]])
+    rt.state.user = rt.state.dom.template("<div></div>", [])
+    rt.state.dom.hydrate(plasma.web.ROOT)
+    let h = rt.state.dom.stamp(header)
+    rt.state.page = rt.state.dom.stamp(page)
+    for k in 0..5u32 { rt.render_effect(Kind.Active { k, slot: h + 1 + k }) }
+    rt.render_effect(Kind.Page)
+    rt.state.dom.hydrated()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// A streamed page's view has come: the server's fill put it in the page,
+/// and its payload is in `transfusion`. If the page still shows the
+/// fallback, its view is hydrated over what the fill put in, and its data
+/// goes into the cache. If not, a story's is let go: the fill was dropped,
+/// so no page holds its comments' content.
+@export("hn_fill")
+pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let key = std.mem.take(mut app.rt.state.streaming)
+    if key != "" {
+        let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(transfusion))
+        let data = match tf.take(key) { .Some(j) => data_from(shape_of(key), move j), .None => Data.Missing }
+        let i = entry_of(app.rt.state, app.rt.state.shown)
+        let waiting = i < app.rt.state.cache.len() && app.rt.state.cache[i].data is .Pending
+        let story = data is .Story
+        if waiting {
+            // As the first hydration: the view claims the page's children.
+            let k = store(mut app.rt.state, move key, now, move data)
+            let g = app.rt.state.cache[k].gen
+            app.rt.state.shown = g
+            if story { app.rt.state.held = g }
+            let page = app.rt.state.page
+            app.rt.state.dom.hydrate(page)
+            let v = app.rt.state.view
+            app.rt.set(v, .Num(g))
+            app.rt.flush()
+            app.rt.state.dom.hydrated()
+            provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+        } else if !story {
+            let _ = store(mut app.rt.state, move key, now, move data)
+        }
+    }
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// The shown story's comments' content, from its markup (`held`: each
+/// comment's, a NUL after each, as client.js gathers it), into its cache
+/// entry, so the entry can show it again. client.js calls it once the page
+/// is idle after hydration, or before its first navigation if that comes
+/// first. Answers 0 if no entry waited for it, 1 if filled, 2 if the pieces
+/// were not one for each comment: the entry is then not served again, and
+/// the story's next visit fetches it.
+@export("hn_held")
+pub fn hn_held(handle: u64, held: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let g = app.rt.state.held
+    app.rt.state.held = 0
+    let i = entry_of(app.rt.state, g)
+    let r: u32 = if g == 0 || i >= app.rt.state.cache.len() { 0 } else {
+        let data = std.mem.take(mut app.rt.state.cache[i].data)
+        match move data {
+            .Story(s) => {
+                let story = move s
+                let ok = g == app.rt.state.shown && hn.fill_held(mut story, plasma.web.Held.read(std.text.from_utf8_lossy(held)))
+                app.rt.state.cache[i].data = Data.Story(story)
+                if ok { 1 } else { app.rt.state.cache[i].key = ""; 2 }
+            }
+            other => { app.rt.state.cache[i].data = other; 0 }
+        }
+    }
+    std.hot.box_put<App>(handle, move app)
+    r
+}
+
+/// Go to `path` (client.js has put it in the history; `native`: by back or
+/// forward). Answers 0 if it is not one of the app's (a full load instead),
+/// 1 if it is shown, 2 if its data is on the way.
+@export("hn_go")
+pub fn hn_go(handle: u64, path: [u8], native: u32, now: u32) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let p = std.text.from_utf8_lossy(path)
+    let r = hn.route(p)
+    let ok: u32 = match r { .NotFound => 0, _ => 1 }
+    if ok == 1 {
+        let key = hn.api(r)
+        let nav = nav_of(p)
+        let i = fresh(app.rt.state, key, native == 1, now)
+        if i < app.rt.state.cache.len() {
+            show(mut app.rt, i, move r, nav)
+            provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+        } else {
+            ok = 2
+            app.rt.state.pending_route = move r
+            app.rt.state.pending_nav = nav
+            provide { hn.client.Net } { let b = std.bytes.of_str(key)
+                hn.client.Net.fetch(b.view_of()) }
+            app.rt.state.pending = move key
+        }
+    }
+    std.hot.box_put<App>(handle, move app)
+    ok
+}
+
+/// Fetch `path`'s data ahead of a click, unless the cache has it fresh.
+@export("hn_preload")
+pub fn hn_preload(handle: u64, path: [u8], now: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let r = hn.route(std.text.from_utf8_lossy(path))
+    let key = hn.api(r)
+    if key != "" && fresh(app.rt.state, key, false, now) == app.rt.state.cache.len() {
+        provide { hn.client.Net } { let b = std.bytes.of_str(key)
+            hn.client.Net.fetch(b.view_of()) }
+    }
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// `url`'s data (`status`, its JSON), asked for at `stamp`: into the cache,
+/// and shown if the navigation waiting is for it (answers 1 then).
+@export("hn_loaded")
+pub fn hn_loaded(handle: u64, url: [u8], status: u32, json: [u8], stamp: u32) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let key = std.text.from_utf8_lossy(url)
+    let shape = shape_of(key)
+    let data: Data = if status == 200 {
+        data_from(shape, plasma.web.Json.new(std.text.from_utf8_lossy(json)))
+    } else if shape == 0 {
+        Data.Stories([])
+    } else {
+        Data.Missing
+    }
+    let waiting = app.rt.state.pending == key
+    let i = store(mut app.rt.state, move key, stamp, move data)
+    let shown: u32 = 0
+    if waiting {
+        let r = std.mem.replace(mut app.rt.state.pending_route, .NotFound)
+        let nav = app.rt.state.pending_nav
+        show(mut app.rt, i, move r, nav)
+        provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+        shown = 1
+    }
+    std.hot.box_put<App>(handle, move app)
+    shown
+}
+
+pub fn root() {}

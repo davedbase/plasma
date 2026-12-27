@@ -1,0 +1,200 @@
+namespace hn.server
+
+// The server: the fixtures decoded once (`hn_load`, as the example's server
+// imports them once), then each request's page written and handed to JS in
+// parts as it is ready (`hn_emit`): the head and the header first, then the
+// route's view, as a streamed response sends them. After the view comes the
+// data it was rendered from, as a Transfusion payload (web/transfusion.blood, keyed
+// by the route's API path, as Solid's seroval payload is keyed by query):
+// the client hydrates its components from it.
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "hn_emit"
+}
+
+pub struct Server {
+    news: Vec<hn.Story>
+    story: hn.Story
+    user: hn.User
+    /// How big the last page was: the next starts with that much room.
+    size: u64
+}
+
+@export("hn_setup")
+pub fn hn_setup() -> u64 {
+    std.hot.box_new<Server>(Server {
+        news: [], story: hn.Story { id: 0, title: "", time_ago: "", kind: "" }, user: hn.User { id: "" }, size: 4096,
+    })
+}
+
+/// Load fixture `which` (0: the top feed's first page, 1: the story, 2:
+/// the user) from its JSON; answers 1 if it decoded.
+@export("hn_load")
+pub fn hn_load(handle: u64, which: u32, json: [u8]) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let text = std.text.from_utf8_lossy(json)
+    let ok: u32 = 1
+    if which == 0 {
+        match hn.read_stories(move text) { .Some(v) => s.news = move v, .None => ok = 0 }
+    } else if which == 1 {
+        match hn.read_story(move text) { .Some(v) => s.story = move v, .None => ok = 0 }
+    } else {
+        match hn.read_user(move text) { .Some(v) => s.user = move v, .None => ok = 0 }
+    }
+    std.hot.box_put<Server>(handle, move s)
+    ok
+}
+
+// The Wasm's fetch and compile start first: a script after a stylesheet
+// would wait for it.
+priv const HEAD: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><script>window.__plasmaModule=WebAssembly.compileStreaming(fetch(\"/assets/client.wasm\"))</script><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body>"
+
+priv const SCRIPT: str = "<script src=\"/assets/client.js\"></script>"
+priv const END: str = "</body></html>"
+
+/// The page's one loading boundary: around the view, as the example's
+/// `<Loading>` is around the routes, with its fallback.
+priv const BOUNDARY: str = "p0"
+priv const FALLBACK: str = "<div class=\"news-list-nav\">Loading...</div>"
+
+/// The page for `path`: answers its HTTP status. With `pending`, the
+/// route's data has not come yet: the view's place has the fallback, and
+/// `hn_fill` sends the view when it comes (as Solid streams a `<Loading>`
+/// whose data is not ready when the shell is). `pending` 1 streams the view
+/// in place (web/stream.blood: the view is the last thing in the page), 2
+/// out of order, as Solid does.
+@export("hn_render")
+pub fn hn_render(handle: u64, path: [u8], pending: u32) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let p = std.text.from_utf8_lossy(path)
+    let r = hn.route(p)
+    let h = plasma.web.Html.new(s.size)
+    h.raw(HEAD)
+    let at = if p == "" { "/" } else { p[0..(std.text.len(p))] }
+    let q = std.text.len(at)
+    for i in 0..std.text.len(at) { if std.text.byte(at, i) == 63 { q = i; break } }
+    hn.nav(mut h, at[0..q])
+    h.raw("<div class=\"page\">")
+    let status: u32 = 200
+    let waits = pending != 0 && !(r is .NotFound)
+    provide { hn.server.Out } {
+        if waits {
+            if pending == 1 {
+                // The shell stops here, in the page: the view goes on from it.
+                h.pending_place(BOUNDARY)
+                h.raw(FALLBACK)
+                h.raw(SCRIPT)
+            } else {
+                h.pending_begin(BOUNDARY)
+                h.raw(FALLBACK)
+                h.pending_end(BOUNDARY)
+                h.raw("</div>")
+                h.raw(SCRIPT)
+            }
+            hn.server.Out.emit(h.bytes())
+        } else {
+            // The shell goes first; the view after it, then the data it was
+            // rendered from.
+            hn.server.Out.emit(h.bytes())
+            let first = h.len()
+            h.clear()
+            status = view(mut h, s, r)
+            h.raw("</div>")
+            data(mut h, s, r)
+            h.raw(SCRIPT)
+            h.raw(END)
+            hn.server.Out.emit(h.bytes())
+            s.size = first + h.len()
+        }
+    }
+    std.hot.box_put<Server>(handle, move s)
+    status
+}
+
+/// The view for `path`, now its data has come, to follow `hn_render`'s
+/// shell (`pending` as it was given): the view, its data, and what puts it
+/// in the fallback's place.
+@export("hn_fill")
+pub fn hn_fill(handle: u64, path: [u8], pending: u32) {
+    let s = std.hot.box_take<Server>(handle)
+    let r = hn.route(std.text.from_utf8_lossy(path))
+    let h = plasma.web.Html.new(s.size)
+    if pending == 1 {
+        h.resume(BOUNDARY, true)
+        let _ = view(mut h, s, r)
+        h.raw("</div>")
+        data(mut h, s, r)
+        h.resumed(BOUNDARY)
+    } else {
+        h.fill_begin(BOUNDARY)
+        let _ = view(mut h, s, r)
+        h.fill_end()
+        data(mut h, s, r)
+        h.fill_swap(BOUNDARY, true)
+    }
+    h.raw(END)
+    provide { hn.server.Out } { hn.server.Out.emit(h.bytes()) }
+    std.hot.box_put<Server>(handle, move s)
+}
+
+/// The stories of a feed's page (only the top feed's first has a capture).
+priv fn feed_of(s: Server, kind: str, page: u64) -> [hn.Story] {
+    if kind == "top" && page == 1 { s.news[0..s.news.len()] } else { s.news[0..0] }
+}
+
+priv fn story_found(s: Server, id: str) -> bool {
+    let want = std.text.Builder.new()
+    plasma.web.push_u64(mut want, s.story.id)
+    id == want.to_str()
+}
+
+/// The route's view: answers its status (404 with no view for a route
+/// without data).
+priv fn view(mut h: plasma.web.Html, s: Server, r: hn.Route) -> u32 {
+    match r {
+        .Stories { kind, page } => {
+            hn.stories_view(mut h, kind, page, feed_of(s, kind, page))
+            200
+        }
+        .Story { id } => {
+            if !story_found(s, id) { return 404 }
+            hn.story_view(mut h, s.story)
+            200
+        }
+        .User { id } => {
+            if id != s.user.id { return 404 }
+            hn.user_view(mut h, s.user)
+            200
+        }
+        .NotFound => 404,
+    }
+}
+
+/// The data the route's view was rendered from, as a Transfusion payload
+/// keyed by its API path (nothing for a route without data).
+priv fn data(mut h: plasma.web.Html, s: Server, r: hn.Route) {
+    match r {
+        .Stories { kind, page } => {
+            h.transfusion_begin(hn.api(r))
+            hn.write_stories(mut h, feed_of(s, kind, page))
+            h.transfusion_end()
+        }
+        .Story { id } => {
+            if story_found(s, id) {
+                h.transfusion_begin(hn.api(r))
+                hn.write_story_held(mut h, s.story)
+                h.transfusion_end()
+            }
+        }
+        .User { id } => {
+            if id == s.user.id {
+                h.transfusion_begin(hn.api(r))
+                hn.write_user(mut h, s.user)
+                h.transfusion_end()
+            }
+        }
+        .NotFound => {}
+    }
+}
+
+pub fn root() {}

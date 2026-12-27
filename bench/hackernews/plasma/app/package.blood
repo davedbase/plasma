@@ -1,0 +1,9 @@
+/// Solid's hackernews-spa example on Plasma: its data, routes and pages,
+/// for the server (../server) and the client (../client).
+Package {
+    name: "hn-app"
+    src: "."
+    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../../web" } }]
+    caps: []
+    test_caps: [.Fs]
+}

@@ -1,0 +1,129 @@
+namespace bench.hydrate
+
+// The probe page of bench/web/ssr/page.jsx on the client: a keyed list of
+// 1,000 rows whose id and label are static and whose class reads the
+// selected row (`row.id === props.selected ? "danger" : undefined`), as
+// Solid's hydrating client builds it. `app_hydrate` claims the server's
+// page (bench/web/ssr/plasma/page.blood writes it, without hydration
+// keys); `app_select` changes the selected row afterwards.
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(u64)
+    Flag(bool)
+}
+
+pub enum Kind {
+    Rows
+    /// A row's class: "danger" while it is the selected one.
+    Selected { id: u64, slot: u32 }
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    list: plasma.web.List
+    ids: Vec<u64>
+    labels: Vec<str>
+    selected: plasma.Id
+    tbody: u32
+    row: plasma.web.Tpl
+}
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Rows => {
+                update_rows(mut rt)
+                .Nil
+            }
+            .Selected { id, .. } => {
+                let s = rt.state.selected
+                .Flag(rt.get(s) == .Num(id))
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Rows => {}
+            .Selected { slot, .. } => {
+                if value == .Flag(true) { rt.state.dom.set_class(slot, "danger") } else { rt.state.dom.remove_attr(slot, "class") }
+            }
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {}
+}
+
+priv fn update_rows(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let keys = std.mem.take(mut rt.state.ids)
+    let list = std.mem.take(mut rt.state.list)
+    rt.state.dom.claim_from(rt.state.tbody)
+    list.update(mut rt, keys, build_row)
+    rt.state.dom.reconcile(rt.state.tbody, list.last, list.nodes, plasma.web.NONE, true)
+    rt.state.list = move list
+    rt.state.ids = move keys
+}
+
+/// The template's slots: the row, the id's text, the label's text.
+priv fn build_row(mut rt: plasma.Runtime<Kind, Val, State>, id: u64, index: u64) -> u32 {
+    let tr = rt.state.dom.stamp(rt.state.row)
+    rt.state.dom.set_text_u64(tr + 1, id)
+    let label = rt.state.labels[index].clone()
+    rt.state.dom.set_text(tr + 2, label)
+    rt.render_effect(Kind.Selected { id, slot: tr })
+    tr
+}
+
+priv const A: [str; 10] = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint"]
+priv const C: [str; 10] = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black"]
+priv const N: [str; 10] = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger"]
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+/// Hydrate the server's page in the mount root: answers the app's handle.
+@export("app_hydrate")
+pub fn app_hydrate(count: u32, selected: u32) -> u64 {
+    let state = State {
+        dom: plasma.web.Dom.new(), list: std.Default.default<plasma.web.List>(), ids: [], labels: [],
+        selected: plasma.Id { index: 0, generation: 0 }, tbody: 0, row: plasma.web.Tpl { id: 0, slots: 0 },
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    for i in 0..count.to_u64() {
+        rt.state.ids.push(i + 1)
+        rt.state.labels.push("${A[i % 10]} ${C[(i * 7) % 10]} ${N[(i * 3) % 10]}")
+    }
+    rt.state.selected = rt.signal(.Num(selected.to_u64()))
+    let page = rt.state.dom.template(
+        "<div class=\"container\"><h1>SSR probe &amp; table</h1><table class=\"table table-hover table-striped test-data\"><tbody></tbody></table></div>",
+        [[1, 0]],
+    )
+    rt.state.row = rt.state.dom.template(
+        "<tr><td class=\"col-md-1\"> </td><td class=\"col-md-4\"><a> </a></td><td class=\"col-md-1\"><a><span class=\"glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></a></td><td class=\"col-md-6\"></td></tr>",
+        [[0, 0], [1, 0, 0]],
+    )
+    rt.state.dom.hydrate(plasma.web.ROOT)
+    let root = rt.state.dom.stamp(page)
+    rt.state.tbody = root + 1
+    rt.state.dom.insert(plasma.web.ROOT, plasma.web.NONE, [root])
+    rt.state.list = plasma.web.List.new(mut rt)
+    rt.render_effect(Kind.Rows)
+    rt.state.dom.hydrated()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+@export("app_select")
+pub fn app_select(handle: u64, id: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let s = app.rt.state.selected
+    app.rt.set(s, .Num(id.to_u64()))
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+pub fn root() {}

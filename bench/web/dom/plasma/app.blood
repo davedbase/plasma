@@ -1,0 +1,297 @@
+namespace bench.dom
+
+// js-framework-benchmark's keyed app, as bench/web/dom/solid/src/main.jsx
+// builds it on Solid 2: a list signal, a label signal per row, a selection
+// that notifies only the two rows it changes (Solid's projection keeps one
+// key per selected row), a keyed `<For>` over the rows, delegated clicks.
+// Where Solid holds an array of row objects, Plasma holds the rows in the
+// app's state and a version signal for the list.
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(u64)
+    Text(str)
+    Flag(bool)
+}
+
+pub enum Kind {
+    /// The `<For>` over the rows.
+    Rows
+    /// A row's label: its text node.
+    Label { sig: plasma.Id, slot: u32 }
+    /// A row's class: "danger" while selected.
+    Selected { sel: plasma.Id, slot: u32 }
+}
+
+/// A row's data: Solid's `{ id, label, setLabel }`, and its selection key.
+pub struct Rec {
+    id: u64
+    label: plasma.Id
+    sel: plasma.Id
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    list: plasma.web.List
+    recs: Vec<Rec>
+    free_recs: Vec<u32>
+    /// The rows, in order: indices into `recs`.
+    data: Vec<u32>
+    /// Bumped whenever `data` changes (Solid's `setData`).
+    data_sig: plasma.Id
+    version: u64
+    selected: u32
+    tbody: u32
+    row: plasma.web.Tpl
+    click: u32
+    next_id: u64
+    seed: u64
+    keys: Vec<u64>
+}
+
+
+// Handlers: the six buttons, then a row's select and remove.
+priv const RUN: u32 = 1
+priv const RUN_LOTS: u32 = 2
+priv const ADD: u32 = 3
+priv const UPDATE: u32 = 4
+priv const CLEAR: u32 = 5
+priv const SWAP: u32 = 6
+priv const SELECT: u32 = 7
+priv const REMOVE: u32 = 8
+
+priv const NIL: u32 = 4294967295
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Rows => {
+                let d = rt.state.data_sig
+                let _ = rt.get(d)
+                update_rows(mut rt)
+                .Nil
+            }
+            .Label { sig, .. } => rt.get(sig),
+            .Selected { sel, .. } => rt.get(sel),
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Rows => {}
+            .Label { slot, .. } => if value is .Text(s) { rt.state.dom.set_text(slot, s) },
+            .Selected { slot, .. } => rt.state.dom.set_class(slot, if value == .Flag(true) { "danger" } else { "" }),
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {}
+}
+
+// ----- the list -----------------------------------------------------------------
+
+/// The `<For>`: map the rows by key, then move the DOM to match.
+priv fn update_rows(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let keys = std.mem.take(mut rt.state.keys)
+    keys.clear()
+    for k in 0..rt.state.data.len() { keys.push(rt.state.recs[rt.state.data[k].to_u64()].id) }
+    let list = std.mem.take(mut rt.state.list)
+    list.update(mut rt, keys, build_row)
+    rt.state.dom.reconcile(rt.state.tbody, list.last, list.nodes, plasma.web.NONE, true)
+    for k in 0..list.dead.len() { rt.state.dom.release(list.dead[k], rt.state.row.slots) }
+    rt.state.list = move list
+    rt.state.keys = move keys
+}
+
+/// One row (`index` in `data`): the template's slots are the row, the id's
+/// text, the label's link, the label's text and the remove link.
+priv fn build_row(mut rt: plasma.Runtime<Kind, Val, State>, _key: u64, index: u64) -> u32 {
+    let r = rt.state.data[index]
+    let tr = rt.state.dom.stamp(rt.state.row)
+    let id = rt.state.recs[r.to_u64()].id
+    let label = rt.state.recs[r.to_u64()].label
+    let sel = rt.state.recs[r.to_u64()].sel
+    let click = rt.state.click
+    rt.state.dom.set_text_u64(tr + 1, id)
+    rt.state.dom.handler(tr + 2, click, SELECT, r)
+    rt.state.dom.handler(tr + 4, click, REMOVE, r)
+    rt.render_effect(Kind.Label { sig: label, slot: tr + 3 })
+    rt.render_effect(Kind.Selected { sel, slot: tr })
+    tr
+}
+
+// ----- data ---------------------------------------------------------------------
+
+priv const ADJECTIVES: [str; 25] = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean", "elegant", "easy", "angry", "crazy", "helpful", "mushy", "odd", "unsightly", "adorable", "important", "inexpensive", "cheap", "expensive", "fancy"]
+priv const COLORS: [str; 11] = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black", "orange"]
+priv const NOUNS: [str; 13] = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse", "keyboard"]
+
+priv fn random(mut st: State, max: u64) -> u64 {
+    st.seed ^= st.seed << 13
+    st.seed ^= st.seed >> 7
+    st.seed ^= st.seed << 17
+    (st.seed >> 11) % 1000 % max
+}
+
+/// `count` new rows, appended to `data` (Solid's `buildData`).
+priv fn build_data(mut rt: plasma.Runtime<Kind, Val, State>, count: u64) {
+    for _ in 0..count {
+        let a = random(mut rt.state, 25)
+        let c = random(mut rt.state, 11)
+        let n = random(mut rt.state, 13)
+        let label = rt.signal(.Text("${ADJECTIVES[a]} ${COLORS[c]} ${NOUNS[n]}"))
+        let sel = rt.signal(.Flag(false))
+        let id = rt.state.next_id
+        rt.state.next_id += 1
+        let rec = Rec { id, label, sel }
+        let r = if rt.state.free_recs.len() != 0 { rt.state.free_recs.pop() ?? 0 } else { NIL }
+        if r == NIL {
+            rt.state.data.push(rt.state.recs.len().to_u32())
+            rt.state.recs.push(move rec)
+        } else {
+            rt.state.recs[r.to_u64()] = move rec
+            rt.state.data.push(r)
+        }
+    }
+}
+
+/// Drop a row's data (Solid's garbage collector does this).
+priv fn free_rec(mut rt: plasma.Runtime<Kind, Val, State>, r: u32) {
+    if rt.state.selected == r { rt.state.selected = NIL }
+    let label = rt.state.recs[r.to_u64()].label
+    let sel = rt.state.recs[r.to_u64()].sel
+    rt.dispose(label)
+    rt.dispose(sel)
+    rt.state.free_recs.push(r)
+}
+
+priv fn free_all(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let data = std.mem.take(mut rt.state.data)
+    for k in 0..data.len() { free_rec(mut rt, data[k]) }
+    data.clear()
+    rt.state.data = move data
+}
+
+priv fn changed(mut rt: plasma.Runtime<Kind, Val, State>) {
+    rt.state.version += 1
+    let d = rt.state.data_sig
+    rt.set(d, .Num(rt.state.version))
+}
+
+// ----- handlers -------------------------------------------------------------------
+
+priv fn on_event(mut rt: plasma.Runtime<Kind, Val, State>, handler: u32, data: u32) {
+    if handler == RUN || handler == RUN_LOTS {
+        free_all(mut rt)
+        build_data(mut rt, if handler == RUN { 1000 } else { 10000 })
+        changed(mut rt)
+    } else if handler == ADD {
+        build_data(mut rt, 1000)
+        changed(mut rt)
+    } else if handler == UPDATE {
+        let n = rt.state.data.len()
+        let k: u64 = 0
+        while k < n {
+            let label = rt.state.recs[rt.state.data[k].to_u64()].label
+            let next = match rt.get(label) {
+                .Text(s) => "${s} !!!",
+                _ => "",
+            }
+            rt.set(label, .Text(next))
+            k += 10
+        }
+    } else if handler == CLEAR {
+        free_all(mut rt)
+        changed(mut rt)
+    } else if handler == SWAP {
+        if rt.state.data.len() > 998 {
+            let t = rt.state.data[1]
+            rt.state.data[1] = rt.state.data[998]
+            rt.state.data[998] = t
+            changed(mut rt)
+        }
+    } else if handler == SELECT {
+        let old = rt.state.selected
+        if old != data {
+            if old != NIL {
+                let o = rt.state.recs[old.to_u64()].sel
+                rt.set(o, .Flag(false))
+            }
+            let s = rt.state.recs[data.to_u64()].sel
+            rt.set(s, .Flag(true))
+            rt.state.selected = data
+        }
+    } else if handler == REMOVE {
+        let n = rt.state.data.len()
+        for k in 0..n {
+            if rt.state.data[k] == data {
+                rt.state.data.remove(k) ?? 0
+                free_rec(mut rt, data)
+                changed(mut rt)
+                break
+            }
+        }
+    }
+}
+
+// ----- the page -------------------------------------------------------------------
+
+priv const BUTTONS: [str; 6] = ["run", "runlots", "add", "update", "clear", "swaprows"]
+priv const TEXTS: [str; 6] = ["Create 1,000 rows", "Create 10,000 rows", "Append 1,000 rows", "Update every 10th row", "Clear", "Swap Rows"]
+
+priv fn page_html() -> str {
+    let h = "<div class=\"container\"><div class=\"jumbotron\"><div class=\"row\"><div class=\"col-md-6\"><h1>Plasma</h1></div><div class=\"col-md-6\"><div class=\"row\">"
+    for k in 0..6u64 {
+        h = "${h}<div class=\"col-sm-6 smallpad\"><button id=\"${BUTTONS[k]}\" class=\"btn btn-primary btn-block\" type=\"button\">${TEXTS[k]}</button></div>"
+    }
+    "${h}</div></div></div></div><table class=\"table table-hover table-striped test-data\"><tbody></tbody></table><span class=\"preloadicon glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></div>"
+}
+
+priv fn start(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let holes: Vec<Vec<u32>> = []
+    for k in 0..6u64 { holes.push([0, 0, 1, 0, k.to_u32(), 0]) }
+    holes.push([1, 0])
+    let page = rt.state.dom.template(page_html(), holes)
+    rt.state.row = rt.state.dom.template(
+        "<tr><td class=\"col-md-1\"> </td><td class=\"col-md-4\"><a> </a></td><td class=\"col-md-1\"><a><span class=\"glyphicon glyphicon-remove\" aria-hidden=\"true\"></span></a></td><td class=\"col-md-6\"></td></tr>",
+        [[0, 0], [1, 0], [1, 0, 0], [2, 0]],
+    )
+    rt.state.click = rt.state.dom.event("click")
+    let root = rt.state.dom.stamp(page)
+    let click = rt.state.click
+    for k in 0..6u64 { rt.state.dom.handler(root + 1 + k.to_u32(), click, (k + 1).to_u32(), 0) }
+    rt.state.tbody = root + 7
+    rt.state.dom.insert(plasma.web.ROOT, plasma.web.NONE, [root])
+    rt.state.data_sig = rt.signal(.Num(0))
+    rt.state.list = plasma.web.List.new(mut rt)
+    rt.render_effect(Kind.Rows)
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+@export("app_start")
+pub fn app_start() -> u64 {
+    let state = State {
+        dom: plasma.web.Dom.new(), list: std.Default.default<plasma.web.List>(), recs: [], free_recs: [], data: [],
+        data_sig: plasma.Id { index: 0, generation: 0 }, version: 0, selected: NIL, tbody: 0,
+        row: plasma.web.Tpl { id: 0, slots: 0 }, click: 0, next_id: 1, seed: 88172645463325252, keys: [],
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    start(mut rt)
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// A delegated event: run its handler, flush, and apply the frame.
+@export("app_event")
+pub fn app_event(handle: u64, handler: u32, data: u32) {
+    let app = std.hot.box_take<App>(handle)
+    on_event(mut app.rt, handler, data)
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+pub fn root() {}

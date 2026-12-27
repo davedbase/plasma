@@ -1,0 +1,132 @@
+namespace plasma.web
+
+// Server rendering: a page is written into an `Html` buffer, as Solid's
+// compiled server templates join their static parts with escaped values.
+// Static parts go in with `raw`; text and attribute values are escaped as
+// Solid escapes them (`&` and `<` in text; `&`, `"` and `<` in attributes).
+
+/// HTML being written.
+pub struct Html {
+    pub out: std.text.Builder
+    /// `json_str`'s scratch: where a string's escapes go.
+    marks: Vec<u32> = []
+}
+
+/// An empty buffer with room for `capacity` bytes.
+pub fn Html.new(capacity: u64) -> Html {
+    Html { out: std.text.Builder.with_capacity(capacity), marks: [] }
+}
+
+/// Writing on at the end of `out`.
+pub fn Html.over(move out: std.text.Builder) -> Html { Html { out, marks: [] } }
+
+/// What was written, and everything before it.
+pub fn Html.into_out(move h: Html) -> std.text.Builder {
+    let Html { out, .. } = move h
+    out
+}
+
+/// How many bytes so far.
+pub fn Html.len(h: Html) -> u64 { h.out.len() }
+
+/// What is written so far, as UTF-8 bytes (to hand to JS without a copy).
+pub fn Html.bytes(h: Html) -> [u8] { h.out.view_of() }
+
+/// Start over, keeping the room.
+pub fn Html.clear(mut h: Html) { h.out.clear() }
+
+/// The page as a string.
+pub fn Html.finish(move h: Html) -> str { h.out.finish() }
+
+/// Static markup, as is.
+@inline(always)
+pub fn Html.raw(mut h: Html, s: str) {
+    h.out.push_str(s)
+}
+
+/// A number as text.
+@inline(always)
+pub fn Html.int(mut h: Html, n: i64) {
+    plasma.web.push_i64(mut h.out, n)
+}
+
+/// `n` in decimal. std's formatter does every width and base, and is 6 KB
+/// of a client's Wasm; this is the one case pages write.
+pub fn plasma.web.push_u64(mut b: std.text.Builder, n: u64) {
+    if n < 10 {
+        b.push_byte(48 + n.to_u8())
+        return
+    }
+    // Last digit first, by the constant 10 (a multiply, not a divide).
+    let d: [u8; 20] = [0; 20]
+    let k: u64 = 20
+    let x = n
+    while x != 0 {
+        k -= 1
+        d[k] = 48 + (x % 10).to_u8()
+        x /= 10
+    }
+    while k < 20 {
+        b.push_byte(d[k])
+        k += 1
+    }
+}
+
+pub fn plasma.web.push_i64(mut b: std.text.Builder, n: i64) {
+    if n < 0 {
+        b.push_byte(45)
+        // -(n + 1) + 1: the most negative value has no positive i64.
+        plasma.web.push_u64(mut b, (0 - (n + 1)).to_u64() + 1)
+    } else {
+        plasma.web.push_u64(mut b, n.to_u64())
+    }
+}
+
+/// Text content, escaped.
+pub fn Html.text(mut h: Html, s: str) {
+    let n = std.text.len(s)
+    let from: u64 = 0
+    for i in 0..n {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 60 {
+            if from < i { h.out.push_str_range(s, from, i - from) }
+            h.out.push_str(if b == 38 { "&amp;" } else { "&lt;" })
+            from = i + 1
+        }
+    }
+    if from == 0 {
+        h.out.push_str(s)
+    } else if from < n {
+        h.out.push_str_range(s, from, n - from)
+    }
+}
+
+/// An attribute value, escaped (without the quotes).
+pub fn Html.attr_value(mut h: Html, s: str) {
+    let n = std.text.len(s)
+    let from: u64 = 0
+    for i in 0..n {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 34 || b == 60 {
+            if from < i { h.out.push_str_range(s, from, i - from) }
+            h.out.push_str(if b == 38 { "&amp;" } else if b == 34 { "&quot;" } else { "&lt;" })
+            from = i + 1
+        }
+    }
+    if from == 0 {
+        h.out.push_str(s)
+    } else if from < n {
+        h.out.push_str_range(s, from, n - from)
+    }
+}
+
+/// ` name="value"`, or nothing for no value (Solid leaves out an
+/// attribute whose value is undefined).
+pub fn Html.attr(mut h: Html, name: str, value: Option<str>) {
+    let .Some(v) = value else { return }
+    h.out.push_str(" ")
+    h.out.push_str(name)
+    h.out.push_str("=\"")
+    h.attr_value(v)
+    h.out.push_str("\"")
+}

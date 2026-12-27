@@ -1,0 +1,18 @@
+namespace plasma.web
+
+// The DOM host's one import: JS applies a frame (web/js/plasma-web.js).
+// A package of its own, so that only an app that runs in a browser links
+// against it (Wasm with `--allow-undefined`); the rest of the web host
+// builds and tests on any target.
+
+/// The import that applies a frame.
+pub extern service WebHost {
+    fn apply(ops: [u32], text: [u8]) = "web_apply"
+}
+
+/// Hand `d`'s frame to JS and start the next.
+pub fn plasma.web.flush(mut d: plasma.web.Dom) needs { plasma.web.WebHost } {
+    d.close()
+    if d.ops.len() != 0 { plasma.web.WebHost.apply(d.ops, d.text.view_of()) }
+    d.reset()
+}

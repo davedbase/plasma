@@ -1,0 +1,19 @@
+{
+  "name": "plasma-hackernews-solid",
+  "private": true,
+  "type": "module",
+  "description": "Solid 2.0's hackernews-spa example (solidjs/solid examples/hackernews-spa), unchanged but for its data source, which serves the fixtures in ../fixtures: stage 3's baseline.",
+  "scripts": {
+    "build": "vite build",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@solidjs/router": "2.0.1",
+    "@solidjs/web": "2.0.4",
+    "solid-js": "2.0.4"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "vite": "8.2.6"
+  }
+}

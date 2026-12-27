@@ -1,0 +1,125 @@
+namespace plasma.opt
+
+// Optimistic memos and actions, against what @solidjs/signals 2.0.4 does
+// with createOptimistic and action (a probe of the same program).
+
+priv struct Log {
+    /// Applies, in order: 1000 * (k + 1) + value for render effect k,
+    /// 9000 + value for the user effect.
+    applied: Vec<i64>
+}
+
+@derive(Copy)
+priv enum Opt {
+    /// The optimistic memo: the count.
+    Of(plasma.Id)
+    /// Render effect `k` over the optimistic memo.
+    Render { k: i64, src: plasma.Id }
+    /// The user effect over it.
+    User(plasma.Id)
+}
+
+impl plasma.App<i64, Log> for Opt {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Opt, i64, Log>) -> i64 {
+        match k {
+            .Of(s) => rt.get(s),
+            .Render { src, .. } => rt.get(src),
+            .User(src) => rt.get(src),
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Opt, i64, Log>, value: i64) {
+        match k {
+            .Of(_) => {}
+            .Render { k, .. } => rt.state.applied.push(1000 * (k + 1) + value),
+            .User(_) => rt.state.applied.push(9000 + value),
+        }
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Opt, i64, Log>) {}
+}
+
+priv struct World {
+    rt: plasma.Runtime<Opt, i64, Log>
+    count: plasma.Id
+    opt: plasma.Id
+}
+
+priv fn world() -> World {
+    let rt = plasma.Runtime.new<Opt, i64, Log>(Log { applied: [] })
+    let count = rt.signal(0)
+    let opt = rt.optimistic(.Of(count))
+    rt.root { rt, move _owner =>
+        rt.render_effect(.Render { k: 0, src: opt })
+        rt.render_effect(.Render { k: 1, src: opt })
+        rt.effect(.User(opt))
+    }
+    rt.flush()
+    World { rt, count, opt }
+}
+
+test "an optimistic write shows at the next flush, and the landing is silent" {
+    let w = world()
+    assert w.rt.state.applied == [1000, 2000, 9000]
+    w.rt.state.applied.clear()
+    let a = w.rt.action()
+    w.rt.action_set(a, w.opt, 1)
+    // Not shown before the flush.
+    assert w.rt.get(w.opt) == 0
+    w.rt.flush()
+    assert w.rt.state.applied == [1001, 2001, 9001]
+    assert w.rt.get(w.opt) == 1
+    assert w.rt.get(w.count) == 0
+    // The action resumes and finishes: its write lands with it.
+    w.rt.action_set(a, w.count, 1)
+    w.rt.action_done(a)
+    w.rt.flush()
+    assert w.rt.state.applied == [1001, 2001, 9001]
+    assert w.rt.get(w.opt) == 1
+    assert w.rt.get(w.count) == 1
+}
+
+test "actions over the same optimistic memo land together" {
+    let w = world()
+    let a1 = w.rt.action()
+    w.rt.action_set(a1, w.opt, 1)
+    w.rt.flush()
+    w.rt.action_set(a1, w.count, 1)
+    w.rt.action_done(a1)
+    w.rt.flush()
+    w.rt.state.applied.clear()
+    let a2 = w.rt.action()
+    w.rt.action_set(a2, w.opt, 2)
+    w.rt.flush()
+    assert w.rt.state.applied == [1002, 2002, 9002]
+    let a3 = w.rt.action()
+    w.rt.action_set(a3, w.opt, 3)
+    w.rt.flush()
+    assert w.rt.state.applied == [1002, 2002, 9002, 1003, 2003, 9003]
+    // Only the third finishes: the second still holds their transaction.
+    w.rt.action_set(a3, w.count, 3)
+    w.rt.action_done(a3)
+    w.rt.flush()
+    assert w.rt.get(w.opt) == 3
+    assert w.rt.get(w.count) == 1
+    // Then the second, writing after the third: both land, the later write
+    // wins, and the memo is its own value again, which readers now see.
+    w.rt.action_set(a2, w.count, 2)
+    w.rt.action_done(a2)
+    w.rt.flush()
+    assert w.rt.get(w.count) == 2
+    assert w.rt.get(w.opt) == 2
+    assert w.rt.state.applied == [1002, 2002, 9002, 1003, 2003, 9003, 1002, 2002, 9002]
+}
+
+test "a landing that changes nothing the action showed reverts the memo" {
+    let w = world()
+    w.rt.state.applied.clear()
+    let a = w.rt.action()
+    w.rt.action_set(a, w.opt, 7)
+    w.rt.flush()
+    // Done without writing the count: the memo goes back to it.
+    w.rt.action_done(a)
+    w.rt.flush()
+    assert w.rt.get(w.opt) == 0
+    assert w.rt.state.applied == [1007, 2007, 9007, 1000, 2000, 9000]
+}

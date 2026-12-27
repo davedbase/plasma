@@ -1,0 +1,40 @@
+namespace hn
+
+// The HN API's shapes (node-hnapi, as the example's ~/types.ts has them),
+// decoded from the fixtures.
+
+@derive(std.Json, Eq, Show)
+pub struct Story {
+    pub id: u64
+    pub title: str
+    pub points: u64 = 0
+    pub user: str = ""
+    pub time: u64 = 0
+    pub time_ago: str
+    pub comments_count: u64 = 0
+    @std.Json(rename: "type")
+    pub kind: str
+    pub url: str = ""
+    pub domain: str = ""
+    pub comments: Vec<Comment> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Comment {
+    pub id: u64
+    pub level: u64 = 0
+    /// Missing for a deleted comment.
+    pub user: Option<str> = .None
+    pub time: u64 = 0
+    pub time_ago: str = ""
+    pub content: str = ""
+    pub comments: Vec<Comment> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct User {
+    pub id: str
+    pub created: u64 = 0
+    pub karma: i64 = 0
+    pub about: str = ""
+}

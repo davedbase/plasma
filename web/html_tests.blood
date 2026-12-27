@@ -1,0 +1,47 @@
+namespace plasma.web.tests
+
+// Escaping as Solid's server escape does it.
+
+test "text escapes & and <, and nothing else" {
+    let h = plasma.web.Html.new(16)
+    h.text("a < b & c > \"d\"")
+    assert h.finish() == "a &lt; b &amp; c > \"d\""
+}
+
+test "text with nothing to escape is copied as is" {
+    let h = plasma.web.Html.new(16)
+    h.text("héllo")
+    h.text("")
+    assert h.finish() == "héllo"
+}
+
+test "an attribute escapes &, \" and <, and is left out without a value" {
+    let h = plasma.web.Html.new(16)
+    h.attr("title", .Some("x\"y<z&"))
+    h.attr("class", .None)
+    assert h.finish() == " title=\"x&quot;y&lt;z&amp;\""
+}
+
+test "numbers and raw markup go in as they are" {
+    let h = plasma.web.Html.new(16)
+    h.raw("<td>")
+    h.int(-42)
+    h.raw("</td>")
+    assert h.finish() == "<td>-42</td>"
+}
+
+test "numbers in decimal" {
+    let b = std.text.Builder.new()
+    plasma.web.push_u64(mut b, 0)
+    b.push_str(" ")
+    plasma.web.push_u64(mut b, 9)
+    b.push_str(" ")
+    plasma.web.push_u64(mut b, 10)
+    b.push_str(" ")
+    plasma.web.push_u64(mut b, 18446744073709551615)
+    b.push_str(" ")
+    plasma.web.push_i64(mut b, -9223372036854775807 - 1)
+    b.push_str(" ")
+    plasma.web.push_i64(mut b, -42)
+    assert b.finish() == "0 9 10 18446744073709551615 -9223372036854775808 -42"
+}
