@@ -1,7 +1,9 @@
-/// Plasma's web host: server rendering to HTML (and, next, the DOM and
-/// hydration), on the reactive core.
+/// Plasma's web host: server rendering to HTML, and the DOM (a frame of
+/// ops written in Wasm, applied by web/js/plasma-web.js), on the reactive
+/// core.
 Package {
     name: "plasma-web"
     src: "."
     deps: [Dep { name: "plasma", source: .Path { path: "../plasma" } }]
+    ffi: Ffi { symbols: ["web_apply"], common: Link { ld_flags: ["--allow-undefined"] } }
 }

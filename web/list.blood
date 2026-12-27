@@ -1,0 +1,144 @@
+namespace plasma.web
+
+// A keyed list (Solid's `<For>`: `mapArray` and its rows): one row per key,
+// each under an owner of its own, made once and kept while its key stays;
+// a key that goes takes its row with it. The rows' owners hang under one
+// owner the list makes beside itself, so they outlive the computation that
+// maps them. `update` maps; the caller then moves the DOM with
+// `Dom.reconcile(parent, list.last, list.nodes)` and frees `list.dead`.
+
+pub struct List {
+    owner: plasma.Id
+    keys: Vec<u64>
+    rows: Vec<plasma.Id>
+    /// Each row's root node, in order.
+    pub nodes: Vec<u32>
+    /// The order before the last update.
+    pub last: Vec<u32>
+    /// The root nodes of rows the last update disposed.
+    pub dead: Vec<u32>
+    // Scratch for the general case, kept between updates.
+    at: std.Map<u64, u32>
+    next_keys: Vec<u64>
+    next_rows: Vec<plasma.Id>
+    next_nodes: Vec<u32>
+}
+
+/// An empty list whose rows belong to the running owner.
+pub fn List.new<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) -> List {
+    let owner = rt.root { _rt, move o => o }
+    List {
+        owner, keys: [], rows: [], nodes: [], last: [], dead: [], at: std.Map.new(),
+        next_keys: [], next_rows: [], next_nodes: [],
+    }
+}
+
+impl std.Default for List {
+    fn default() -> List {
+        List {
+            owner: plasma.Id { index: 0, generation: 0 }, keys: [], rows: [], nodes: [], last: [], dead: [],
+            at: std.Map.new(), next_keys: [], next_rows: [], next_nodes: [],
+        }
+    }
+}
+
+/// How many rows.
+pub fn List.len(l: List) -> u64 { l.keys.len() }
+
+/// Map the list to `keys` (unique): rows for new keys are built, rows for
+/// keys that went are disposed. Untracked: `build` reads nothing for the
+/// caller.
+pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut l: List, mut rt: plasma.Runtime<K, V, S>, keys: [u64], build: (mut plasma.Runtime<K, V, S>, u64, u64) -> u32) {
+    l.last.clear()
+    for k in 0..l.nodes.len() { l.last.push(l.nodes[k]) }
+    l.dead.clear()
+    let n = keys.len()
+    let old = l.keys.len()
+    if n == 0 {
+        if old != 0 {
+            rt.dispose_owned(l.owner)
+            std.mem.swap(mut l.dead, mut l.nodes)
+            l.nodes.clear()
+            l.keys.clear()
+            l.rows.clear()
+        }
+        return
+    }
+    if old == 0 {
+        for i in 0..n {
+            let scope = rt.enter_root(l.owner)
+            let node = build(mut rt, keys[i], i)
+            rt.leave(scope)
+            let row = scope.root
+            l.keys.push(keys[i])
+            l.rows.push(row)
+            l.nodes.push(node)
+        }
+        return
+    }
+    // The common prefix and suffix keep their rows where they are.
+    let start: u64 = 0
+    let lim = if n < old { n } else { old }
+    while start < lim && l.keys[start] == keys[start] { start += 1 }
+    if start == n && n == old { return }
+    let eo = old
+    let en = n
+    while eo > start && en > start && l.keys[eo - 1] == keys[en - 1] {
+        eo -= 1
+        en -= 1
+    }
+    l.next_keys.clear()
+    l.next_rows.clear()
+    l.next_nodes.clear()
+    for k in 0..start {
+        l.next_keys.push(l.keys[k])
+        l.next_rows.push(l.rows[k])
+        l.next_nodes.push(l.nodes[k])
+    }
+    if en == start {
+        // Only removals in the middle.
+        for k in start..eo {
+            rt.dispose(l.rows[k])
+            l.dead.push(l.nodes[k])
+        }
+    } else {
+        // The middle's new keys by position, then the old rows that keep
+        // their key move to it; the rest are disposed, and new keys built.
+        l.at.clear()
+        for i in start..en { l.at.insert(keys[i], (i - start).to_u32()) }
+        for i in start..en {
+            l.next_keys.push(keys[i])
+            l.next_rows.push(plasma.Id { index: NONE, generation: 0 })
+            l.next_nodes.push(NONE)
+        }
+        for k in start..eo {
+            let found: Option<u32> = try { .Some(l.at.get(l.keys[k])?) } catch { std.NotFound { .. } => .None }
+            if found is .Some(j) {
+                let x = start + j.to_u64()
+                l.next_rows[x] = l.rows[k]
+                l.next_nodes[x] = l.nodes[k]
+            } else {
+                rt.dispose(l.rows[k])
+                l.dead.push(l.nodes[k])
+            }
+        }
+        for i in start..en {
+            if l.next_nodes[i] == NONE {
+                let scope = rt.enter_root(l.owner)
+            let node = build(mut rt, keys[i], i)
+            rt.leave(scope)
+            let row = scope.root
+                l.next_rows[i] = row
+                l.next_nodes[i] = node
+            }
+        }
+    }
+    for k in eo..old {
+        l.next_keys.push(l.keys[k])
+        l.next_rows.push(l.rows[k])
+        l.next_nodes.push(l.nodes[k])
+    }
+    std.mem.swap(mut l.keys, mut l.next_keys)
+    std.mem.swap(mut l.rows, mut l.next_rows)
+    std.mem.swap(mut l.nodes, mut l.next_nodes)
+}

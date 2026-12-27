@@ -1,0 +1,126 @@
+namespace plasma.web.domt
+
+// `reconcile` on a model of the parent's children: the frame's inserts,
+// removes and clears replayed on a list must give `b`, with as few moves
+// as Solid's for the benchmark's cases.
+
+priv fn find(kids: Vec<u32>, n: u32) -> Option<u64> {
+    for k in 0..kids.len() { if kids[k] == n { return .Some(k) } }
+    .None
+}
+
+/// Replay `ops` on `kids`; answers how many nodes were inserted or moved.
+priv fn replay(ops: Vec<u32>, mut kids: Vec<u32>) -> u64 {
+    let moved: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        if op == 7 {
+            let before = ops[i + 2]
+            let count = ops[i + 3].to_u64()
+            for k in 0..count {
+                let n = ops[i + 4 + k]
+                let at = find(kids, n)
+                if at is .Some(p) { kids.remove(p) ?? 0 }
+                let to = if before == plasma.web.NONE { kids.len() } else { find(kids, before) ?? kids.len() }
+                try { kids.insert(to, n)? } catch { std.NotFound { .. } => assert false }
+                moved += 1
+            }
+            i += 4 + count
+        } else if op == 8 {
+            let at = find(kids, ops[i + 1])
+            if at is .Some(p) { kids.remove(p) ?? 0 }
+            i += 2
+        } else if op == 9 {
+            kids.clear()
+            i += 2
+        } else if op == 12 {
+            i += 3
+        } else {
+            assert false
+        }
+    }
+    moved
+}
+
+priv fn check(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let d = plasma.web.Dom.new()
+    d.reconcile(0, a, b, plasma.web.NONE, true)
+    let (ops, _) = d.frame()
+    let kids = a.clone()
+    let moved = replay(ops, mut kids)
+    assert kids == b
+    moved
+}
+
+priv fn range(from: u32, to: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in from.to_u64()..to.to_u64() { out.push(k.to_u32()) }
+    out
+}
+
+test "the benchmark's edits, with Solid's move counts" {
+    let a = range(1, 1001)
+    // Swap rows 2 and 999: two moves.
+    let b = a.clone()
+    b[1] = a[998]
+    b[998] = a[1]
+    assert check(a.clone(), b) == 2
+    // Remove the 4th: no moves.
+    let c = a.clone()
+    c.remove(3) ?? 0
+    assert check(a.clone(), c) == 0
+    // Append 1,000: one insert of each new row.
+    let e = a.clone()
+    for k in 1001..2001 { e.push(k.to_u32()) }
+    assert check(a.clone(), e) == 1000
+    // Replace all, and clear.
+    assert check(a.clone(), range(2001, 3001)) == 1000
+    assert check(a.clone(), []) == 0
+    assert check([], a.clone()) == 1000
+    // Nothing changed.
+    assert check(a.clone(), a.clone()) == 0
+}
+
+test "reverse, rotate and interleave" {
+    let a = range(1, 41)
+    let r = a.clone()
+    r.reverse()
+    let _ = check(a.clone(), r)
+    let rot = range(2, 41)
+    rot.push(1)
+    assert check(a.clone(), rot) == 1
+    let mix: Vec<u32> = []
+    for k in 0..40u64 { if k % 2 == 0 { mix.push(a[k]) } else { mix.push((100 + k).to_u32()) } }
+    let _ = check(a.clone(), mix)
+}
+
+test "random edits" {
+    let seed: u64 = 88172645463325252
+    for round in 0..300u64 {
+        let n = (round % 30) + 1
+        let a: Vec<u32> = []
+        for k in 0..n { a.push((k + 1).to_u32()) }
+        // Keep some, drop some, add some, shuffle.
+        let b: Vec<u32> = []
+        for k in 0..n {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            if seed % 4 != 0 { b.push(a[k]) }
+            if seed % 5 == 0 { b.push((1000 + round * 50 + k).to_u32()) }
+        }
+        for k in 0..b.len() {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            if seed % 3 == 0 {
+                let j = seed % b.len()
+                let t = b[k]
+                b[k] = b[j]
+                b[j] = t
+            }
+        }
+        let _ = check(a, b)
+    }
+}

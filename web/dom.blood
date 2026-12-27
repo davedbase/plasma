@@ -1,0 +1,414 @@
+namespace plasma.web
+
+// The DOM host, Wasm half. Wasm cannot touch the DOM, so what an update
+// does to it is written as a frame: op words, and the text they name in a
+// byte arena beside them. At the end of each call into Wasm the frame goes
+// to JS in one import call (`web_apply`, two slices of Wasm memory, no
+// copy), and `web/js/plasma-web.js` applies it. Nodes are named by slots:
+// indices into JS's node array. Slot 0 is the mount root.
+//
+// A template is HTML parsed once in JS; `stamp` clones it, and its holes
+// (child-index paths, as Solid's compiled walks) take the slots after the
+// clone's own, so one stamp is one op however many holes it has.
+//
+// Hydration: while `hydrate` is on, a stamp claims the server's node
+// instead (the next child of the claim parent not yet claimed) and walks
+// the same paths to its holes, so the server's HTML needs no hydration
+// keys, only the templates' shapes. The server wrote the text and
+// attributes, so writes and inserts are dropped until `hydrated`; handlers
+// still go on.
+
+/// The import that applies a frame.
+pub extern service WebHost {
+    fn apply(ops: [u32], text: [u8]) = "web_apply"
+}
+
+pub const NONE: u32 = 4294967295
+
+// The op codes, as `plasma-web.js` reads them.
+priv const OP_TEMPLATE: u32 = 1
+priv const OP_STAMP: u32 = 2
+priv const OP_TEXT: u32 = 3
+priv const OP_CLASS: u32 = 4
+priv const OP_ATTR: u32 = 5
+priv const OP_DEL_ATTR: u32 = 6
+priv const OP_INSERTS: u32 = 7
+priv const OP_REMOVE: u32 = 8
+priv const OP_CLEAR: u32 = 9
+priv const OP_HANDLER: u32 = 10
+priv const OP_EVENT: u32 = 11
+priv const OP_RELEASE: u32 = 12
+priv const OP_CLAIM: u32 = 13
+
+/// A template: its number, and how many slots a stamp of it takes (its
+/// root and one per hole).
+@derive(Copy, Default)
+pub struct Tpl {
+    pub id: u32 = 0
+    pub slots: u32 = 0
+}
+
+pub struct Dom {
+    ops: Vec<u32>
+    text: std.text.Builder
+    /// The next slot never used.
+    next_slot: u32
+    /// Freed slot blocks, by size: reused only once the frame that freed
+    /// them is applied, so a frame never names a slot twice.
+    free: Vec<Vec<u32>>
+    /// Blocks freed in this frame: [first, count] pairs.
+    dead: Vec<u32>
+    templates: u32
+    events: u32
+    /// Hydrating: stamps claim the server's nodes, writes are dropped.
+    pub claiming: bool
+    /// Whose children the next stamps claim.
+    claim_parent: u32
+    // Reconcile's scratch, kept so an update does not allocate.
+    pos: Vec<u32>
+    src: Vec<u32>
+    tails: Vec<u32>
+    prev: Vec<u32>
+}
+
+pub fn Dom.new() -> Dom {
+    Dom {
+        ops: [], text: std.text.Builder.new(), next_slot: 1, free: [], dead: [], templates: 0, events: 0, claiming: false, claim_parent: 0,
+        pos: [], src: [], tails: [], prev: [],
+    }
+}
+
+/// The mount root's slot.
+pub const ROOT: u32 = 0
+
+// ----- text ------------------------------------------------------------------
+
+@inline(always)
+priv fn Dom.put(mut d: Dom, s: str) {
+    d.ops.push(d.text.len().to_u32())
+    d.ops.push(std.text.len(s).to_u32())
+    d.text.push_str(s)
+}
+
+priv fn Dom.put_u64(mut d: Dom, n: u64) {
+    let at = d.text.len()
+    d.text.push_u64(n)
+    d.ops.push(at.to_u32())
+    d.ops.push((d.text.len() - at).to_u32())
+}
+
+// ----- slots and templates -----------------------------------------------------
+
+priv fn Dom.alloc(mut d: Dom, count: u32) -> u32 {
+    let c = count.to_u64()
+    if c < d.free.len() && d.free[c].len() != 0 {
+        return d.free[c].pop() ?? 0
+    }
+    let first = d.next_slot
+    d.next_slot += count
+    first
+}
+
+/// Free a block of slots (a stamp's): JS drops its nodes when this frame
+/// is applied.
+pub fn Dom.release(mut d: Dom, first: u32, count: u32) {
+    d.dead.push(first)
+    d.dead.push(count)
+}
+
+/// Define a template: `html` with one root element, and the paths to its
+/// holes (each a list of child indices from the root).
+pub fn Dom.template(mut d: Dom, html: str, holes: Vec<Vec<u32>>) -> Tpl {
+    let id = d.templates
+    d.templates += 1
+    d.ops.push(OP_TEMPLATE)
+    d.ops.push(id)
+    d.put(html)
+    d.ops.push(holes.len().to_u32())
+    for h in 0..holes.len() {
+        d.ops.push(holes[h].len().to_u32())
+        for k in 0..holes[h].len() { d.ops.push(holes[h][k]) }
+    }
+    Tpl { id, slots: 1 + holes.len().to_u32() }
+}
+
+/// Start hydrating: stamps claim `parent`'s children, in order.
+pub fn Dom.hydrate(mut d: Dom, parent: u32) {
+    d.claiming = true
+    d.claim_parent = parent
+}
+
+/// While hydrating, the next stamps claim `parent`'s children (a list's
+/// rows); otherwise nothing.
+pub fn Dom.claim_from(mut d: Dom, parent: u32) {
+    d.claim_parent = parent
+}
+
+/// Hydration is over: stamps clone, writes go on.
+pub fn Dom.hydrated(mut d: Dom) {
+    d.claiming = false
+}
+
+/// A new copy of `t` (hydrating: the server's): answers its root's slot;
+/// hole `k` is at root + 1 + k.
+pub fn Dom.stamp(mut d: Dom, t: Tpl) -> u32 {
+    let first = d.alloc(t.slots)
+    if d.claiming {
+        d.ops.push(OP_CLAIM)
+        d.ops.push(t.id)
+        d.ops.push(first)
+        d.ops.push(d.claim_parent)
+        return first
+    }
+    d.ops.push(OP_STAMP)
+    d.ops.push(t.id)
+    d.ops.push(first)
+    first
+}
+
+// ----- writes ------------------------------------------------------------------
+
+/// A text node's text.
+pub fn Dom.set_text(mut d: Dom, slot: u32, s: str) {
+    if d.claiming { return }
+    d.ops.push(OP_TEXT)
+    d.ops.push(slot)
+    d.put(s)
+}
+
+/// A text node's text: a number.
+pub fn Dom.set_text_u64(mut d: Dom, slot: u32, n: u64) {
+    if d.claiming { return }
+    d.ops.push(OP_TEXT)
+    d.ops.push(slot)
+    d.put_u64(n)
+}
+
+/// An element's class (Solid's `className` with a string: `setAttribute("class")`).
+pub fn Dom.set_class(mut d: Dom, slot: u32, s: str) {
+    if d.claiming { return }
+    d.ops.push(OP_CLASS)
+    d.ops.push(slot)
+    d.put(s)
+}
+
+pub fn Dom.set_attr(mut d: Dom, slot: u32, name: str, value: str) {
+    if d.claiming { return }
+    d.ops.push(OP_ATTR)
+    d.ops.push(slot)
+    d.put(name)
+    d.put(value)
+}
+
+pub fn Dom.remove_attr(mut d: Dom, slot: u32, name: str) {
+    if d.claiming { return }
+    d.ops.push(OP_DEL_ATTR)
+    d.ops.push(slot)
+    d.put(name)
+}
+
+/// Insert `nodes`, in order, before `before` (or at the end: `NONE`).
+pub fn Dom.insert(mut d: Dom, parent: u32, before: u32, nodes: [u32]) {
+    if nodes.len() == 0 || d.claiming { return }
+    d.ops.push(OP_INSERTS)
+    d.ops.push(parent)
+    d.ops.push(before)
+    d.ops.push(nodes.len().to_u32())
+    for k in 0..nodes.len() { d.ops.push(nodes[k]) }
+}
+
+pub fn Dom.remove(mut d: Dom, slot: u32) {
+    if d.claiming { return }
+    d.ops.push(OP_REMOVE)
+    d.ops.push(slot)
+}
+
+/// Empty an element (`textContent = ""`).
+pub fn Dom.clear(mut d: Dom, slot: u32) {
+    if d.claiming { return }
+    d.ops.push(OP_CLEAR)
+    d.ops.push(slot)
+}
+
+/// Delegate event `name` (once per name): answers its number for `handler`.
+pub fn Dom.event(mut d: Dom, name: str) -> u32 {
+    let id = d.events
+    d.events += 1
+    d.ops.push(OP_EVENT)
+    d.ops.push(id)
+    d.put(name)
+    id
+}
+
+/// Handle `event` on `slot` (and what is inside it): JS calls the app's
+/// dispatch export with `handler` and `data` (Solid's `$$click` and
+/// `$$clickData`).
+pub fn Dom.handler(mut d: Dom, slot: u32, event: u32, handler: u32, data: u32) {
+    d.ops.push(OP_HANDLER)
+    d.ops.push(slot)
+    d.ops.push(event)
+    d.ops.push(handler)
+    d.ops.push(data)
+}
+
+// ----- the frame -----------------------------------------------------------------
+
+/// End the frame: what it freed is dropped last, after every op that may
+/// still name it.
+priv fn Dom.close(mut d: Dom) {
+    let n = d.dead.len()
+    let k: u64 = 0
+    while k < n {
+        d.ops.push(OP_RELEASE)
+        d.ops.push(d.dead[k])
+        d.ops.push(d.dead[k + 1])
+        k += 2
+    }
+}
+
+/// The frame's slots are reusable from here on.
+priv fn Dom.reset(mut d: Dom) {
+    let n = d.dead.len()
+    let k: u64 = 0
+    while k < n {
+        let c = d.dead[k + 1].to_u64()
+        while d.free.len() <= c { d.free.push([]) }
+        d.free[c].push(d.dead[k])
+        k += 2
+    }
+    d.dead.clear()
+    d.ops.clear()
+    d.text.clear()
+}
+
+/// Hand the frame to JS and start the next.
+pub fn Dom.flush(mut d: Dom) needs { plasma.web.WebHost } {
+    d.close()
+    if d.ops.len() != 0 { plasma.web.WebHost.apply(d.ops, d.text.view_of()) }
+    d.reset()
+}
+
+/// The frame as it stands, for tests: its op words and its text.
+pub fn Dom.frame(mut d: Dom) -> (Vec<u32>, str) {
+    d.close()
+    let ops = d.ops.clone()
+    let text = d.text.to_str()
+    d.reset()
+    (ops, text)
+}
+
+// ----- reconcile -------------------------------------------------------------------
+
+/// Move `parent`'s children from the order `a` to the order `b`: remove
+/// what `b` lacks, insert what `a` lacks, move the rest. `after` is the
+/// node after the list (`NONE` at the end); `sole` says the list is all of
+/// `parent`, so emptying it can empty `parent` in one op.
+///
+/// Solid's `reconcileArrays` finds its moves by looking at the live DOM;
+/// Wasm cannot, but it knows both orders, so the moves come from the
+/// longest run of nodes already in order (kept), and everything else is
+/// inserted before the next node in its final place. Inserts in a row are
+/// one op (JS puts them in a fragment). Swapping two rows is two moves, as
+/// in Solid; replacing every row is one clear and one insert.
+pub fn Dom.reconcile(mut d: Dom, parent: u32, a: [u32], b: [u32], after: u32, sole: bool) {
+    let alen = a.len()
+    let blen = b.len()
+    let start: u64 = 0
+    while start < alen && start < blen && a[start] == b[start] { start += 1 }
+    if start == alen && start == blen { return }
+    let ea = alen
+    let eb = blen
+    while ea > start && eb > start && a[ea - 1] == b[eb - 1] {
+        ea -= 1
+        eb -= 1
+    }
+    let tail = if eb < blen { b[eb] } else { after }
+    if start == ea {
+        d.insert(parent, tail, b[start..eb])
+        return
+    }
+    if start == eb {
+        if sole && blen == 0 {
+            d.clear(parent)
+        } else {
+            for k in start..ea { d.remove(a[k]) }
+        }
+        return
+    }
+    // Where each of `a`'s middle nodes was, by slot (index + 1; 0: not in `a`).
+    let top: u64 = 0
+    for k in start..ea { if a[k].to_u64() >= top { top = a[k].to_u64() + 1 } }
+    for k in start..eb { if b[k].to_u64() >= top { top = b[k].to_u64() + 1 } }
+    while d.pos.len() < top { d.pos.push(0) }
+    for k in start..ea { d.pos[a[k].to_u64()] = (k + 1).to_u32() }
+    // Each of `b`'s middle nodes: where it was in `a` (0: new). A node that
+    // stays is marked in `pos` (high bit), so what is left unmarked goes.
+    let m = eb - start
+    d.src.clear()
+    let reused: u64 = 0
+    for j in start..eb {
+        let s = d.pos[b[j].to_u64()]
+        if s != 0 && s & 2147483648 == 0 {
+            d.src.push(s)
+            d.pos[b[j].to_u64()] = s | 2147483648
+            reused += 1
+        } else {
+            d.src.push(0)
+        }
+    }
+    if reused == 0 && sole && start == 0 && ea == alen && eb == blen {
+        for k in start..ea { d.pos[a[k].to_u64()] = 0 }
+        d.clear(parent)
+        d.insert(parent, NONE, b)
+        return
+    }
+    for k in start..ea {
+        let x = a[k].to_u64()
+        if d.pos[x] & 2147483648 == 0 { d.remove(a[k]) }
+        d.pos[x] = 0
+    }
+    d.keep_longest_run(m)
+    // From the end: a node not kept goes before the next node in `b`, which
+    // is in its final place by then. Runs of such nodes are one insert.
+    let j = m
+    let before = tail
+    while j > 0 {
+        j -= 1
+        if d.src[j] & 2147483648 != 0 {
+            before = b[start + j]
+        } else {
+            let end = j + 1
+            while j > 0 && d.src[j - 1] & 2147483648 == 0 { j -= 1 }
+            d.insert(parent, before, b[(start + j)..(start + end)])
+            before = b[start + j]
+        }
+    }
+}
+
+/// Mark (high bit in `src`) the longest increasing run of `src[0..m]`'s
+/// nonzero entries: the nodes that stay where they are.
+priv fn Dom.keep_longest_run(mut d: Dom, m: u64) {
+    d.tails.clear()
+    d.prev.clear()
+    for j in 0..m {
+        d.prev.push(NONE)
+        let s = d.src[j]
+        if s == 0 { continue }
+        // The first tail whose value is not below `s`.
+        let lo: u64 = 0
+        let hi = d.tails.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if d.src[d.tails[mid].to_u64()] < s { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { d.prev[j] = d.tails[lo - 1] }
+        if lo == d.tails.len() { d.tails.push(j.to_u32()) } else { d.tails[lo] = j.to_u32() }
+    }
+    if d.tails.len() == 0 { return }
+    let k = d.tails[d.tails.len() - 1]
+    while k != NONE {
+        let x = k.to_u64()
+        d.src[x] = d.src[x] | 2147483648
+        k = d.prev[x]
+    }
+}
