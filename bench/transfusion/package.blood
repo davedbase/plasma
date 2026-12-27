@@ -1,0 +1,14 @@
+/// Transfusion against seroval, side by side: Transfusion's writer and
+/// reader on the hackernews fixtures, as Wasm exports for ./measure.mjs.
+Package {
+    name: "bench-transfusion"
+    src: "."
+    entry: "bench.transfusion.root"
+    deps: [
+        Dep { name: "hn-app", source: .Path { path: "../hackernews/plasma/app" } },
+        Dep { name: "plasma-web", source: .Path { path: "../../web" } },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["tf_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

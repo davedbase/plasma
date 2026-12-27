@@ -10,10 +10,11 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 |---|---|
 | `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal; async memos with the transactions that hold a flush until its async lands; optimistic memos and actions; stores, projections and reconcile; error and loading boundaries. Same semantics as `@solidjs/signals` |
 | `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
-| `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`) Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
+| `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`), Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
 | `bench/web/` | Stage 2 against Solid's web runtime: server rendering, js-framework-benchmark's keyed app in headless Chrome, and hydration (see its README) |
 | `bench/hackernews/` | Stage 3: Solid's hackernews example against the same app on Plasma (server, hydration, client navigation; see its README) |
+| `bench/transfusion/` | Transfusion against seroval on the hackernews data: serializing in Node, deserializing in headless Chrome (see [Against seroval](#against-seroval-side-by-side)) |
 | `bench/oracle/` | A differential test of the async layer: random programs run on Solid and on Plasma, effect logs compared line by line |
 
 ## How it differs from Solid's API
@@ -89,7 +90,7 @@ Seroval writes JavaScript: a script that rebuilds the JS objects, references and
 | Keyed by | query key (`_$HY.r["stories[\"top\",1]"]`) | any string, usually the query's (the hackernews app uses the API path) |
 | Shared references | kept (`$R[n]`) | none to keep: Blood values are not shared |
 | What is sent | the resource as the query returned it | the app's typed record: a field it doesn't have isn't sent, and fields at their default can be left out |
-| Escaping | every `<` as `\x3C` | only `</script` (any case) and `<!`; HTML in the data is the same bytes as in the markup |
+| Escaping | every `<` as `\x3C` | `</script` (any case), `<!`, and what is not ASCII (`\uXXXX`); HTML in the data is otherwise the same bytes as in the markup |
 | Streaming | chunks as promises resolve | each payload is its own script, sent when its data is ready |
 
 ### On the server
@@ -116,11 +117,11 @@ An app writes its own types with these (`bench/hackernews/plasma/app/json.blood`
 ### In the browser
 
 ```js
-import { createHost, transfusion } from "plasma-web.js";
-// One JSON object, {"key": value, ...}, from every data-transfusion script in the page.
-const data = transfusion();
-// Into Wasm memory as UTF-8 with the hydrate call (bench/hackernews/plasma/client.js).
-app = withStr(here(), (p, n) => withStr(data, (q, m) => x.hn_hydrate(p, n, q, m, now())));
+import { createHost, transfusion, withParts } from "plasma-web.js";
+// [key, text, key, text, ...]: every data-transfusion script's text, as the server wrote it.
+const parts = transfusion();
+// Into Wasm memory as UTF-8, a NUL after each, for the hydrate call (bench/hackernews/plasma/client.js).
+app = withStr(here(), (p, n) => withParts(x, parts, (q, m) => x.hn_hydrate(p, n, q, m, pending, now())));
 ```
 
 ```blood
@@ -132,17 +133,58 @@ let data = match tf.take(key) {
 }
 ```
 
-- `Transfusion.read(text)` indexes the gathered object without making its values; `take(key)` answers a `plasma.web.Json` reader at that key's value. A key is taken once, as Solid's hydration takes each key once.
+- `Transfusion.read(text)` indexes the gathered text by its NULs, 64 bytes at a time, without reading any value; `take(key)` answers a `plasma.web.Json` reader at that key's value. A key is taken once, as Solid's hydration takes each key once. No payload holds a NUL: JSON escapes it, and the HTML parser takes it out of a script's text.
+- A payload is ASCII, since the server writes the rest as `\uXXXX`. The browser then holds its text one byte a character, and `withParts` puts the story's 600 KB into Wasm memory in one pass. With even one wider character, the whole text is two bytes a character; in Node that is 30 µs against 0.7 ms, or 1.4 ms if the parts were first joined into one string, which V8 copies flat before it encodes it.
 - The last payload taken gets the text itself; others copy only their own value.
-- `plasma.web.Json` is a small reader: objects of known keys (`j.key(["id", "title"])` answers an index), strings, integers, arrays, `null`, and `skip` for anything else. It reads the hackernews story's 626 KB with no tokens or tables in between, and it is a tenth of the size of the derived `std.json` decoders in a client's Wasm.
+- `plasma.web.Json` is a small reader: objects of known keys (`j.key(["id", "title"])` answers an index, trying the key after the last one first, since a writer writes an object's keys in one order), strings, integers, arrays, `null`, and `skip` for anything else. It finds a string's end 64 bytes at a time and copies the runs between its escapes whole. It reads the hackernews story's payload with no tokens or tables in between, in 1.1 ms (V8's `JSON.parse` of the same text: 1.0 ms, making JS objects), and it is a tenth of the size of the derived `std.json` decoders in a client's Wasm.
 
 ### What it costs, measured
 
 On Solid's hackernews example (`bench/hackernews`), with the story page's 1,406 comments:
 
-- **Server:** writing the payload is most of Plasma's render now: 1.49 ms with it, 0.59 ms without, against Solid's 26.8 ms.
-- **Client:** hydrating from the payload takes about 8 ms. That is 2.6 ms to encode it to UTF-8 in JS, and 5 ms in Wasm to check it, index it, read the comment tree and claim every row. It ends within about 10 ms of the browser finishing parsing the page.
-- **Bytes:** the user page sends 0.6 KB, against Solid's 47.1 KB. That page shows four fields; Solid's query returns the API's whole record, 15,000 submitted-item ids included, and seroval sends all of it. On the story page, the comment text is in the page twice, in the markup and in the payload. Compressed in one go, the page is 214.9 KB against Solid's 238.2 KB. As streamed through brotli q4, the encoder doesn't reach copies about 700 KB apart, and it is 247.3 KB against Solid's 238.2 KB.
+- **Server:** writing the payload is most of Plasma's render now: 1.42 ms with it, 0.59 ms without, against Solid's 26.2 ms.
+- **Client:** hydrating from the payload takes about 5 ms in Chrome. That is 0.6 ms to put the payload's text into Wasm memory and 1.3 ms to read it into the app's types; the rest is claiming every row.
+- **Bytes:** the user page sends 0.6 KB, against Solid's 47.1 KB. That page shows four fields; Solid's query returns the API's whole record, 15,000 submitted-item ids included, and seroval sends all of it. On the story page, the comment text is in the page twice, in the markup and in the payload. Compressed in one go, the page is 219.5 KB against Solid's 238.2 KB. As streamed through brotli q4, the encoder reaches few of the copies about 700 KB apart, and it is 255.7 KB against Solid's 238.2 KB. The `\uXXXX` escapes cost 8.4 KB of that (4.6 KB in one go): they split the matches between the two copies.
+
+### Against seroval, side by side
+
+`bench/transfusion/measure.mjs` runs both on the hackernews example's data. They get the same data: what Transfusion's payload holds, the fields the pages show, which seroval is given parsed into JS objects.
+
+- **Seroval** 1.8.1 runs as Solid's server runs it: `crossSerializeStream` with Solid's plugins, disabled features and scope id. Its output is keyed into `_$HY.r` as the page's script holds it.
+- **Transfusion** runs as Plasma's does: the hackernews app's writers in Wasm on the server. On the client, `transfusion()` and `withParts` hand the payload to Wasm, which reads it into the app's types.
+
+```sh
+blood build bench.transfusion.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/transfusion.wasm
+cd bench/transfusion && node measure.mjs   # seroval from bench/hackernews/solid (npm ci there first)
+```
+
+Serializing, in Node on one core (median µs per call):
+
+| Page | seroval | Transfusion | |
+|---|---|---|---|
+| Feed, 30 stories | 61.5 µs | 12.7 µs | 0.21× |
+| Story, 1,406 comments | 4,926 µs | 624 µs | 0.13× |
+| User | 2.1 µs | 0.5 µs | 0.22× |
+
+The payload, its script element as in the page:
+
+| Page | seroval | Transfusion | brotli q4: seroval | Transfusion |
+|---|---|---|---|---|
+| Feed | 8.0 KB | 8.4 KB | 3.0 KB | 3.0 KB |
+| Story | 608.9 KB | 602.9 KB | 198.8 KB | 193.1 KB |
+| User | 144 B | 165 B | 122 B | 122 B |
+
+Deserializing in headless Chrome, a fresh page each time (medians of 15). Seroval's figure is its script, from just before it to just after it: the browser parses, compiles and runs it. Transfusion's is its inert script, timed the same way, plus the client's read once its Wasm is ready. Loading each app's code is not counted.
+
+| Page | seroval | Transfusion, first visit | Transfusion, return visit |
+|---|---|---|---|
+| Feed | 0.48 ms | 2.09 ms | 0.34 ms (0.70×) |
+| Story | 20.4 ms | 11.2 ms (0.55×) | 9.05 ms (0.44×) |
+| User | 0.10 ms | 0.49 ms | 0.08 ms (0.75×) |
+
+- **Seroval sends code, and Transfusion sends data.** Seroval's script is compiled on every page. Transfusion's reader is the app's own code: on a first visit, the browser compiles it on its first call, at its baseline tier. That is most of the time on the small pages: 1.7 ms of the feed's 2.1 ms. On a return visit, the browser has the reader's code cached compiled.
+- **The browser's HTML tokenizer takes most of the story's time,** going through the 600 KB script: about 7 ms of Transfusion's 9 ms. The read itself is 1.8 ms: 0.6 ms to put the text into Wasm memory, 1.2 ms in Wasm. Seroval's 20 ms includes the same tokenizing of its 609 KB script. Its `\x3C` escapes are not what makes the difference: escaping Transfusion's 2,951 `<` the same way changes nothing measurable.
+- **In Node** (one core, a full collection before each batch), deserializing the story takes 21.5 ms against 1.27 ms (0.06×), the feed 142 µs against 29 µs, the user 19.5 µs against 1.6 µs.
 
 `bench/hackernews/browser.mjs` checks the result is live. After hydration, Wasm holds every story and comment row. Going back to a page uses its own payload without fetching. Rows are released when their view goes, and a hover preload is the fetch its click then uses.
 
@@ -184,12 +226,12 @@ On Solid's hackernews example, with both servers taking 100 ms to get a page's d
 | First contentful paint (the fallback) | 40 ms | 36 ms | 36 ms |
 | Largest contentful paint (the view) | 344 ms | **144 ms** | 324 ms |
 | Hydrated | 392 ms | 319 ms | 165 ms |
-| Sent, brotli | 291.8 KB | 247.8 KB | 246.6 KB |
+| Sent, brotli | 291.8 KB | 256.3 KB | 256.9 KB |
 
 - **In place**, the view paints 2.4× sooner than Solid's. Out of order, Plasma hydrates sooner but paints when Solid does: the browser lays the view out only after the script that swapped it in, hydration included. Either way the page is done at about 320 ms. In place, its content shows 180 ms sooner.
 - **Cold** (new profile): the story's view paints at 184 ms against Solid's 396 ms, and hydrates at 382 ms against 457 ms.
 - **The smaller pages** paint and hydrate within a few ms of their data: feed 120 ms against 128 ms (largest paint), user 120 against 124.
-- **Bytes:** streaming makes Solid's story page 54 KB larger than its unstreamed one (238.2 KB). Plasma's is the same size either way.
+- **Bytes:** streaming makes Solid's story page 54 KB larger than its unstreamed one (238.2 KB). Plasma's is about the same size either way (255.7 KB unstreamed). The sizes are from after Transfusion's `\uXXXX` escapes; the times were measured just before them.
 
 ## Check and test
 

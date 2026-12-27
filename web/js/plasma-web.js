@@ -185,12 +185,12 @@ export function createHost(root) {
 }
 
 /**
- * The page's Transfusion payloads (web/transfusion.blood), gathered into
- * one JSON object for Wasm, `{"key": value, ...}`, as UTF-16 text: each
- * payload's script holds its value as the server wrote it, so nothing is
- * parsed here. With `seen` (a Set), payloads gathered before are left out
- * and the new ones added to it: a streamed page's later payloads (see
- * web/stream.blood) are gathered as they come.
+ * The page's Transfusion payloads (web/transfusion.blood), for Wasm:
+ * `[key, text, key, text, ...]`, each script's text as the server wrote it,
+ * so nothing is parsed here. Pass them with `withParts`. With `seen` (a
+ * Set), payloads gathered before are left out and the new ones added to
+ * it: a streamed page's later payloads (see web/stream.blood) are gathered
+ * as they come.
  */
 export function transfusion(root = document, seen) {
   const parts = [];
@@ -199,7 +199,34 @@ export function transfusion(root = document, seen) {
       if (seen.has(s)) continue;
       seen.add(s);
     }
-    parts.push(JSON.stringify(s.dataset.transfusion) + ":" + s.text);
+    parts.push(s.dataset.transfusion, s.text);
   }
-  return parts.length ? "{" + parts.join(",") + "}" : "";
+  return parts;
+}
+
+const encoder = new TextEncoder();
+
+/**
+ * Strings into Wasm memory as UTF-8, each followed by a NUL (as
+ * `Transfusion.read` takes them), for one call `f(at, len)`, then freed.
+ * Each is encoded straight into place: a string joined first would be
+ * copied flat by V8 before it was encoded. A payload is ASCII (the server
+ * escapes the rest), so the browser holds it one byte a character and this
+ * is one pass over it.
+ */
+export function withParts(x, parts, f) {
+  let cap = 1;
+  for (const p of parts) cap += p.length * 3 + 1;
+  const at = x.blood_alloc(cap, 16) >>> 0;
+  try {
+    const m = new Uint8Array(x.memory.buffer, at, cap);
+    let n = 0;
+    for (const p of parts) {
+      n += encoder.encodeInto(p, m.subarray(n)).written;
+      m[n++] = 0;
+    }
+    return f(at, n);
+  } finally {
+    x.blood_free(at, cap);
+  }
 }

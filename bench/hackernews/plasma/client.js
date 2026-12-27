@@ -9,7 +9,7 @@
 // and the history, and preloads a link's data on hover, focus or touch, as
 // Solid's router does with the example's `intentPreload`; Wasm
 // (client/client.blood) routes, caches data and draws views.
-import { createHost, transfusion } from "../../../web/js/plasma-web.js";
+import { createHost, transfusion, withParts } from "../../../web/js/plasma-web.js";
 
 const host = createHost(document.body);
 let x, app;
@@ -69,10 +69,10 @@ window.__plasmaModule.then((module) => {
   host.attach(x, () => {});
   const seen = new Set();
   const pending = !!document.getElementById("pl-p0");
-  app = withStr(here(), (p, n) => withStr(transfusion(document, seen), (q, m) => x.hn_hydrate(p, n, q, m, pending ? 1 : 0, now())));
+  app = withStr(here(), (p, n) => withParts(x, transfusion(document, seen), (q, m) => x.hn_hydrate(p, n, q, m, pending ? 1 : 0, now())));
   window.__hydrated = { ready: t0, call: performance.now() - t0, done: performance.now(), pending };
   self.$pfh = () => {
-    withStr(transfusion(document, seen), (q, m) => x.hn_fill(app, q, m, now()));
+    withParts(x, transfusion(document, seen), (q, m) => x.hn_fill(app, q, m, now()));
     window.__hydrated.filled = performance.now();
   };
   // For bench/hackernews/browser.mjs's checks: the nodes Wasm holds.

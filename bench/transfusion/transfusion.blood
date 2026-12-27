@@ -1,0 +1,96 @@
+namespace bench.transfusion
+
+// Transfusion's two halves on the hackernews example's data, for
+// measure.mjs: the server's write of a payload (`tf_write`, as
+// bench/hackernews/plasma/server writes it into the page) and the client's
+// read of it (`tf_read`, as bench/hackernews/plasma/client reads the
+// gathered payloads: UTF-8 check, index, take, then the typed values).
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "tf_emit"
+}
+
+pub struct Data {
+    news: Vec<hn.Story>
+    story: hn.Story
+    user: hn.User
+    out: plasma.web.Html
+}
+
+@export("tf_setup")
+pub fn tf_setup() -> u64 {
+    std.hot.box_new<Data>(Data {
+        news: [], story: hn.Story { id: 0, title: "", time_ago: "", kind: "" }, user: hn.User { id: "" },
+        out: plasma.web.Html.new(1 << 20),
+    })
+}
+
+/// Load `which` (0: the top feed's first page, 1: the story, 2: the user)
+/// from the API's JSON; answers 1 if it decoded.
+@export("tf_load")
+pub fn tf_load(handle: u64, which: u32, json: [u8]) -> u32 {
+    let d = std.hot.box_take<Data>(handle)
+    let text = std.text.from_utf8_lossy(json)
+    let ok: u32 = 1
+    if which == 0 {
+        match hn.read_stories(move text) { .Some(v) => d.news = move v, .None => ok = 0 }
+    } else if which == 1 {
+        match hn.read_story(move text) { .Some(v) => d.story = move v, .None => ok = 0 }
+    } else {
+        match hn.read_user(move text) { .Some(v) => d.user = move v, .None => ok = 0 }
+    }
+    std.hot.box_put<Data>(handle, move d)
+    ok
+}
+
+/// Write `which`'s payload, as the server writes it in the page (the
+/// value, without the script around it): answers its length in bytes.
+@export("tf_write")
+pub fn tf_write(handle: u64, which: u32) -> u64 {
+    let d = std.hot.box_take<Data>(handle)
+    d.out.clear()
+    if which == 0 {
+        hn.write_stories(mut d.out, d.news)
+    } else if which == 1 {
+        hn.write_story(mut d.out, d.story)
+    } else {
+        hn.write_user(mut d.out, d.user)
+    }
+    let n = d.out.len()
+    std.hot.box_put<Data>(handle, move d)
+    n
+}
+
+/// Hand the last payload written to JS (`tf_emit`), to check and size it.
+@export("tf_last")
+pub fn tf_last(handle: u64) {
+    let d = std.hot.box_take<Data>(handle)
+    provide { bench.transfusion.Out } { bench.transfusion.Out.emit(d.out.bytes()) }
+    std.hot.box_put<Data>(handle, move d)
+}
+
+/// Read `which`'s value from the page's gathered payloads (`gathered`, as
+/// plasma-web.js's `transfusion()` makes them) under `key`, as the client
+/// does, and keep it in `which`'s place: answers 1 if it read.
+@export("tf_read")
+pub fn tf_read(handle: u64, which: u32, key: [u8], gathered: [u8]) -> u32 {
+    let d = std.hot.box_take<Data>(handle)
+    let tf = plasma.web.Transfusion.read(std.text.from_utf8_lossy(gathered))
+    let ok: u32 = 0
+    match tf.take(std.text.from_utf8_lossy(key)) {
+        .Some(j) => {
+            if which == 0 {
+                if hn.take_stories(move j) is .Some(v) { d.news = move v; ok = 1 }
+            } else if which == 1 {
+                if hn.take_story(move j) is .Some(v) { d.story = move v; ok = 1 }
+            } else {
+                if hn.take_user(move j) is .Some(v) { d.user = move v; ok = 1 }
+            }
+        }
+        .None => {}
+    }
+    std.hot.box_put<Data>(handle, move d)
+    ok
+}
+
+pub fn root() {}
