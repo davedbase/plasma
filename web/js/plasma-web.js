@@ -43,6 +43,8 @@ const ATTR_NAMESPACES = [null, "http://www.w3.org/1999/xlink", "http://www.w3.or
 // in a microtask and whenever options go into the select, until it has; a
 // list also stops at the user's first change.
 let selects = false;
+// Set by the page's first portal (see INSERTS).
+let portals = false;
 function selectValue(n, v) {
   selects = true;
   const had = n.$$v && n.$$v.map, has = v.map;
@@ -319,10 +321,13 @@ export function createHost(root) {
           i += 4;
           // A connected node moves (`moveBefore`, as Solid does); new nodes
           // in a run go in together, in a fragment. Into a portal (before
-          // one of its nodes), each takes the portal's host for events.
+          // one of its nodes), each takes the portal's host for events;
+          // anywhere else, a node that had one (moved out of a portal)
+          // gives it up, once the page has portals.
           const live = parent.isConnected && parent.moveBefore;
           const host = before !== null ? before.$$host : undefined;
           if (host !== undefined) for (let k = i; k < i + count; k++) nodes[ops[k]].$$host = host;
+          else if (portals) for (let k = i; k < i + count; k++) if (nodes[ops[k]].$$host !== undefined) nodes[ops[k]].$$host = undefined;
           if (count === 1) {
             const n = nodes[ops[i++]];
             live && n.isConnected ? parent.moveBefore(n, before) : parent.insertBefore(n, before);
@@ -442,6 +447,7 @@ export function createHost(root) {
           // before the end one is the portal's content.
           const start = document.createTextNode(""), end = document.createTextNode("");
           const mount = nodes[ops[i + 2]];
+          portals = true;
           start.$$host = end.$$host = nodes[ops[i + 3]];
           mount.insertBefore(start, null);
           mount.insertBefore(end, null);

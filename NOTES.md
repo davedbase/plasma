@@ -180,7 +180,7 @@ What Solid's web runtime has beyond templates, lists and clicks, checked against
   - The feature page. A mutation check: with the link's handler not answering `PREVENT`, the hash differs.
   - Every existing check passes: the DOM lab, hydration, hackernews (`check.mjs`, `browser.mjs`) and 79 native tests.
   - The DOM lab after the dispatch and insert changes, with A/A copies (3×10 runs): 0.90× Solid's time (Plasma's copy 0.90×, Solid's 1.01×), against 0.88× before. A first run without the copies showed "update every 10th" at 1.10×; with them it is 0.96× (its copy 0.99×), so that was noise.
-- Not built: a select's `value` picking among several options (`multiple`); namespaced attributes (`xlink:`); `<Portal useShadow>`. A node moved out of a portal into the main tree keeps its `$$host`.
+- Not built: a select's `value` picking among several options (`multiple`); namespaced attributes (`xlink:`); `<Portal useShadow>` (built since, in "Stage 7d"; Solid 2 has no `useShadow`). A node moved out of a portal into the main tree kept its `$$host` (fixed in "Stage 8").
 
 ### TodoMVC (`bench/web/todomvc`)
 
