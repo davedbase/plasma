@@ -5,7 +5,8 @@
 Every figure here is Plasma against Solid 2.0.4, on the same machine and in the same engine: Node 24.22.0 or headless Chrome, on an i7-8700K under WSL2, with nothing else running. All were measured on 2026-12-27. Lower ratios are better for Plasma.
 
 - [The reactive core](#the-reactive-core): 30 workloads against `@solidjs/signals`
-- [The web host](#the-web-host): server rendering, hydration, js-framework-benchmark's keyed app, TodoMVC
+- [js-framework-benchmark](#js-framework-benchmark): its own harness, with Plasma beside Solid 1, Solid 2 and vanillajs
+- [The web host](#the-web-host): server rendering, hydration, the DOM lab, TodoMVC
 - [Solid's hackernews example](#solids-hackernews-example): server, page size, browser, client size
 - [Streaming](#streaming): the hackernews story with its data 100 ms away
 - [Transfusion against seroval](#transfusion-against-seroval): serializing and deserializing the same data
@@ -67,6 +68,25 @@ Where Plasma is closest to Solid:
 
 `store:remove1k` is 355 ms on Solid because Solid splices its list through proxies.
 
+## js-framework-benchmark
+
+[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), Solid 1 and the benchmark's vanillajs baseline, in headless Chrome 159.
+
+| | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
+|---|---:|---:|---:|---:|---:|
+| Duration, weighted geometric mean of nine | 1.05 | 1.13 | 1.20 | 1.11 | 0.93× |
+| Clear rows | 27.2 ms | 45.1 ms | 31.1 ms | 45.9 ms | 1.48× |
+| Memory after 1,000 rows | 1.86 MB | 2.67 MB | 2.90 MB | 4.49 MB with Wasm memory | 1.55× |
+| Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.0 KB | 1.43× |
+| First paint | 61.8 ms | 55.9 ms | 132 ms | 212 ms | 1.60× |
+
+- **Fastest of the four** at partial update and remove row, and within 3% of vanillajs at select.
+- **Clear rows** is Plasma's slowest. The harness slows the CPU 4× for it, which magnifies script time.
+- **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 2.625 MB after 1,000 rows, the same after they are cleared.
+- **First paint** waits for the Wasm module to compile and the app to render.
+
+Every benchmark, memory and size row, and how to run it: [bench/jfb/README.md](../bench/jfb/README.md).
+
 ## The web host
 
 How to build and run each of these is in [`bench/web/README.md`](../bench/web/README.md).
@@ -75,13 +95,13 @@ How to build and run each of these is in [`bench/web/README.md`](../bench/web/RE
 |---|---:|---:|---:|
 | Server render: js-framework-benchmark's table, 1,000 rows | 288 µs | 81 µs | 0.28× |
 | Hydrating that page: the hydrate call | 11.7 ms | 2.0 ms | 0.17× |
-| js-framework-benchmark's keyed app: click to paint | | | 0.89× |
+| The DOM lab, js-framework-benchmark's keyed app: click to paint | | | 0.89× |
 | TodoMVC, 100 items, cold | 45.3 ms | 24.5 ms | 0.54× |
 | TodoMVC, 100 items, warm | 20.4 ms | 9.7 ms | 0.48× |
 
 - **Server rendering** (`bench/web/ssr`). The page is Solid's `renderToString` output byte for byte, checked on every run. Solid's figure is the string; encoding it to the UTF-8 a server sends takes it to 530 µs. Plasma's page is UTF-8 already.
 - **Hydration** (`bench/web/hydrate`). Each app hydrates its own server's page in a fresh page load: Solid's with hydration keys, Plasma's without. Both write nothing to the DOM (a MutationObserver checks). End to end, painted and hydrated comes to 68 ms for Plasma against 72 ms for Solid. Plasma's Wasm compile result arrives as a task, which the browser runs only after rendering the parsed page.
-- **The keyed app** (`bench/web/dom`). This is js-framework-benchmark's measure, click to last paint, with medians of 30. A/A copies of both apps measure the harness's noise: Plasma's copy comes out at 0.89× and Solid's at 0.98×. Script time is at or below Solid's on every operation: create 1k 5.3 against 5.6 ms, create 10k 52.6 against 53.4 ms. Style, layout and paint are the browser's, and they are the same for the same DOM.
+- **The DOM lab** (`bench/web/dom`). This is Plasma's own driver for js-framework-benchmark's keyed app, without the CPU slowdown or the benchmark's CSS: [js-framework-benchmark](#js-framework-benchmark) above is the benchmark's own harness. It measures click to last paint, with medians of 30. A/A copies of both apps measure the harness's noise: Plasma's copy comes out at 0.89× and Solid's at 0.98×. Script time is at or below Solid's on every operation: create 1k 5.3 against 5.6 ms, create 10k 52.6 against 53.4 ms. Style, layout and paint are the browser's, and they are the same for the same DOM.
 - **TodoMVC** (`bench/web/todomvc`). This is Speedometer's three steps (add, complete and delete 100 items), counting script, render, style and layout, with medians of 20 and a fresh browser each time. Cold is the first round on a page, as Speedometer runs it, and warm is rounds 2 to 4. Delete is where Plasma gains most: Solid's handlers find and splice each todo through the store's proxy.
 
 ## Solid's hackernews example

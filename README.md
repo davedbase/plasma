@@ -15,7 +15,8 @@ Plasma against Solid 2.0.4, in the same Node or Chrome on the same machine. Belo
 | **Reactive core**, 30 workloads (geometric mean) | | | **0.136×** |
 | Server render, a 1,000-row table | 288 µs | 81 µs | 0.28× |
 | Hydrating that page | 11.7 ms | 2.0 ms | 0.17× |
-| js-framework-benchmark's keyed app, click to paint | | | 0.89× |
+| js-framework-benchmark, its own harness: weighted geometric mean | 1.20 | 1.11 | 0.93× |
+| js-framework-benchmark: memory after 1,000 rows, with Wasm memory | 2.90 MB | 4.49 MB | 1.55× |
 | TodoMVC, 100 items, warm | 20.4 ms | 9.7 ms | 0.48× |
 | Hackernews story page, server render | 26.0 ms | 0.97 ms | 0.04× |
 | Hackernews story page, bytes sent (brotli) | 238.2 KB | 205.3 KB | 0.86× |
@@ -46,6 +47,7 @@ Every core workload's checksum matches Solid's, and the server-rendered table is
 | `tools/` | `tpl.mjs`, the template compiler, and `json.mjs`, which writes Transfusion readers and writers from an app's types |
 | `bench/` | The core's workloads, and `bench/js`, which runs them on Solid and on Plasma |
 | `bench/web/` | The web host against Solid's: server rendering, the keyed app, hydration, forms and portals, TodoMVC, templates and streaming |
+| `bench/jfb/` | js-framework-benchmark's own harness, with Plasma's entry beside Solid 1, Solid 2 and vanillajs |
 | `bench/hackernews/` | Solid's hackernews example against the same app on Plasma |
 | `bench/transfusion/` | Transfusion against seroval |
 | `bench/oracle/` | Random programs run on Solid and on Plasma, their effect logs compared line by line |
