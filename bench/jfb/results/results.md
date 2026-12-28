@@ -25,6 +25,6 @@ Size and first paint:
 
 | Benchmark | vanillajs | solid-v1.9.3 | solid-next-v2.0.4 | plasma-v0.1.0 | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| uncompressed size (KB) | 11.3 | 11.5 | 58.3 | 94.1 | 1.61× |
-| compressed size (KB) | 2.5 | 4.5 | 20.3 | 30.0 | 1.48× |
-| first paint (ms) | 61.8 | 57.8 | 132 | 197 | 1.49× |
+| uncompressed size (KB) | 11.3 | 11.5 | 58.3 | 93.4 | 1.60× |
+| compressed size (KB) | 2.5 | 4.5 | 20.3 | 29.9 | 1.47× |
+| first paint (ms) | 61.8 | 57.8 | 132 | 189 | 1.43× |

@@ -1,1 +1,1 @@
-{"framework":"plasma-v0.1.0-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":191.7,"max":191.7,"median":191.7,"mean":191.7,"stddev":null,"values":[191.7]}}}
+{"framework":"plasma-v0.1.0-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":189,"max":189,"median":189,"mean":189,"stddev":null,"values":[189]}}}
