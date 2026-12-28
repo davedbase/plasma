@@ -126,11 +126,13 @@ How to build and run each of these is in [`bench/web/README.md`](../bench/web/RE
 | The DOM lab, js-framework-benchmark's keyed app: click to paint | | | 0.89× |
 | TodoMVC, 100 items, cold | 45.3 ms | 24.5 ms | 0.54× |
 | TodoMVC, 100 items, warm | 20.4 ms | 9.7 ms | 0.48× |
+| Islands: hydrating a page's three islands | 1.6 ms | 0.9 ms | 0.56× |
 
 - **Server rendering** (`bench/web/ssr`). The page is Solid's `renderToString` output byte for byte, checked on every run. Solid's figure is the string; encoding it to the UTF-8 a server sends takes it to 530 µs. Plasma's page is UTF-8 already.
 - **Hydration** (`bench/web/hydrate`). Each app hydrates its own server's page in a fresh page load: Solid's with hydration keys, Plasma's without. Both write nothing to the DOM (a MutationObserver checks). End to end, painted and hydrated comes to 68 ms for Plasma against 72 ms for Solid. Plasma's Wasm compile result arrives as a task, which the browser runs only after rendering the parsed page.
 - **The DOM lab** (`bench/web/dom`). This is Plasma's own driver for js-framework-benchmark's keyed app, without the CPU slowdown or the benchmark's CSS: [js-framework-benchmark](#js-framework-benchmark) above is the benchmark's own harness. It measures click to last paint, with medians of 30. A/A copies of both apps measure the harness's noise: Plasma's copy comes out at 0.89× and Solid's at 0.98×. Script time is at or below Solid's on every operation: create 1k 5.3 against 5.6 ms, create 10k 52.6 against 53.4 ms. Style, layout and paint are the browser's, and they are the same for the same DOM.
 - **TodoMVC** (`bench/web/todomvc`). This is Speedometer's three steps (add, complete and delete 100 items), counting script, render, style and layout, with medians of 20 and a fresh browser each time. Cold is the first round on a page, as Speedometer runs it, and warm is rounds 2 to 4. Delete is where Plasma gains most: Solid's handlers find and splice each todo through the store's proxy.
+- **Islands** (`bench/web/islands`). A page with a 200-row static table and three islands (two counters and a picker), each hydrated on its own: Solid's by hydration key (`<Hydration>`, then `hydrate` with its `renderId`), Plasma's by number. Over two runs of 20 fresh loads, the hydrate call takes 0.9 ms against 1.6 to 1.7 ms. First contentful paint is 32 to 36 ms against 40 to 44 ms: Solid's script runs before the first paint, while Plasma's Wasm compiles as the page parses and hydrates after it. Plasma's client is larger, 2.8 KB of JS and 32.1 KB of Wasm against Solid's 23.1 KB (brotli). Neither client holds the page's static part.
 
 ## Solid's hackernews example
 

@@ -1,0 +1,77 @@
+namespace plasma.web
+
+// Islands: a page the client does not hydrate as a whole, with parts it
+// hydrates each on its own. This is Solid's `<NoHydration>` page with
+// `<Hydration>` islands in it, each hydrated by `hydrate(code, root,
+// { renderId })`: the client runs only the islands' components, so its
+// module holds only their code, and the rest of the page stays the
+// server's markup, never claimed.
+//
+// The server writes each island inside a `<plasma-island data-island="n">`
+// (`display: contents`, so the wrapper does not change the layout),
+// numbered from 0 in page order, and its component's name and props in a
+// Transfusion payload of its own, `island:n`, holding `["name", props]`.
+// Solid's island needs an id because its markup is keyed; Plasma's markup
+// has no keys, so the client finds an island's root by its number
+// (`Dom.island`, in dom.blood, which uses the Dom's own helpers), and its
+// stamps claim the root's children as a page's stamps claim the mount
+// root's. The client reads islands 0, 1, 2... until one is not there
+// (`Transfusion.island`), and hydrates each with the component its name
+// picks.
+//
+// Nothing here is called by an app that hydrates a page whole, so such an
+// app's module is the same with or without it.
+
+// ----- the server -----------------------------------------------------------------
+
+/// Open island `n` (numbered from 0, in page order): what is written until
+/// `island_end` is hydrated on its own.
+pub fn Html.island_begin(mut h: Html, n: u32) {
+    h.out.push_str("<plasma-island data-island=\"")
+    plasma.web.push_u64(mut h.out, n.to_u64())
+    h.out.push_str("\" style=\"display:contents\">")
+}
+
+pub fn Html.island_end(mut h: Html) {
+    h.out.push_str("</plasma-island>")
+}
+
+/// Island `n`'s payload: its component's `name`, then its props, which the
+/// caller writes as one JSON value (`json_str`, `push_u64`...), until
+/// `island_props_end`. Written anywhere after the island: a streamed page
+/// can send it when the island's data is ready.
+pub fn Html.island_props_begin(mut h: Html, n: u32, name: str) {
+    h.out.push_str("<script type=\"application/json\" data-transfusion=\"island:")
+    plasma.web.push_u64(mut h.out, n.to_u64())
+    h.out.push_str("\">[")
+    h.json_str(name)
+    h.out.push_str(",")
+}
+
+pub fn Html.island_props_end(mut h: Html) {
+    h.out.push_str("]")
+    h.transfusion_end()
+}
+
+// ----- the client -----------------------------------------------------------------
+
+/// An island on the page: its number, its component's name, and a reader
+/// at its props.
+pub struct Island {
+    pub n: u32
+    pub name: str
+    pub props: plasma.web.Json
+}
+
+/// Island `n`'s payload, if the page has one. Islands are numbered from 0
+/// in page order, so taking 0, 1, 2... until one is not there finds them all.
+pub fn Transfusion.island(mut p: Transfusion, n: u32) -> Option<Island> {
+    let b = std.text.Builder.new()
+    b.push_str("island:")
+    plasma.web.push_u64(mut b, n.to_u64())
+    let .Some(j) = p.take(b.finish()) else { return .None }
+    if !j.array() { return .None }
+    let name = j.string()
+    if !j.more(93) { return .None }
+    .Some(Island { n, name, props: j })
+}

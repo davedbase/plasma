@@ -1,0 +1,13 @@
+/// The islands page's server, as a Wasm export for ../../check.mjs.
+Package {
+    name: "bench-islands-server"
+    src: "."
+    entry: "bench.islands.server.root"
+    deps: [
+        Dep { name: "bench-islands-app", source: .Path { path: "../app" } },
+        Dep { name: "plasma-web", source: .Path { path: "../../../../../web" } },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["isl_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

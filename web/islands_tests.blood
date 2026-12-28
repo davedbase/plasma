@@ -1,0 +1,84 @@
+namespace plasma.web.tests
+
+// Islands: the server's markup and payload, read back as the client reads
+// them, and the client's claim of an island's root.
+
+test "an island is its markup in a numbered wrapper, and its props in a payload of its own" {
+    let h = plasma.web.Html.new(0)
+    h.raw("<p>static</p>")
+    h.island_begin(0)
+    h.raw("<div class=\"counter\">3</div>")
+    h.island_end()
+    h.island_props_begin(0, "counter")
+    h.raw("{\"start\":3}")
+    h.island_props_end()
+    h.island_begin(12)
+    h.island_end()
+    assert h.finish() == "<p>static</p><plasma-island data-island=\"0\" style=\"display:contents\"><div class=\"counter\">3</div></plasma-island><script type=\"application/json\" data-transfusion=\"island:0\">[\"counter\",{\"start\":3}]</script><plasma-island data-island=\"12\" style=\"display:contents\"></plasma-island>"
+}
+
+test "the client reads each island's name and props, in order, until one is not there" {
+    let h = plasma.web.Html.new(0)
+    h.island_props_begin(0, "counter")
+    h.json_u64(3)
+    h.island_props_end()
+    h.island_props_begin(1, "picker \"x\"")
+    h.raw("[\"a\",\"b\"]")
+    h.island_props_end()
+    // As plasma-web.js's `transfusion()` gathers them: key NUL value NUL.
+    let t = plasma.web.Transfusion.read("island:1\0[\"picker \\\"x\\\"\",[\"a\",\"b\"]]\0island:0\0[\"counter\",3]\0other\0{}\0")
+    let .Some(a) = t.island(0) else { assert false; return }
+    assert a.n == 0 && a.name == "counter"
+    let p = a.props
+    assert p.u64() == 3
+    let .Some(b) = t.island(1) else { assert false; return }
+    assert b.n == 1 && b.name == "picker \"x\""
+    let q = b.props
+    assert q.array() && q.string() == "a" && q.more(93) && q.string() == "b" && !q.more(93)
+    assert t.island(2) is .None
+    assert t.island(0) is .None
+    assert t.take("other") is .Some(_)
+    let _ = h.finish()
+}
+
+test "a payload that is not an island's is not one" {
+    let t = plasma.web.Transfusion.read("island:0\0{\"a\":1}\0island:1\0[\"x\"]\0")
+    assert t.island(0) is .None
+    assert t.island(1) is .None
+}
+
+test "an island's root is found by its number, and the next stamps claim its children" {
+    let d = plasma.web.Dom.new()
+    let tpl = d.template("<div class=\"counter\"> </div>", [[0]])
+    let root = d.island(7)
+    let first = d.stamp(tpl)
+    d.set_text(first + 1, "dropped while claiming")
+    d.insert(root, plasma.web.NONE, [first])
+    d.hydrated()
+    d.set_text(first + 1, "4")
+    let (ops, text) = d.frame()
+    // The template (op 1), the find (25) into the root's slot, the claim
+    // (13) of its first child, and after `hydrated` the text (3).
+    let i: u64 = 0
+    while ops[i] != 25 { i += 1 }
+    assert ops[i + 1] == root
+    let at = ops[i + 2].to_u64()
+    let len = ops[i + 3].to_u64()
+    assert text[at..(at + len)] == "plasma-island[data-island=\"7\"]"
+    assert ops[i + 4] == 13 && ops[i + 5] == tpl.id && ops[i + 6] == first && ops[i + 7] == root
+    assert ops[i + 8] == 3 && ops[i + 9] == first + 1
+    assert i + 12 == ops.len()
+}
+
+test "a count goes out as text, negative too, and not while claiming" {
+    let d = plasma.web.Dom.new()
+    d.hydrate(plasma.web.ROOT)
+    d.set_text_i64(5, 3)
+    d.hydrated()
+    d.set_text_i64(5, -42)
+    d.set_text_i64(6, 0)
+    let (ops, text) = d.frame()
+    assert ops.len() == 8
+    assert ops[0] == 3 && ops[1] == 5 && text[ops[2].to_u64()..(ops[2] + ops[3]).to_u64()] == "-42"
+    assert ops[4] == 3 && ops[5] == 6 && text[ops[6].to_u64()..(ops[6] + ops[7]).to_u64()] == "0"
+}

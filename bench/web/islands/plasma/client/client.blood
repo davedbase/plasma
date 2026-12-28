@@ -1,0 +1,264 @@
+namespace bench.islands.client
+
+// The islands page's client on Plasma: ../../solid/client.jsx's, each island
+// hydrated on its own (web/islands.blood). `isl_hydrate` reads the page's
+// island payloads in order and claims each island's root with the
+// component its payload names; the rest of the page is never claimed, and
+// this module has only the islands' code. All the islands share one
+// runtime and one `Dom`, so one flush writes what any of them changes.
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(i64)
+    Flag(bool)
+}
+
+pub enum Kind {
+    /// Counter `c`'s count.
+    Count { c: u32 }
+    /// Picker `p`'s items.
+    Items { p: u32 }
+    /// An item's class: "selected" while it is picker `p`'s chosen one.
+    Selected { p: u32, index: u64, slot: u32 }
+    /// Picker `p`'s chosen item, as text.
+    Chosen { p: u32 }
+}
+
+struct CounterIsland {
+    count: plasma.Id
+    /// The count's text node.
+    text: u32
+}
+
+struct PickerIsland {
+    items: Vec<str>
+    keys: Vec<u64>
+    /// Changes when an item is added.
+    version: plasma.Id
+    chosen: plasma.Id
+    list: plasma.web.List
+    ul: u32
+    /// The chosen item's text node.
+    chosen_text: u32
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    counters: Vec<CounterIsland>
+    pickers: Vec<PickerIsland>
+    counter: plasma.web.Tpl
+    picker: plasma.web.Tpl
+    item: plasma.web.Tpl
+    click: u32
+    /// The picker whose items `build_item` makes.
+    building: u32
+}
+
+priv const DEC: u32 = 1
+priv const INC: u32 = 2
+priv const ADD: u32 = 3
+priv const PICK: u32 = 4
+
+priv fn num(v: Val) -> i64 {
+    match v {
+        .Num(n) => n
+        _ => 0
+    }
+}
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Count { c } => {
+                let s = rt.state.counters[c.to_u64()].count
+                rt.get(s)
+            }
+            .Items { p } => {
+                update_items(mut rt, p)
+                .Nil
+            }
+            .Selected { p, index, .. } => {
+                let s = rt.state.pickers[p.to_u64()].chosen
+                .Flag(rt.get(s) == .Num(index.to_i64()))
+            }
+            .Chosen { p } => {
+                let pk = p.to_u64()
+                let v = rt.state.pickers[pk].version
+                let _ = rt.get(v)
+                let s = rt.state.pickers[pk].chosen
+                rt.get(s)
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Count { c } => {
+                let slot = rt.state.counters[c.to_u64()].text
+                rt.state.dom.set_text_i64(slot, num(value))
+            }
+            .Items { .. } => {}
+            .Selected { slot, .. } => {
+                if value == .Flag(true) { rt.state.dom.set_class(slot, "selected") } else { rt.state.dom.remove_attr(slot, "class") }
+            }
+            .Chosen { p } => {
+                let pk = p.to_u64()
+                let i = num(value).to_u64()
+                let label = rt.state.pickers[pk].items[i].clone()
+                let slot = rt.state.pickers[pk].chosen_text
+                rt.state.dom.set_text(slot, label)
+            }
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {}
+}
+
+/// Picker `p`'s items, keyed by position (items are only added). While
+/// hydrating, the rows claim the server's.
+priv fn update_items(mut rt: plasma.Runtime<Kind, Val, State>, p: u32) {
+    let pk = p.to_u64()
+    let v = rt.state.pickers[pk].version
+    let _ = rt.get(v)
+    let keys = std.mem.take(mut rt.state.pickers[pk].keys)
+    let list = std.mem.take(mut rt.state.pickers[pk].list)
+    let ul = rt.state.pickers[pk].ul
+    rt.state.building = p
+    rt.state.dom.claim_from(ul)
+    list.update(mut rt, keys, build_item)
+    rt.state.dom.reconcile(ul, list.last, list.nodes, plasma.web.NONE, true)
+    rt.state.pickers[pk].list = move list
+    rt.state.pickers[pk].keys = move keys
+}
+
+priv fn build_item(mut rt: plasma.Runtime<Kind, Val, State>, key: u64, index: u64) -> u32 {
+    let p = rt.state.building
+    let it = bench.islands.PickerItem.stamp(mut rt.state.dom, rt.state.item)
+    let label = rt.state.pickers[p.to_u64()].items[index].clone()
+    rt.state.dom.set_text(it.label, label)
+    let click = rt.state.click
+    rt.state.dom.handler(it.root, click, PICK, (p << 16) | key.to_u32())
+    rt.render_effect(Kind.Selected { p, index: key, slot: it.selected })
+    it.root
+}
+
+/// Island `n`, a counter: its props are `{"label", "start"}`; the label is
+/// the server's text, which the client never changes.
+priv fn hydrate_counter(mut rt: plasma.Runtime<Kind, Val, State>, n: u32, mut props: plasma.web.Json) {
+    let start: i64 = 0
+    let more = props.object()
+    while more {
+        let k = props.key(["start"])
+        if k == 0 { start = props.int() } else { props.skip() }
+        more = props.more(125)
+    }
+    let root = rt.state.dom.island(n)
+    let c = bench.islands.Counter.stamp(mut rt.state.dom, rt.state.counter)
+    rt.state.dom.insert(root, plasma.web.NONE, [c.root])
+    let count = rt.signal(.Num(start))
+    let k = rt.state.counters.len().to_u32()
+    rt.state.counters.push(CounterIsland { count, text: c.count })
+    let click = rt.state.click
+    rt.state.dom.handler(c.dec, click, DEC, k)
+    rt.state.dom.handler(c.inc, click, INC, k)
+    rt.render_effect(Kind.Count { c: k })
+}
+
+/// Island `n`, a picker: its props are `{"items", "chosen"}`.
+priv fn hydrate_picker(mut rt: plasma.Runtime<Kind, Val, State>, n: u32, mut props: plasma.web.Json) {
+    let items: Vec<str> = []
+    let chosen: i64 = 0
+    let more = props.object()
+    while more {
+        let k = props.key(["items", "chosen"])
+        if k == 0 {
+            let next = props.array()
+            while next {
+                items.push(props.string())
+                next = props.more(93)
+            }
+        } else if k == 1 {
+            chosen = props.int()
+        } else {
+            props.skip()
+        }
+        more = props.more(125)
+    }
+    let root = rt.state.dom.island(n)
+    let pk = bench.islands.Picker.stamp(mut rt.state.dom, rt.state.picker)
+    rt.state.dom.insert(root, plasma.web.NONE, [pk.root])
+    let keys: Vec<u64> = []
+    for i in 0..items.len() { keys.push(i) }
+    let version = rt.signal(.Num(0))
+    let chosen_id = rt.signal(.Num(chosen))
+    let list = plasma.web.List.new(mut rt)
+    let p = rt.state.pickers.len().to_u32()
+    rt.state.pickers.push(PickerIsland { items, keys, version, chosen: chosen_id, list, ul: pk.items, chosen_text: pk.chosen })
+    let click = rt.state.click
+    rt.state.dom.handler(pk.add, click, ADD, p)
+    rt.render_effect(Kind.Items { p })
+    rt.render_effect(Kind.Chosen { p })
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+/// Hydrate the page's islands, from its payloads (plasma-web.js's
+/// `transfusion()`, gathered): answers the app's handle.
+@export("isl_hydrate")
+pub fn isl_hydrate(transfusion: [u8]) -> u64 {
+    let none = plasma.web.Tpl { id: 0, slots: 0 }
+    let state = State { dom: plasma.web.Dom.new(), counters: [], pickers: [], counter: none, picker: none, item: none, click: 0, building: 0 }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    rt.state.counter = bench.islands.Counter.template(mut rt.state.dom)
+    rt.state.picker = bench.islands.Picker.template(mut rt.state.dom)
+    rt.state.item = bench.islands.PickerItem.template(mut rt.state.dom)
+    rt.state.click = rt.state.dom.event("click")
+    let tf = plasma.web.Transfusion.read(plasma.web.from_js(transfusion))
+    let n: u32 = 0
+    let next = tf.island(n)
+    while next is .Some(island) {
+        let props = island.props
+        if island.name == "counter" { hydrate_counter(mut rt, n, mut props) }
+        else if island.name == "picker" { hydrate_picker(mut rt, n, mut props) }
+        n += 1
+        next = tf.island(n)
+    }
+    rt.state.dom.hydrated()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// A click: `data` is the counter, the picker, or the picker and item
+/// (`p << 16 | item`).
+@export("isl_event")
+pub fn isl_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    if handler == DEC || handler == INC {
+        let s = app.rt.state.counters[data.to_u64()].count
+        let v = num(app.rt.get(s))
+        app.rt.set(s, .Num(if handler == INC { v + 1 } else { v - 1 }))
+    } else if handler == ADD {
+        let pk = data.to_u64()
+        let k = app.rt.state.pickers[pk].items.len()
+        let label = std.text.Builder.new()
+        label.push_str("item ")
+        plasma.web.push_u64(mut label, k + 1)
+        app.rt.state.pickers[pk].items.push(label.finish())
+        app.rt.state.pickers[pk].keys.push(k)
+        let s = app.rt.state.pickers[pk].version
+        let v = num(app.rt.get(s))
+        app.rt.set(s, .Num(v + 1))
+    } else if handler == PICK {
+        let s = app.rt.state.pickers[(data >> 16).to_u64()].chosen
+        app.rt.set(s, .Num((data & 65535).to_i64()))
+    }
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+    0
+}
+
+pub fn root() {}

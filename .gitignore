@@ -15,6 +15,7 @@ bench/web/features/solid/dist/
 bench/web/todomvc/solid/dist/
 bench/web/hydrate/out/
 bench/web/stream/out/
+bench/web/islands/out/
 bench/hackernews/solid/dist/
 bench/jfb/upstream/
 bench/jfb/frameworks/keyed/*/node_modules/
