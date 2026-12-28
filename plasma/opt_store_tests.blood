@@ -1,0 +1,276 @@
+namespace plasma.optstoret
+
+// Optimistic stores, against @solidjs/signals 2.0.4's createOptimisticStore
+// under actions (bench/oracle/opt-store.mjs): what each step applies.
+// Variants:
+//   plain     an optimistic store { a: 1, b: 1 }; render effects over a
+//             ("a") and b ("b")
+//   derived   an optimistic store a projection writes: a = src (a signal,
+//             1 at first); a render effect over a ("a")
+//   list      an optimistic store { list: [{ id: 1, v: 1 }] }; render
+//             effects over the list's length ("n") and its v's ("v")
+//   dlist     an optimistic store a projection writes: its list
+//             reconciled, by id, to a row { id: i, v: i } for each i in ids
+//             (a signal, [1] at first); effects as in list
+// Steps:
+//   w  an action guesses (plain, derived: a = 100 + n; list: a row { id:
+//      100 + n, v: 100 + n } pushed), then waits
+//   W  as w, and when it goes on it writes again before it ends (plain:
+//      a = m, a guess too; derived: src = 10 + m; list: the first row's
+//      v = m, a guess; dlist: ids gets 100 + m, the server's row for the
+//      guess), m the step that made it
+//   r  (lists) an action guesses the first row gone, then waits
+//   d  the oldest waiting action goes on, and ends
+//   t  a write outside any action (plain: b = 200 + n; derived: src =
+//      200 + n; list: the first row's v = 200 + n; dlist: ids gets 200 + n)
+// n counts steps. Each row is `variant steps : applies / applies`.
+
+priv const SOLID: [str; 25] = [
+    "plain wd : a1 b1 / a101 / a1",
+    "plain Wd : a1 b1 / a101 / a1 a1",
+    "plain t : a1 b1 / ",
+    "plain wtd : a1 b1 / a101 /  / a1",
+    "plain wwdd : a1 b1 / a101 / a102 /  / a1",
+    "plain WWdd : a1 b1 / a101 / a102 / a1 / a1",
+    "plain WWd : a1 b1 / a101 / a102 / a1",
+    "derived wd : a1 / a101 / a1",
+    "derived Wd : a1 / a101 / a11",
+    "derived t : a1 / a201",
+    "derived wtd : a1 / a101 / a101 / a202",
+    "derived WWdd : a1 / a101 / a102 /  / a12",
+    "list wd : n1 v1 / n2 v1,101 / n1 v1",
+    "list Wd : n1 v1 / n2 v1,101 / n1 v1",
+    "list t : n1 v1 / ",
+    "list wtd : n1 v1 / n2 v1,101 /  / n1 v1",
+    "list wwdd : n1 v1 / n2 v1,101 / n3 v1,101,102 /  / n1 v1",
+    "list rd : n1 v1 / n0 v / n1 v1",
+    "list wrdd : n1 v1 / n2 v1,101 / n1 v101 /  / n1 v1",
+    "dlist wd : n1 v1 / n2 v1,101 / n1 v1",
+    "dlist Wd : n1 v1 / n2 v1,101 / ",
+    "dlist t : n1 v1 / n2 v1,201",
+    "dlist wtd : n1 v1 / n2 v1,101 / n2 v1,101 / n2 v1,202",
+    "dlist Wtd : n1 v1 / n2 v1,101 / n2 v1,101 / n3 v1,202,101",
+    "dlist rd : n1 v1 / n0 v / n1 v1",
+]
+
+priv struct St {
+    src: plasma.Id
+    ids: plasma.Id
+    ids_now: str
+    st: plasma.Store
+    log: Vec<str>
+}
+
+@derive(Copy)
+priv enum Calc {
+    Derive
+    DList
+    FA
+    FB
+    FN
+    FV
+}
+
+priv fn list_of(mut rt: plasma.Runtime<Calc, str, St>) -> plasma.Store {
+    let st = rt.state.st
+    rt.store_at(st, 0)
+}
+
+impl plasma.App<str, St> for Calc {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, str, St>) -> str {
+        let st = rt.state.st
+        match k {
+            .Derive => {
+                let src = rt.state.src
+                let v = rt.get(src)
+                rt.draft_set(rt.draft(), 0, move v)
+                ""
+            }
+            .DList => {
+                let ids = rt.state.ids
+                let all = rt.get(ids)
+                let rows: Vec<plasma.Data<str>> = []
+                let parts = all.split(",")
+                for k in 0..parts.len() { rows.push(.Tree([.Leaf(parts[k].clone()), .Leaf(parts[k].clone())])) }
+                let list = rt.store_at(rt.draft(), 0)
+                rt.reconcile(list, .Keyed(move rows), 0)
+                ""
+            }
+            .FA => "a${rt.store_get(st, 0)}",
+            .FB => "b${rt.store_get(st, 1)}",
+            .FN => {
+                let list = list_of(mut rt)
+                "n${rt.store_len(list)}"
+            }
+            .FV => {
+                let list = list_of(mut rt)
+                let out = "v"
+                for i in 0..rt.store_len(list) {
+                    let row = rt.store_at(list, i)
+                    let v = rt.store_get(row, 1)
+                    out = if i == 0 { "${out}${v}" } else { "${out},${v}" }
+                }
+                out
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Calc, str, St>, value: str) {
+        if k is .Derive || k is .DList { return }
+        rt.state.log.push(value.clone())
+    }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, str, St>) {}
+}
+
+priv struct Waiting {
+    action: plasma.Action
+    made: u64
+    again: bool
+}
+
+priv fn row(id: u64, v: u64) -> plasma.Data<str> { .Tree([.Leaf("${id}"), .Leaf("${v}")]) }
+
+// What Plasma applies for `variant`, after the first flush and each step.
+priv fn run_variant(variant: str, steps: str) -> str {
+    let none = plasma.Id { index: 0, generation: 0 }
+    let rt = plasma.Runtime.new<Calc, str, St>(St { src: none, ids: none, ids_now: "1", st: plasma.Store { index: 0, generation: 0 }, log: [] })
+    rt.state.src = rt.signal("1")
+    rt.state.ids = rt.signal("1")
+    let v = variant.clone()
+    rt.root { rt, move _owner =>
+        if v == "plain" {
+            rt.state.st = rt.optimistic_store(.Tree([.Leaf("1"), .Leaf("1")]))
+            rt.render_effect(.FA)
+            rt.render_effect(.FB)
+        } else if v == "derived" {
+            rt.state.st = rt.optimistic_projection(.Derive, .Tree([.Leaf("0")]))
+            rt.render_effect(.FA)
+        } else if v == "dlist" {
+            rt.state.st = rt.optimistic_projection(.DList, .Tree([.Tree([])]))
+            rt.render_effect(.FN)
+            rt.render_effect(.FV)
+        } else {
+            rt.state.st = rt.optimistic_store(.Tree([.Tree([row(1, 1)])]))
+            rt.render_effect(.FN)
+            rt.render_effect(.FV)
+        }
+    }
+    rt.flush()
+    let out = flushed(mut rt)
+    let waits: Vec<Waiting> = []
+    for i in 0..std.text.len(steps) {
+        let n = i + 1
+        let ch = std.text.byte(steps, i)
+        if ch == 114 {
+            let a = rt.action()
+            let list = list_of(mut rt)
+            rt.action_store_remove(a, list, 0)
+            waits.push(Waiting { action: a, made: n, again: false })
+        } else if ch == 119 || ch == 87 {
+            let a = rt.action()
+            if variant == "list" || variant == "dlist" {
+                let list = list_of(mut rt)
+                rt.action_store_push(a, list, row(100 + n, 100 + n))
+            } else {
+                let st = rt.state.st
+                rt.action_store_set(a, st, 0, "${100 + n}")
+            }
+            waits.push(Waiting { action: a, made: n, again: ch == 87 })
+        } else if ch == 100 && waits.len() != 0 {
+            let w = waits.remove(0) ?? Waiting { action: plasma.Action { index: 0, generation: 0 }, made: 0, again: false }
+            if w.again {
+                if variant == "plain" {
+                    let st = rt.state.st
+                    rt.action_store_set(w.action, st, 0, "${w.made}")
+                } else if variant == "derived" {
+                    let src = rt.state.src
+                    rt.action_set(w.action, src, "${10 + w.made}")
+                } else if variant == "dlist" {
+                    let ids = rt.state.ids
+                    rt.state.ids_now = "${rt.state.ids_now},${100 + w.made}"
+                    rt.action_set(w.action, ids, rt.state.ids_now.clone())
+                } else {
+                    let list = list_of(mut rt)
+                    let first = rt.store_at(list, 0)
+                    rt.action_store_set(w.action, first, 1, "${w.made}")
+                }
+            }
+            rt.action_done(w.action)
+        } else if ch == 116 {
+            if variant == "plain" {
+                let st = rt.state.st
+                rt.store_set(st, 1, "${200 + n}")
+            } else if variant == "derived" {
+                let src = rt.state.src
+                rt.set(src, "${200 + n}")
+            } else if variant == "dlist" {
+                let ids = rt.state.ids
+                rt.state.ids_now = "${rt.state.ids_now},${200 + n}"
+                rt.set(ids, rt.state.ids_now.clone())
+            } else {
+                let list = list_of(mut rt)
+                let first = rt.store_at(list, 0)
+                rt.store_set(first, 1, "${200 + n}")
+            }
+        }
+        rt.flush()
+        out = "${out} / ${flushed(mut rt)}"
+    }
+    out
+}
+
+priv fn flushed(mut rt: plasma.Runtime<Calc, str, St>) -> str {
+    let log = std.mem.take(mut rt.state.log)
+    let out = ""
+    for k in 0..log.len() { out = if k == 0 { log[k].clone() } else { "${out} ${log[k]}" } }
+    out
+}
+
+priv const NONE: str = "?"
+
+priv fn solid_for(key: str) -> str {
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        if row[0..colon] == key { return row[(colon + 3)..std.text.len(row)].clone() }
+    }
+    NONE
+}
+
+priv fn plasma_for(key: str) -> str {
+    let sp = std.text.find_sub_in(key, 0, std.text.len(key), " ") ?? 0
+    let variant = key[0..sp].clone()
+    let steps = key[(sp + 1)..std.text.len(key)].clone()
+    run_variant(variant, steps)
+}
+
+priv fn same(key: str) -> bool {
+    let want = solid_for(key)
+    want != NONE && plasma_for(key) == want
+}
+
+test "optimistic store plain wd, as Solid's" { assert same("plain wd") }
+test "optimistic store plain Wd, as Solid's" { assert same("plain Wd") }
+test "optimistic store plain t, as Solid's" { assert same("plain t") }
+test "optimistic store plain wtd, as Solid's" { assert same("plain wtd") }
+test "optimistic store plain wwdd, as Solid's" { assert same("plain wwdd") }
+test "optimistic store plain WWdd, as Solid's" { assert same("plain WWdd") }
+test "optimistic store plain WWd, as Solid's" { assert same("plain WWd") }
+test "optimistic store derived wd, as Solid's" { assert same("derived wd") }
+test "optimistic store derived Wd, as Solid's" { assert same("derived Wd") }
+test "optimistic store derived t, as Solid's" { assert same("derived t") }
+test "optimistic store derived wtd, as Solid's" { assert same("derived wtd") }
+test "optimistic store derived WWdd, as Solid's" { assert same("derived WWdd") }
+test "optimistic store list wd, as Solid's" { assert same("list wd") }
+test "optimistic store list Wd, as Solid's" { assert same("list Wd") }
+test "optimistic store list t, as Solid's" { assert same("list t") }
+test "optimistic store list wtd, as Solid's" { assert same("list wtd") }
+test "optimistic store list wwdd, as Solid's" { assert same("list wwdd") }
+test "optimistic store list rd, as Solid's" { assert same("list rd") }
+test "optimistic store list wrdd, as Solid's" { assert same("list wrdd") }
+test "optimistic store dlist wd, as Solid's" { assert same("dlist wd") }
+test "optimistic store dlist Wd, as Solid's" { assert same("dlist Wd") }
+test "optimistic store dlist t, as Solid's" { assert same("dlist t") }
+test "optimistic store dlist wtd, as Solid's" { assert same("dlist wtd") }
+test "optimistic store dlist Wtd, as Solid's" { assert same("dlist Wtd") }
+test "optimistic store dlist rd, as Solid's" { assert same("dlist rd") }

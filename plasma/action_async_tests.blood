@@ -1,0 +1,322 @@
+namespace plasma.actasynct
+
+// Actions that start async, against @solidjs/signals 2.0.4
+// (bench/oracle/action-async.mjs): what each step applies. A signal c
+// (start 1), an async memo d over c ("d<c>"), an optimistic memo o over c,
+// render effects over d ("d"), o ("o"), and in `all` over c ("c"). In
+// `chain` a memo m = o + "!" and a render effect over it ("m") stand in
+// for the one over o; `user` adds one over c and a user effect over o
+// ("u"). `gate` adds a signal s (start 1) and a render effect over
+// d + ":" + s ("x"), and its actions write s = 50 + m in place of c: the
+// action's write has a reader that first reads d. After the first flush
+// d's question is answered. Steps:
+//   w  an action: o = 100 + n, then it waits
+//   v  an action that waits (no guess)
+//   W  as w, and after its c = m + 1 it waits again (a second d ends it)
+//   R  as w, but when it goes on it refreshes d (d asks again over the same
+//      c) in place of writing c
+//   f  refresh d outside any action
+//   d  the oldest waiting action goes on: c = m + 1 (m: the step that made
+//      it), and it is done
+//   a  answer d's newest question (dropping older ones)
+//   t  c = 200 + n outside any action
+//   s  (gate) s = 50 + n outside any action
+//   e  as d, and before the flush c = 300 + n outside any action
+// n counts steps. Each row is `variant steps : applies / applies`.
+
+priv const SOLID: [str; 36] = [
+    "some wda : o1 / d1 / o101 /  / d2 o2",
+    "all wda : o1 c1 / d1 / o101 /  / d2 c2 o2",
+    "all vda : o1 c1 / d1 /  /  / d2 c2 o2",
+    "all wdta : o1 c1 / d1 / o101 /  /  / d203 c203 o203",
+    "all wtda : o1 c1 / d1 / o101 /  /  / d2 c2 o2",
+    "all wwddaa : o1 c1 / d1 / o101 / o102 /  /  / d3 c3 o3 / ",
+    "all wdwda : o1 c1 / d1 / o101 /  / o103 /  / d4 c4 o4",
+    "all wdad : o1 c1 / d1 / o101 /  / d2 c2 o2 / ",
+    "all Wdad : o1 c1 / d1 / o101 /  /  / c2 o2 d2",
+    "all Wdda : o1 c1 / d1 / o101 /  /  / d2 c2 o2",
+    "all Wdtad : o1 c1 / d1 / o101 /  /  /  / c203 o203 d203",
+    "all Wwdadd : o1 c1 / d1 / o101 / o102 /  /  /  / ",
+    "chain wda : m1! / d1 / m101! /  / d2 m2!",
+    "chain wdwda : m1! / d1 / m101! /  / m103! /  / d4 m4!",
+    "chain Wdad : m1! / d1 / m101! /  /  / m2! d2",
+    "user wda : o1 c1 / d1 u1 / o101 u101 /  / d2 c2 o2 u2",
+    "user wdwda : o1 c1 / d1 u1 / o101 u101 /  / o103 u103 /  / d4 c4 o4 u4",
+    "user Wdad : o1 c1 / d1 u1 / o101 u101 /  /  / c2 o2 d2 u2",
+    "all Rda : o1 c1 / d1 / o101 /  / o1",
+    "all f : o1 c1 / d1 / ",
+    "all fa : o1 c1 / d1 /  / ",
+    "all Rdfa : o1 c1 / d1 / o101 /  /  / o1",
+    "all wfda : o1 c1 / d1 / o101 /  /  / d2 c2 o2",
+    "gate wda : o1 / d1 x1:1 / o101 / x1:51 o1 / ",
+    "gate twda : o1 / d1 x1:1 /  / o102 /  / d201 x201:52 o201",
+    "gate wtda : o1 / d1 x1:1 / o101 /  / x1:51 o202 / d202 x202:51",
+    "gate twad : o1 / d1 x1:1 /  / o102 /  / x201:52 o201 d201",
+    "gate wtad : o1 / d1 x1:1 / o101 /  / d202 x202:1 o101 / x202:51 o202",
+    "gate tWdad : o1 / d1 x1:1 /  / o102 /  /  / o201 d201 x201:52",
+    "gate tsa : o1 / d1 x1:1 /  / x1:52 / d201 x201:52 o201",
+    "gate tvda : o1 / d1 x1:1 /  /  / x1:52 / d201 x201:52 o201",
+    "gate tvad : o1 / d1 x1:1 /  /  / d201 x201:1 o201 / x201:52",
+    "gate wea : o1 / d1 x1:1 / o101 / x1:51 o1 / d302 x302:51 o302",
+    "gate vea : o1 / d1 x1:1 /  / x1:51 / d302 x302:51 o302",
+    "all vea : o1 c1 / d1 /  /  / d302 c302 o302",
+    "gate wae : o1 / d1 x1:1 / o101 /  / x1:51 o1",
+]
+
+priv struct Ask {
+    ticket: plasma.Ticket
+    value: str
+}
+
+priv struct St {
+    c: plasma.Id
+    s: plasma.Id
+    d: plasma.Id
+    o: plasma.Id
+    m: plasma.Id
+    asks: Vec<Ask>
+    log: Vec<str>
+}
+
+@derive(Copy)
+priv enum Calc {
+    Data
+    FX
+    O
+    FD
+    FO
+    FC
+    M
+    FM
+    U
+}
+
+impl plasma.App<str, St> for Calc {
+    fn uses_async() -> bool { true }
+    fn run(k: Self, mut rt: plasma.Runtime<Calc, str, St>) -> str {
+        let c = rt.state.c
+        let d = rt.state.d
+        let o = rt.state.o
+        match k {
+            .Data => {
+                let v = rt.get(c)
+                let t = rt.ask()
+                rt.state.asks.push(Ask { ticket: t, value: v.clone() })
+                ""
+            }
+            .O => rt.get(c),
+            .FD => "d${rt.get(d)}",
+            .FO => "o${rt.get(o)}",
+            .FC => "c${rt.get(c)}",
+            .FX => {
+                let dv = rt.get(d)
+                let s = rt.state.s
+                "x${dv}:${rt.get(s)}"
+            }
+            .M => "${rt.get(o)}!",
+            .FM => {
+                let m = rt.state.m
+                "m${rt.get(m)}"
+            }
+            .U => "u${rt.get(o)}",
+        }
+    }
+    fn apply(_k: Self, mut rt: plasma.Runtime<Calc, str, St>, value: str) { rt.state.log.push(value.clone()) }
+    fn clean(_k: Self, mut _rt: plasma.Runtime<Calc, str, St>) {}
+}
+
+priv struct Waiting {
+    action: plasma.Action
+    made: u64
+    /// It waits again after its write.
+    again: bool
+    /// It refreshes d in place of writing c.
+    refresh: bool
+    /// The write is made: it ends at the next d.
+    written: bool
+}
+
+priv fn answer_newest(mut rt: plasma.Runtime<Calc, str, St>) {
+    if rt.state.asks.len() == 0 { return }
+    let n = rt.state.asks.len()
+    let t = rt.state.asks[n - 1].ticket
+    let val = rt.state.asks[n - 1].value.clone()
+    rt.state.asks.clear()
+    rt.answer(t, move val)
+}
+
+// What Plasma applies for `variant`, after the first flush and each step.
+priv fn run_variant(variant: str, steps: str) -> str {
+    let none = plasma.Id { index: 0, generation: 0 }
+    let rt = plasma.Runtime.new<Calc, str, St>(St { c: none, s: none, d: none, o: none, m: none, asks: [], log: [] })
+    rt.state.c = rt.signal("1")
+    rt.state.s = rt.signal("1")
+    let v = variant.clone()
+    rt.root { rt, move _owner =>
+        rt.state.d = rt.async_memo(.Data)
+        rt.state.o = rt.optimistic(.O)
+        rt.render_effect(.FD)
+        if v == "chain" {
+            rt.state.m = rt.memo(.M)
+            rt.render_effect(.FM)
+        } else {
+            rt.render_effect(.FO)
+        }
+        if v == "all" || v == "user" { rt.render_effect(.FC) }
+        if v == "user" { rt.effect(.U) }
+        if v == "gate" { rt.render_effect(.FX) }
+    }
+    rt.flush()
+    let out = flushed(mut rt)
+    answer_newest(mut rt)
+    rt.flush()
+    out = "${out} / ${flushed(mut rt)}"
+    let waits: Vec<Waiting> = []
+    for i in 0..std.text.len(steps) {
+        let n = i + 1
+        let ch = std.text.byte(steps, i)
+        if ch == 119 || ch == 118 || ch == 87 || ch == 82 {
+            let a = rt.action()
+            if ch != 118 {
+                let o = rt.state.o
+                rt.action_set(a, o, "${100 + n}")
+            }
+            waits.push(Waiting { action: a, made: n, again: ch == 87, refresh: ch == 82, written: false })
+        } else if (ch == 100 || ch == 101) && waits.len() != 0 {
+            let w = waits.remove(0) ?? Waiting { action: plasma.Action { index: 0, generation: 0 }, made: 0, again: false, refresh: false, written: false }
+            if w.written {
+                rt.action_done(w.action)
+            } else if w.refresh {
+                let d = rt.state.d
+                rt.action_refresh(w.action, d)
+                rt.action_done(w.action)
+            } else {
+                if variant == "gate" {
+                    let s = rt.state.s
+                    rt.action_set(w.action, s, "${50 + w.made}")
+                } else {
+                    let c = rt.state.c
+                    rt.action_set(w.action, c, "${w.made + 1}")
+                }
+                if w.again { waits.push(Waiting { action: w.action, made: w.made, again: false, refresh: false, written: true }) } else { rt.action_done(w.action) }
+            }
+        }
+        if ch == 101 {
+            let c = rt.state.c
+            rt.set(c, "${300 + n}")
+        } else if ch == 97 {
+            answer_newest(mut rt)
+        } else if ch == 116 {
+            let c = rt.state.c
+            rt.set(c, "${200 + n}")
+        } else if ch == 102 {
+            let d = rt.state.d
+            rt.refresh(d)
+        } else if ch == 115 {
+            let s = rt.state.s
+            rt.set(s, "${50 + n}")
+        }
+        rt.flush()
+        out = "${out} / ${flushed(mut rt)}"
+    }
+    out
+}
+
+priv fn flushed(mut rt: plasma.Runtime<Calc, str, St>) -> str {
+    let log = std.mem.take(mut rt.state.log)
+    let out = ""
+    for k in 0..log.len() { out = if k == 0 { log[k].clone() } else { "${out} ${log[k]}" } }
+    out
+}
+
+priv const NONE: str = "?"
+
+priv fn solid_for(key: str) -> str {
+    for r in 0..SOLID.len() {
+        let row = SOLID[r]
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        if row[0..colon] == key { return row[(colon + 3)..std.text.len(row)].clone() }
+    }
+    NONE
+}
+
+priv fn plasma_for(key: str) -> str {
+    let sp = std.text.find_sub_in(key, 0, std.text.len(key), " ") ?? 0
+    let variant = key[0..sp].clone()
+    let steps = key[(sp + 1)..std.text.len(key)].clone()
+    run_variant(variant, steps)
+}
+
+priv fn same(key: str) -> bool {
+    let want = solid_for(key)
+    want != NONE && plasma_for(key) == want
+}
+
+test "action async some wda, as Solid's" { assert same("some wda") }
+test "action async all wda, as Solid's" { assert same("all wda") }
+test "action async all vda, as Solid's" { assert same("all vda") }
+test "action async all wdta, as Solid's" { assert same("all wdta") }
+test "action async all wtda, as Solid's" { assert same("all wtda") }
+test "action async all wwddaa, as Solid's" { assert same("all wwddaa") }
+test "action async all wdwda, as Solid's" { assert same("all wdwda") }
+test "action async all wdad, as Solid's" { assert same("all wdad") }
+test "action async all Wdad, as Solid's" { assert same("all Wdad") }
+test "action async all Wdda, as Solid's" { assert same("all Wdda") }
+test "action async all Wdtad, as Solid's" { assert same("all Wdtad") }
+test "action async all Wwdadd, as Solid's" { assert same("all Wwdadd") }
+test "action async chain wda, as Solid's" { assert same("chain wda") }
+test "action async chain wdwda, as Solid's" { assert same("chain wdwda") }
+test "action async chain Wdad, as Solid's" { assert same("chain Wdad") }
+test "action async user wda, as Solid's" { assert same("user wda") }
+test "action async user wdwda, as Solid's" { assert same("user wdwda") }
+test "action async user Wdad, as Solid's" { assert same("user Wdad") }
+test "action async all Rda, as Solid's" { assert same("all Rda") }
+test "action async all f, as Solid's" { assert same("all f") }
+test "action async all fa, as Solid's" { assert same("all fa") }
+test "action async all Rdfa, as Solid's" { assert same("all Rdfa") }
+test "action async all wfda, as Solid's" { assert same("all wfda") }
+test "action async gate wda, as Solid's" { assert same("gate wda") }
+test "action async gate twda, as Solid's" { assert same("gate twda") }
+test "action async gate wtda, as Solid's" { assert same("gate wtda") }
+test "action async gate twad, as Solid's" { assert same("gate twad") }
+test "action async gate wtad, as Solid's" { assert same("gate wtad") }
+test "action async gate tWdad, as Solid's" { assert same("gate tWdad") }
+test "action async gate tsa, as Solid's" { assert same("gate tsa") }
+test "action async gate tvda, as Solid's" { assert same("gate tvda") }
+test "action async gate tvad, as Solid's" { assert same("gate tvad") }
+test "action async gate wea, as Solid's" { assert same("gate wea") }
+test "action async gate vea, as Solid's" { assert same("gate vea") }
+test "action async all vea, as Solid's" { assert same("all vea") }
+test "action async gate wae, as Solid's" { assert same("gate wae") }
+
+// An answer that is the value the memo had re-runs nothing, as in Solid
+// (bench/oracle/equal-answer.mjs: after the source changes, and after a
+// refresh).
+test "an answer equal to the value before re-runs nothing, as Solid's" {
+    {
+        let none = plasma.Id { index: 0, generation: 0 }
+        let rt = plasma.Runtime.new<Calc, str, St>(St { c: none, s: none, d: none, o: none, m: none, asks: [], log: [] })
+        rt.state.c = rt.signal("1")
+        rt.root { rt, move _owner =>
+            rt.state.d = rt.async_memo(.Data)
+            rt.render_effect(.FD)
+        }
+        rt.flush()
+        answer_newest(mut rt)
+        rt.flush()
+        let a = flushed(mut rt)
+        // c changes, d asks again; the answer is the value d had.
+        let c = rt.state.c
+        rt.set(c, "2")
+        rt.flush()
+        let b = flushed(mut rt)
+        let n = rt.state.asks.len()
+        let t = rt.state.asks[n - 1].ticket
+        rt.state.asks.clear()
+        rt.answer(t, "1")
+        rt.flush()
+        assert a == "d1"
+        assert b == ""
+        assert flushed(mut rt) == ""
+    }
+}

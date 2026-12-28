@@ -8,7 +8,7 @@ Solid 2.0's reactive runtime in [Blood](https://github.com/anomalyco/blood), com
 
 | Folder | Contents |
 |---|---|
-| `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal; async memos with the transactions that hold a flush until its async lands; optimistic memos and actions; stores, projections and reconcile; error and loading boundaries. Same semantics as `@solidjs/signals` |
+| `plasma/` | The reactive core: signals, memos, render and user effects, owners, cleanups, disposal; async memos with the transactions that hold a flush until its async lands; optimistic memos and stores, and actions (over async they start too); stores, projections and reconcile; error and loading boundaries. Same semantics as `@solidjs/signals` |
 | `bench/` | The workloads as Wasm exports, and `bench/js`, which runs them on `@solidjs/signals` 2.0.4 and on Plasma in the same V8 |
 | `web/` | The web host: `Html` (server rendering, escaped as Solid escapes), `Dom` (templates, stamps, writes, delegated events, keyed reconcile, hydration by template shape), `List` (Solid's keyed `<For>`), `Swap` (`<Show>`, `<Switch>`, `<Dynamic>`), spreads, portals, events with fields, Transfusion (hydration data, Plasma's counterpart of seroval: `Html.transfusion_begin`, `Transfusion.read`, `Json`) and streaming with loading boundaries (`web/stream.blood`); `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
@@ -61,6 +61,10 @@ An async memo has no promise to return either. Its run asks, keeps the ticket, a
 Solid's `isPending` and `latest` are `rt.pending(id)` and `rt.latest(id)`, tracked. `pending` says whether a value waits on a change in flight (a write held with a transaction, or a new question of an async memo it derives from), while the value before it shows; a value with nothing yet is loading, not pending. `latest` reads the newest value, where `get` serves an effect the one on screen. As in Solid, what reads either shows ahead of a held update: it is served the values on screen, holds nothing, and re-runs when its answer flips (`plasma/verdict_tests.blood` checks 13 programs against Solid's). `rt.is_pending(id)` is the untracked look at a node's flag.
 
 Actions have no generators either: `let a = rt.action()` opens one, `rt.action_set(a, id, v)` writes as part of it (to an `rt.optimistic(kind)` memo: shown from the next flush; to a signal: held until the action lands) and `rt.action_done(a)` ends it, so its transaction can land.
+
+An action that awaits async writes after its wait, then ends: what `action_set` writes to a signal takes a flush round of its own, and its readers re-run in the action's transaction, so an async memo over it asks there and the action lands once that is answered, with its guesses going at the same time. `rt.action_refresh(a, id)` asks an async memo again as part of an action; `rt.refresh(id)` is Solid's `refresh` outside one. An answer equal to the value the memo had re-runs nothing.
+
+Optimistic stores are `rt.optimistic_store(data)` and `rt.optimistic_projection(kind, data)` (Solid's `createOptimisticStore` over data and over a function). An action guesses with `rt.action_store_set(a, st, k, v)`, `rt.action_store_push(a, st, item)` and `rt.action_store_remove(a, st, k)`: the guess shows from the next flush, and when the action lands, each leaf and each list it changed is the store's own again. A projection's writes go beneath the guess while it stands. Any other write to an optimistic store is dropped, as Solid's goes as soon as it comes. `plasma/opt_store_tests.blood` and `plasma/action_async_tests.blood` check these against Solid's, flush by flush.
 
 Errors have no exceptions: a run calls `rt.throw_error(msg)` and returns. `let b = rt.error_boundary(content, fallback)` (or `rt.loading_boundary`) takes two computations, and the app's reader of the boundary returns `rt.boundary_show(b)`: the content's value, or the fallback's while the fallback shows. The fallback reads the error with `rt.caught(b)`; `rt.reset(b)` re-runs what threw; errors no boundary caught are in `rt.uncaught()`. Solid's `<Loading on={...}>` is `rt.arm(b)`, called from a computation over what `on` reads, made outside the boundary: in that flush, anything pending under the boundary takes it back to its fallback until the content is ready. As in Solid, an effect run behind a fallback that shows is held, since its content is not on screen, and goes in once the content shows, with the latest value (`plasma/loading_on_tests.blood`, `plasma/error_hold_tests.blood` check both against Solid's).
 
@@ -410,3 +414,54 @@ Needs Clang 16+ and `wasm-ld`.
 blood build bench.plasma.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/plasma_bench.wasm
 cd bench/js && npm ci && node driver.mjs ../out/plasma_bench.wasm
 ```
+
+### Results
+
+**Plasma takes 0.136× Solid's time**, the geometric mean over all 30 workloads. Every checksum matches Solid's.
+
+How it was measured:
+
+- Plasma runs against `@solidjs/signals` 2.0.4 in the same V8: Node 24.22.0, on an i7-8700K under WSL2, with nothing else running.
+- Each workload runs in a fresh process for each runtime: 300 ms of warm-up, then the median of 15 samples of 60 ms.
+- Each figure is the median of three runs of `driver.mjs` (2026-12-27). The ratio column is the median of the three runs' ratios.
+- Plasma's operations run inside Wasm, one call per batch, as an app's code would.
+
+| Workload | Solid 2.0.4 | Plasma | Plasma / Solid |
+|---|---:|---:|---:|
+| `createSignals` | 486 µs | 215 µs | 0.45× |
+| `createComputations:create0to1` | 1.77 ms | 364 µs | 0.21× |
+| `createComputations:create1to1` | 2.99 ms | 911 µs | 0.31× |
+| `createRenderEffects:create1to1` | 3.32 ms | 1.09 ms | 0.33× |
+| `createOwners` | 621 µs | 293 µs | 0.47× |
+| `createDispose:memoTree` | 2.81 ms | 805 µs | 0.29× |
+| `updateSignals:update1to1` | 3.08 ms | 427 µs | 0.14× |
+| `updateSignals:update1to1000` | 90.6 µs | 12.7 µs | 0.14× |
+| `propagation:diamond` | 35.0 µs | 5.3 µs | 0.15× |
+| `propagation:avoidable` | 33.3 µs | 5.7 µs | 0.17× |
+| `kairo:deep` | 957 µs | 96.4 µs | 0.10× |
+| `kairo:broad` | 2.65 ms | 274 µs | 0.10× |
+| `kairo:diamond` | 1.78 ms | 175 µs | 0.10× |
+| `kairo:triangle` | 664 µs | 64.1 µs | 0.10× |
+| `kairo:mux` | 881 µs | 95.9 µs | 0.11× |
+| `kairo:repeated` | 283 µs | 40.4 µs | 0.14× |
+| `kairo:unstable` | 558 µs | 78.3 µs | 0.14× |
+| `kairo:avoidable` | 1.31 ms | 97.2 µs | 0.08× |
+| `store:create10k` | 20.83 ms | 4.21 ms | 0.21× |
+| `store:update10k` | 1.79 ms | 231 µs | 0.13× |
+| `store:select` | 12.9 µs | 0.3 µs | 0.03× |
+| `async:transition` | 1.99 ms | 170 µs | 0.09× |
+| `optimistic:churn` | 653 µs | 70.2 µs | 0.11× |
+| `store:dbmon` | 116.70 ms | 13.18 ms | 0.11× |
+| `store:treeReverse` | 5.44 ms | 524 µs | 0.10× |
+| `store:shuffle1k` | 1.85 ms | 366 µs | 0.20× |
+| `store:push1k` | 1.36 ms | 119 µs | 0.09× |
+| `store:remove1k` | 355.04 ms | 2.53 ms | 0.01× |
+| `store:page1k` | 139 µs | 114 µs | 0.81× |
+| `store:manyLists` | 29.09 ms | 3.56 ms | 0.12× |
+
+Where Plasma is closest to Solid:
+
+- **`store:page1k`** spends two thirds of its time making its input: 1,000 rows a round, each label formatted as `"row ${i}"`. Formatting the number is Blood's standard library, and that alone is a quarter of the time. The reconcile itself is under a third.
+- **Creating** a signal or an owner is the node allocator: a 56-byte record and two columns. A signal created and disposed takes 21 ns; Solid's takes 49 ns to create, and its garbage collector frees it later.
+
+`store:remove1k` is 355 ms on Solid because Solid splices its list through proxies.
