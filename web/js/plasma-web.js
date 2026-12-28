@@ -553,3 +553,71 @@ export function withParts(x, parts, f) {
     x.blood_free(at, cap);
   }
 }
+
+/**
+ * A module `tools/split.mjs` split in two. The main module has a placeholder
+ * for each function that went to the second module (at `url`); the first
+ * call into one instantiates the second, which puts the real functions in
+ * the main module's table, and calls go straight to them from then on.
+ *
+ * The browser cannot compile a module in the middle of a call, so the
+ * second module must be compiled before code that may need it runs:
+ * `prefetch()` starts that and resolves when it is done (call it when the
+ * page is idle), and `ready` says whether it is. Anything the split's pages
+ * did not run while they loaded may need it: a navigation, a preload, the
+ * hydration of a page that was not one of them. A placeholder called before
+ * then throws.
+ *
+ *   const split = splitModule("/assets/app.second.wasm");
+ *   const x = split.instantiate(module, host.imports).exports;
+ *   (self.requestIdleCallback || setTimeout)(() => split.prefetch());
+ *   // before code the split may have moved:
+ *   if (!split.ready) await split.prefetch();
+ *
+ * A module that was not split has no placeholders: `instantiate` is then
+ * `new WebAssembly.Instance`, `ready` is true, and `prefetch` fetches
+ * nothing. Before `instantiate`, `prefetch` fetches regardless (to start
+ * early on a module known to be split).
+ */
+export function splitModule(url) {
+  let main = null, split = false, compiled = null, second = null, pending = null, table = null;
+  const prefetch = () => {
+    if (main && !split) return Promise.resolve();
+    return (pending ??= WebAssembly.compileStreaming(fetch(url)).then((m) => {
+      compiled = m;
+    }));
+  };
+  const load = () => {
+    if (second) return;
+    if (!compiled) throw new Error(`plasma: ${url} is not compiled yet (await prefetch() before code the split moved)`);
+    // Everything the second module imports is the main module's: its
+    // memory, table, stack pointer and the functions it calls.
+    const imports = {};
+    for (const i of WebAssembly.Module.imports(compiled)) imports[i.module] = main.exports;
+    second = new WebAssembly.Instance(compiled, imports);
+    table = main.exports[WebAssembly.Module.imports(compiled).find((i) => i.kind === "table").name];
+  };
+  // A placeholder's name is its function's slot in the table.
+  const placeholders = new Proxy({}, {
+    get: (_, slot) => (...args) => {
+      load();
+      return table.get(Number(slot))(...args);
+    },
+  });
+  return {
+    instantiate(module, imports) {
+      const all = { ...imports };
+      for (const i of WebAssembly.Module.imports(module))
+        if (i.module.startsWith("placeholder")) {
+          all[i.module] = placeholders;
+          split = true;
+        }
+      main = new WebAssembly.Instance(module, all);
+      return main;
+    },
+    prefetch,
+    get ready() {
+      return (main && !split) || !!compiled;
+    },
+  };
+}
