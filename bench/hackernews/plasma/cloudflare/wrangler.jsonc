@@ -1,0 +1,18 @@
+// The hackernews example on Plasma, as a Cloudflare Worker.
+//   npm run dev       local, in workerd (wrangler dev), on http://localhost:8787
+//   npm run deploy    to the Cloudflare account wrangler is logged in to
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "plasma-hackernews",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  // The client's files (build.mjs), served before the Worker runs; any
+  // other path goes to the Worker.
+  "assets": { "directory": "public" },
+  "vars": {
+    // ms the data takes to come; above 0, pages stream (worker.js).
+    "HN_LATENCY": "0",
+    // "place" streams the view in place, "swap" out of order.
+    "HN_STREAM": "place"
+  }
+}

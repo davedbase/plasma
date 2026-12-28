@@ -14,6 +14,7 @@
 | `web/stream.blood`, `Reveal` | streaming with loading boundaries (see [Streaming](streaming.md)) |
 | `web/islands.blood`, `Dom.island` | islands: a page that is the server's markup, with parts that hydrate each on their own (see [Islands](#islands)) |
 | `web/js/plasma-web.js` | the JS half: applies frames, dispatches events, and loads a split module (`splitModule`) |
+| `web/js/plasma-server.js` | the server's JS half: runs a server module in a Cloudflare Worker, Node, Deno or Bun, and streams its parts (see [Deploying to Cloudflare](cloudflare.md)) |
 | `tools/split.mjs` | splits an app's module in two by what its pages run as they load, opt in (see [Splitting a module](#splitting-a-module)) |
 | `web/host/` | the DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
 

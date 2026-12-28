@@ -490,3 +490,26 @@ Plasma against main, the same 30 workloads (Wasm A/B, 7 rounds, the runner pause
   - Hydrating the three islands: 0.9 ms against Solid's 1.6 to 1.7 ms (0.53 to 0.56×).
   - First contentful paint: 32 to 36 ms against 40 to 44 ms (0.80 to 0.82×). Solid's script runs before the first paint; Plasma's Wasm compiles while the page parses, and hydrates after it.
   - Client, brotli: 2.8 KB of JS and 32.1 KB of Wasm, against Solid's 23.1 KB.
+
+## Deploying to Cloudflare (2026-12-28)
+
+- **What.** A Plasma app's server runs in a Cloudflare Worker, and its client's files are the Worker's static assets.
+  - `web/js/plasma-server.js` is the server's JS half. It instantiates a server module, passes bytes in, collects the parts its page writer sends out, and streams them. It uses no Node APIs.
+  - `bench/hackernews/plasma/cloudflare` is the hackernews example as a Worker: `server.mjs`'s routes, the same Wasm and the same fixtures.
+  - Nothing that a benchmark runs changed. `server.mjs` keeps its own copy of the plumbing.
+- **What a Worker needs.**
+  - It cannot compile Wasm from bytes at run time, so it imports the module, which wrangler compiles at deploy.
+  - Data is imported as bytes (`.bin` files are `Data` modules).
+  - `.wasm` assets are served as `application/wasm`, which `compileStreaming` needs, and a `_headers` file gives them `server.mjs`'s `Cache-Control`.
+- **CPU.** The Free plan allows 10 ms of CPU per request. Decoding the fixtures takes 9 to 18 ms (in Node, the same V8), more than that on its own.
+  - The setup is now in the Worker's global scope, which has its own 1 s startup limit. `instantiateServer` is synchronous for this.
+  - A request then pays only its render: the story page in 0.78 ms warm, 1.6 ms the first time in an isolate.
+- **Checked locally,** in workerd with wrangler 4.177.0 (`check.mjs`). It runs wrangler dev unstreamed, streamed in place and streamed out of order:
+  - Seven pages, 404s included, are the same bytes as `server.mjs`'s `render` and `fill`.
+  - A streamed page's first bytes come before its 300 ms of latency and its last after.
+  - The API and the assets are the right bytes with the right types.
+  - In headless Chrome, three pages hydrate without a DOM write or an error, and a click navigates on the client with data from the Worker.
+  - With a byte added to one page and a streamed page sent before its data, it fails on both.
+  - Each wrangler runs in its own process group, which is stopped and waited for, so nothing is left running.
+- **Size.** 833 KiB to upload, 280 KiB gzipped (`wrangler deploy --dry-run`), against a 3 MB limit on Free. Most of it is the story's fixture.
+- **Not done:** a deploy. It needs a Cloudflare account (`wrangler login`), so nothing was measured on Cloudflare itself.

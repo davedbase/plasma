@@ -11,7 +11,7 @@ node browser.mjs --cold 7         # headless Chrome: checks, then paint, hydrati
 node browser.mjs --latency 100    # the same, with the data 100 ms away: pages stream
 ```
 
-Run either app's server on its own: `PORT=3105 node server.js` in `solid/`, `PORT=3006 node server.mjs` in `plasma/`.
+Run either app's server on its own: `PORT=3105 node server.js` in `solid/`, `PORT=3006 node server.mjs` in `plasma/`. Plasma's also runs as a Cloudflare Worker (`plasma/cloudflare`): see [Deploying to Cloudflare](../../docs/cloudflare.md).
 
 `HN_LATENCY=ms` makes either server wait that long for each read of the data, as the network would. That covers a page's render and each request for data from client navigation: Solid's in its data source (`solid/src/server/hn.ts`), Plasma's in `server.mjs`. With it, both stream their pages. Solid's `<Loading>` sends its fallback and later swaps in the view; Plasma does the same with `web/stream.blood`, in place by default and out of order (as Solid) with `HN_STREAM=swap`.
 
