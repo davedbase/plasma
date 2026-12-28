@@ -100,6 +100,16 @@ priv fn Counts.reserve_rest<K, V, S>(c: Counts, mut rt: plasma.Runtime<K, V, S>,
     rt.reserve(dn * rest, dl * rest)
 }
 
+/// One row under an owner of its own: its owner and its root node. Not
+/// inlined, so the list's three ways of making rows share one copy.
+@inline(never)
+priv fn build_one<K, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runtime<K, V, S>, owner: plasma.Id, key: u64, index: u64, build: (mut plasma.Runtime<K, V, S>, u64, u64) -> u32) -> (plasma.Id, u32) {
+    let scope = rt.enter_root(owner)
+    let node = build(mut rt, key, index)
+    rt.leave(scope)
+    (scope.root, node)
+}
+
 /// An empty list whose rows belong to the running owner.
 pub fn List.new<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) -> List {
     let owner = rt.root { _rt, move o => o }
@@ -143,10 +153,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
     if old == 0 {
         let before = Counts.of(rt)
         for i in 0..n {
-            let scope = rt.enter_root(l.owner)
-            let node = build(mut rt, keys[i], i)
-            rt.leave(scope)
-            let row = scope.root
+            let (row, node) = build_one(mut rt, l.owner, keys[i], i, build)
             l.keys.push(keys[i])
             l.rows.push(row)
             l.nodes.push(node)
@@ -184,11 +191,9 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
         // to look up, so no index.
         let before = Counts.of(rt)
         for i in start..en {
-            let scope = rt.enter_root(l.owner)
-            let node = build(mut rt, keys[i], i)
-            rt.leave(scope)
+            let (row, node) = build_one(mut rt, l.owner, keys[i], i, build)
             l.next_keys.push(keys[i])
-            l.next_rows.push(scope.root)
+            l.next_rows.push(row)
             l.next_nodes.push(node)
             if i == start { before.reserve_rest(mut rt, en - start - 1) }
         }
@@ -219,10 +224,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
         let built: u64 = 0
         for i in start..en {
             if l.next_nodes[i] == NONE {
-                let scope = rt.enter_root(l.owner)
-                let node = build(mut rt, keys[i], i)
-                rt.leave(scope)
-                let row = scope.root
+                let (row, node) = build_one(mut rt, l.owner, keys[i], i, build)
                 l.next_rows[i] = row
                 l.next_nodes[i] = node
                 if built == 0 { before.reserve_rest(mut rt, fresh - 1) }
