@@ -15,8 +15,8 @@ Plasma against Solid 2.0.4, in the same Node or Chrome on the same machine. Belo
 | **Reactive core**, 30 workloads (geometric mean) | | | **0.136×** |
 | Server render, a 1,000-row table | 288 µs | 81 µs | 0.28× |
 | Hydrating that page | 11.7 ms | 2.0 ms | 0.17× |
-| js-framework-benchmark, its own harness: weighted geometric mean | 1.11 | 1.05 | 0.95× |
-| js-framework-benchmark: memory after 1,000 rows, with Wasm memory | 2.90 MB | 4.49 MB | 1.55× |
+| js-framework-benchmark, its own harness: weighted geometric mean | 1.12 | 1.04 | 0.93× |
+| js-framework-benchmark: memory after 1,000 rows, with Wasm memory | 2.90 MB | 3.80 MB | 1.31× |
 | TodoMVC, 100 items, warm | 20.4 ms | 9.7 ms | 0.48× |
 | Hackernews story page, server render | 26.0 ms | 0.97 ms | 0.04× |
 | Hackernews story page, bytes sent (brotli) | 238.2 KB | 205.3 KB | 0.86× |

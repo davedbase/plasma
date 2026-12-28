@@ -194,3 +194,33 @@ test "writes are held until the flush and the last write wins" {
     assert rt.get(s) == 3
     assert rt.get(a) == 13
 }
+
+test "live counts follow the free lists, and reserve changes no result" {
+    let rt = fresh()
+    let a = rt.signal(1)
+    let ia = keep(mut rt, a)
+    let before = rt.live_nodes()
+    rt.reserve(64, 64)
+    let owner = rt.root { rt, move owner =>
+        for k in 0..8u64 { rt.render_effect(.Read { k, src: ia, add: 0 }) }
+        owner
+    }
+    assert rt.live_nodes() == before + 9
+    assert rt.live_links() == 8
+    rt.flush()
+    rt.set(a, 2)
+    rt.flush()
+    assert rt.state.events.len() == 32
+    rt.dispose(owner)
+    assert rt.live_nodes() == before
+    assert rt.live_links() == 0
+    // The freed nodes and links come back before the arrays grow.
+    rt.reserve(9, 8)
+    let again = rt.root { rt, move again =>
+        rt.render_effect(.Read { k: 9, src: ia, add: 0 })
+        again
+    }
+    assert rt.live_nodes() == before + 2
+    assert rt.live_links() == 1
+    rt.dispose(again)
+}

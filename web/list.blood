@@ -77,6 +77,29 @@ priv fn KeyIndex.get(x: KeyIndex, key: u64) -> u32 {
     NONE
 }
 
+/// The runtime's nodes and edges in use before a batch of new rows: once
+/// the first is built, room for the rest is reserved at its size, in one
+/// step (`Runtime.reserve`).
+@derive(Copy)
+struct Counts {
+    nodes: u64
+    links: u64
+}
+
+priv fn Counts.of<K, V, S>(rt: plasma.Runtime<K, V, S>) -> Counts {
+    Counts { nodes: rt.live_nodes(), links: rt.live_links() }
+}
+
+@inline(never)
+priv fn Counts.reserve_rest<K, V, S>(c: Counts, mut rt: plasma.Runtime<K, V, S>, rest: u64) {
+    if rest == 0 { return }
+    let nodes = rt.live_nodes()
+    let links = rt.live_links()
+    let dn = if nodes > c.nodes { nodes - c.nodes } else { 0 }
+    let dl = if links > c.links { links - c.links } else { 0 }
+    rt.reserve(dn * rest, dl * rest)
+}
+
 /// An empty list whose rows belong to the running owner.
 pub fn List.new<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) -> List {
     let owner = rt.root { _rt, move o => o }
@@ -118,6 +141,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
         return
     }
     if old == 0 {
+        let before = Counts.of(rt)
         for i in 0..n {
             let scope = rt.enter_root(l.owner)
             let node = build(mut rt, keys[i], i)
@@ -126,6 +150,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
             l.keys.push(keys[i])
             l.rows.push(row)
             l.nodes.push(node)
+            if i == 0 { before.reserve_rest(mut rt, n - 1) }
         }
         return
     }
@@ -157,6 +182,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
     } else if eo == start {
         // Only insertions in the middle (an append, a prepend): no old row
         // to look up, so no index.
+        let before = Counts.of(rt)
         for i in start..en {
             let scope = rt.enter_root(l.owner)
             let node = build(mut rt, keys[i], i)
@@ -164,6 +190,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
             l.next_keys.push(keys[i])
             l.next_rows.push(scope.root)
             l.next_nodes.push(node)
+            if i == start { before.reserve_rest(mut rt, en - start - 1) }
         }
     } else {
         // The middle's new keys by position, then the old rows that keep
@@ -186,14 +213,20 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
                 l.dead.push(l.nodes[k])
             }
         }
+        let fresh: u64 = 0
+        for i in start..en { if l.next_nodes[i] == NONE { fresh += 1 } }
+        let before = Counts.of(rt)
+        let built: u64 = 0
         for i in start..en {
             if l.next_nodes[i] == NONE {
                 let scope = rt.enter_root(l.owner)
-            let node = build(mut rt, keys[i], i)
-            rt.leave(scope)
-            let row = scope.root
+                let node = build(mut rt, keys[i], i)
+                rt.leave(scope)
+                let row = scope.root
                 l.next_rows[i] = row
                 l.next_nodes[i] = node
+                if built == 0 { before.reserve_rest(mut rt, fresh - 1) }
+                built += 1
             }
         }
     }

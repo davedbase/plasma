@@ -170,6 +170,8 @@ pub struct Runtime<K, V, S> {
     kinds: Vec<Option<K>>
     values: Vec<V>
     free_node: u32
+    /// How many nodes `free_node` chains.
+    free_nodes: u64
     links: Vec<Link>
     free_link: u32
     writes: Vec<Write<V>>
@@ -290,7 +292,7 @@ pub struct Runtime<K, V, S> {
 
 pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
     plasma.Runtime<K, V, S> {
-        nodes: [], kinds: [], values: [], free_node: NIL, links: [], free_link: NIL,
+        nodes: [], kinds: [], values: [], free_node: NIL, free_nodes: 0, links: [], free_link: NIL,
         writes: [], spare_writes: [], spare_queue: [], cleanups: [], free_cleanup: NIL, observer: NIL, owner: NIL, version: 0,
         buckets: [], heap_max: 0, heap_len: 0, heap_cursor: 0, restart_from: std.u64.MAX,
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
@@ -327,6 +329,7 @@ priv fn plasma.Runtime.alloc<K, V, S>(mut rt: plasma.Runtime<K, V, S>, flags: u3
     } else {
         let x = i.to_u64()
         rt.free_node = rt.nodes[x].first_child
+        rt.free_nodes -= 1
         rt.nodes[x] = Node { generation: rt.nodes[x].generation, ..fresh }
         rt.kinds[x] = move kind
         rt.values[x] = move value
@@ -336,6 +339,33 @@ priv fn plasma.Runtime.alloc<K, V, S>(mut rt: plasma.Runtime<K, V, S>, flags: u3
         rt.nodes[parent.to_u64()].first_child = i
     }
     i
+}
+
+/// Nodes in use.
+pub fn plasma.Runtime.live_nodes<K, V, S>(rt: plasma.Runtime<K, V, S>) -> u64 { rt.nodes.len() - rt.free_nodes }
+
+/// Dependency edges in use.
+pub fn plasma.Runtime.live_links<K, V, S>(rt: plasma.Runtime<K, V, S>) -> u64 { rt.stats.live_links }
+
+/// Room for `nodes` more nodes and `links` more dependency edges than the
+/// free lists hold, made in one step. A batch (a list's new rows) would
+/// otherwise grow the arrays by doubling, copying them each time and
+/// leaving the old ones behind as holes in Wasm memory, which never
+/// shrinks; one step to the size the batch needs leaves at most one.
+pub fn plasma.Runtime.reserve<K, V, S>(mut rt: plasma.Runtime<K, V, S>, nodes: u64, links: u64) {
+    if nodes > rt.free_nodes {
+        let more = nodes - rt.free_nodes
+        if rt.nodes.len() + more > rt.nodes.cap() {
+            rt.nodes.reserve(more)
+            rt.kinds.reserve(more)
+            rt.values.reserve(more)
+        }
+    }
+    let free_links = rt.links.len() - rt.stats.live_links
+    if links > free_links {
+        let more = links - free_links
+        if rt.links.len() + more > rt.links.cap() { rt.links.reserve(more) }
+    }
 }
 
 priv fn plasma.Runtime.id_of<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> Id {
@@ -1087,6 +1117,7 @@ priv fn plasma.Runtime.free_row<K: plasma.App<V, S>, V: std.Eq + std.Clone + std
     rt.nodes[x].flags = FREE
     rt.nodes[x].first_child = rt.free_node
     rt.free_node = c
+    rt.free_nodes += 1
     rt.kinds[x] = .None
     rt.values[x] = std.Default.default<V>()
 }
