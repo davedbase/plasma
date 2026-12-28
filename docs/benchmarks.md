@@ -74,16 +74,16 @@ Where Plasma is closest to Solid:
 
 | | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| Duration, weighted geometric mean of nine | 1.01 | 1.10 | 1.11 | 1.05 | 0.95× |
-| Partial update | 44.7 ms | 45.7 ms | 48.7 ms | 42.5 ms | 0.87× |
-| Clear rows | 27.2 ms | 35.0 ms | 30.1 ms | 30.3 ms | 1.01× |
-| Memory after 1,000 rows | 1.87 MB | 2.67 MB | 2.90 MB | 4.49 MB with Wasm memory | 1.55× |
-| Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.0 KB | 1.43× |
-| First paint | 61.8 ms | 57.8 ms | 132 ms | 212 ms | 1.60× |
+| Duration, weighted geometric mean of nine | 1.01 | 1.11 | 1.12 | 1.04 | 0.93× |
+| Partial update | 44.7 ms | 45.7 ms | 48.7 ms | 43.6 ms | 0.90× |
+| Clear rows | 27.2 ms | 35.0 ms | 30.1 ms | 29.3 ms | 0.97× |
+| Memory after 1,000 rows | 1.87 MB | 2.67 MB | 2.90 MB | 3.80 MB with Wasm memory | 1.31× |
+| Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 30.0 KB | 1.48× |
+| First paint | 61.8 ms | 57.8 ms | 132 ms | 197 ms | 1.49× |
 
-- **Ahead of Solid 2 or within 1% on all nine.** Fastest of the four at partial update, and level with vanillajs at remove row.
+- **Ahead of Solid 2 by 6–27%** at partial update, select, swap, remove and create many rows, and within 3% on the other four. Fastest of the four at partial update, select and remove row.
 - **Three runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm.
-- **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 2.625 MB after 1,000 rows, the same after they are cleared.
+- **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 1.94 MB after 1,000 rows and the same after they are cleared. 1 MB of it is the stack the toolchain gives every Wasm module; the rows' heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's. It was 1.6 MB until a list learned to reserve room for a batch of rows in one step, instead of doubling its arrays as it goes.
 - **First paint** waits for the Wasm module to compile and the app to render.
 
 Every benchmark, memory and size row, and how to run it: [bench/jfb/README.md](../bench/jfb/README.md).
@@ -130,10 +130,10 @@ Each client's Wasm, brotli q11, built today with the one documented build:
 
 | Client | Wasm, brotli |
 |---|---:|
-| Hydration page | 22.2 KB |
-| js-framework-benchmark's keyed app | 26.3 KB |
-| TodoMVC | 32.0 KB |
-| Features page | 36.2 KB |
+| Hydration page | 23.1 KB |
+| js-framework-benchmark's keyed app | 27.3 KB |
+| TodoMVC | 33.1 KB |
+| Features page | 37.3 KB |
 | Hackernews | 35.1 KB |
 
 An app that never uses async memos, boundaries, optimistic writes or thrown errors answers `uses_async() -> false`, and its build leaves the async layer out.

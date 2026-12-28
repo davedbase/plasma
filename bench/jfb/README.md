@@ -11,47 +11,48 @@
 
 ## Results
 
-Measured on 2026-12-27 in headless Chrome 159, on an i7-8700K under WSL2, with nothing else running. The harness ran three times in full. Each figure is the median of the three runs' medians, and each run's raw results are in `results/run-1` to `results/run-3`.
+Measured in headless Chrome 159, on an i7-8700K under WSL2, with nothing else running. The harness ran three times in full on 2026-12-27; Plasma's entry ran three times again on 2026-12-28 after the change to its memory below, and those runs replace its earlier ones. Each figure is the median of the three runs' medians, and each run's raw results are in `results/run-1` to `results/run-3`.
 
-**Plasma's weighted geometric mean is 1.05, against 1.11 for Solid 2.0.4 (0.95×).** Solid 1 comes out at 1.10 and vanillajs at 1.01. Each factor is against the fastest of these four entries, not upstream's full table.
+**Plasma's weighted geometric mean is 1.04, against 1.12 for Solid 2.0.4 (0.93×).** Solid 1 comes out at 1.11 and vanillajs at 1.01. Each factor is against the fastest of these four entries, not upstream's full table.
 
 Duration, median ms (factor against the fastest here):
 
 | Benchmark | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| create rows | 72.1 (1.00) | 77.6 (1.08) | 79.6 (1.10) | 80.0 (1.11) | 1.01× |
-| replace all rows | 76.8 (1.00) | 83.9 (1.09) | 84.5 (1.10) | 82.9 (1.08) | 0.98× |
-| partial update | 44.7 (1.05) | 45.7 (1.08) | 48.7 (1.15) | 42.5 (1.00) | 0.87× |
-| select row | 10.5 (1.00) | 14.3 (1.36) | 13.5 (1.29) | 11.2 (1.07) | 0.83× |
-| swap rows | 48.1 (1.00) | 54.2 (1.13) | 53.4 (1.11) | 50.8 (1.06) | 0.95× |
-| remove row | 40.8 (1.00) | 42.2 (1.03) | 46.4 (1.14) | 41.0 (1.00) | 0.88× |
-| create many rows | 822 (1.00) | 903 (1.10) | 887 (1.08) | 849 (1.03) | 0.96× |
-| append rows to large table | 84.3 (1.00) | 86.8 (1.03) | 88.6 (1.05) | 88.4 (1.05) | 1.00× |
-| clear rows | 27.2 (1.00) | 35.0 (1.29) | 30.1 (1.11) | 30.3 (1.11) | 1.01× |
-| **weighted geometric mean** | **1.01** | **1.10** | **1.11** | **1.05** | **0.95×** |
+| create rows | 72.1 (1.00) | 77.6 (1.08) | 79.6 (1.10) | 78.9 (1.09) | 0.99× |
+| replace all rows | 76.8 (1.00) | 83.9 (1.09) | 84.5 (1.10) | 83.3 (1.08) | 0.99× |
+| partial update | 44.7 (1.03) | 45.7 (1.05) | 48.7 (1.12) | 43.6 (1.00) | 0.90× |
+| select row | 10.5 (1.06) | 14.3 (1.44) | 13.5 (1.36) | 9.9 (1.00) | 0.73× |
+| swap rows | 48.1 (1.00) | 54.2 (1.13) | 53.4 (1.11) | 50.1 (1.04) | 0.94× |
+| remove row | 40.8 (1.04) | 42.2 (1.08) | 46.4 (1.18) | 39.2 (1.00) | 0.84× |
+| create many rows | 822 (1.00) | 903 (1.10) | 887 (1.08) | 826 (1.00) | 0.93× |
+| append rows to large table | 84.3 (1.00) | 86.8 (1.03) | 88.6 (1.05) | 86.8 (1.03) | 0.98× |
+| clear rows | 27.2 (1.00) | 35.0 (1.29) | 30.1 (1.11) | 29.3 (1.08) | 0.97× |
+| **weighted geometric mean** | **1.01** | **1.11** | **1.12** | **1.04** | **0.93×** |
 
 Memory, median MB:
 
 | Benchmark | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma, the harness's figure | Plasma with its Wasm memory | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|---:|
-| ready memory | 0.58 | 0.60 | 0.74 | 0.65 | 1.78 | 2.40× |
-| run memory | 1.87 | 2.67 | 2.90 | 1.86 | 4.49 | 1.55× |
-| creating/clearing 1k rows (5 cycles) | 0.66 | 0.78 | 1.18 | 0.70 | 3.32 | 2.83× |
+| ready memory | 0.58 | 0.60 | 0.74 | 0.65 | 1.77 | 2.40× |
+| run memory | 1.87 | 2.67 | 2.90 | 1.86 | 3.80 | 1.31× |
+| creating/clearing 1k rows (5 cycles) | 0.66 | 0.78 | 1.18 | 0.74 | 2.67 | 2.28× |
 
 Size and first paint:
 
 | Benchmark | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| uncompressed size | 11.3 KB | 11.5 KB | 58.3 KB | 90.6 KB | 1.55× |
-| compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.0 KB | 1.43× |
-| first paint | 61.8 ms | 57.8 ms | 132 ms | 212 ms | 1.60× |
+| uncompressed size | 11.3 KB | 11.5 KB | 58.3 KB | 94.1 KB | 1.61× |
+| compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 30.0 KB | 1.48× |
+| first paint | 61.8 ms | 57.8 ms | 132 ms | 197 ms | 1.49× |
 
 What the numbers say:
 
-- **Against Solid 2, Plasma is ahead or within 1% on all nine.** It is the fastest of the four at partial update, level with vanillajs at remove row (41.0 against 40.8 ms), and 7% behind vanillajs at select.
-- **One run is not enough.** Between runs, a benchmark moves by more than the gaps between the entries. The first run had Plasma's clear rows at 45.9 ms (1.48× Solid 2) and Solid 2's remove row at 85.2 ms; neither repeated (Plasma's clear was 30.3 and 28.9 ms after that, Solid 2's remove 46.4 and 40.8). In the slowest of those clears, nearly all the time (133 of 140 trace samples) was Chrome removing the rows (`textContent = ""`), not Plasma's Wasm. Solid 1's clear was slow in the same run, at 45.1 ms. The second run had create rows at 114 ms for Plasma and 120 for Solid 1, against about 78 in the other two. Hence the three runs.
-- **Memory.** The harness reads `performance.measureUserAgentSpecificMemory()`, which leaves out Wasm linear memory, so its figure undercounts Plasma, as it does upstream's other Wasm entries. `run.mjs` also reads the page's Wasm memory after the same steps (1.125, 2.625 and 2.625 MB), and the ratio uses the total. Plasma's memory starts at 1.125 MB and never shrinks, as Wasm memory can't; it grows to 2.625 MB for 1,000 rows and stays there after they are cleared.
-- **Size and first paint.** Plasma's page is its 86 KB Wasm module plus the loader, and nothing shows until the module has compiled and the app has rendered. The third run's first paint was slower on all four (Plasma 409 ms, Solid 2 199).
+- **Plasma is ahead of Solid 2 by 6–27%** at partial update, select, swap, remove and create many rows, and within 3% on the other four. It is the fastest of the four at partial update, select and remove row. Plasma's second measurement is within 5% of its first on eight of the nine, and 12% faster at select, which the change below does not touch: the machine varies that much from one day to the next, and the factors against the other entries, measured the day before, carry that uncertainty.
+- **One run is not enough.** Between runs, a benchmark moves by more than the gaps between the entries. The first run had Plasma's clear rows at 45.9 ms (1.48× Solid 2) and Solid 2's remove row at 85.2 ms; neither repeated (Plasma's clear was 30.3 and 28.9 ms in the next two runs, Solid 2's remove 46.4 and 40.8). In the slowest of those clears, nearly all the time (133 of 140 trace samples) was Chrome removing the rows (`textContent = ""`), not Plasma's Wasm. Solid 1's clear was slow in the same run, at 45.1 ms. The second run had create rows at 114 ms for Plasma and 120 for Solid 1, against about 78 in the other two. Hence the three runs.
+- **Memory.** The harness reads `performance.measureUserAgentSpecificMemory()`, which leaves out Wasm linear memory, so its figure undercounts Plasma, as it does upstream's other Wasm entries. `run.mjs` also reads the page's Wasm memory after the same steps (1.125, 1.94 and 1.94 MB), and the ratio uses the total. Plasma's memory starts at 1.125 MB and never shrinks, as Wasm memory can't; it grows to 1.94 MB for 1,000 rows and stays there after they are cleared. Of the 1.125 MB, 1 MB is the stack the Blood toolchain gives every Wasm module, and 64 KB is its standard library's first arena.
+- **What the 1,000 rows cost in Wasm memory.** Their heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's (2.90 against 1.87 MB). It was 1.6 MB: the runtime's per-node arrays (5,003 nodes, 108 bytes each) doubled to 8,192 entries as the rows were built, and each doubling left the arrays before it as holes that the next, twice as large, could not reuse. Now `List.update` builds a batch's first row, counts the nodes and edges it made, and reserves room for the rest in one step (`Runtime.reserve`). This costs about 1 KB of compressed Wasm, which is most of the size change against the first measurement.
+- **Size and first paint.** Plasma's page is its 89 KB Wasm module plus the loader, and nothing shows until the module has compiled and the app has rendered. In the third run of the first day, first paint was slower on all four (Solid 2 199 ms, Plasma 409).
 - **Append rows to large table** failed in the first run on all four entries: the harness could not read Chrome's trace back (`IO.read`). Run again on its own, it passed on all four. `run.mjs` now runs again whatever a run is missing; the second and third runs needed nothing.
 
 ## Run it
