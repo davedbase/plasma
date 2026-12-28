@@ -6,6 +6,7 @@ Every figure here is Plasma against Solid 2.0.4, on the same machine and in the 
 
 - [The reactive core](#the-reactive-core): 30 workloads against `@solidjs/signals`
 - [js-framework-benchmark](#js-framework-benchmark): its own harness, with Plasma beside Solid 1, Solid 2 and vanillajs
+- [The Wasm stack](#the-wasm-stack): reserved at load, how much the apps use, and a smaller one opt in
 - [The web host](#the-web-host): server rendering, hydration, the DOM lab, TodoMVC
 - [Solid's hackernews example](#solids-hackernews-example): server, page size, browser, client size
 - [Streaming](#streaming): the hackernews story with its data 100 ms away
@@ -83,10 +84,36 @@ Where Plasma is closest to Solid:
 
 - **Ahead of Solid 2 by 6–27%** at partial update, select, swap, remove and create many rows, and within 3% on the other four. Fastest of the four at partial update, select and remove row.
 - **Three runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm.
-- **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 1.94 MB after 1,000 rows and the same after they are cleared. 1 MB of it is the stack the toolchain gives every Wasm module; the rows' heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's. It was 1.6 MB until a list learned to reserve room for a batch of rows in one step, instead of doubling its arrays as it goes.
+- **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 1.94 MB after 1,000 rows and the same after they are cleared. 1 MB of it is the stack the toolchain gives every Wasm module, which is reserved at load, not downloaded, and of which the app writes 7.5 KB ([The Wasm stack](#the-wasm-stack)); the rows' heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's. It was 1.6 MB until a list learned to reserve room for a batch of rows in one step, instead of doubling its arrays as it goes.
 - **First paint** waits for the Wasm module to compile and the app to render, but most of the gap is the harness's server compressing each response at brotli quality 11 as it sends it: 130 ms for Plasma's module, 69 ms for Solid 2's script. Cold and uncompressed, first paint is 80 ms against 64.
 
 Every benchmark, memory and size row, and how to run it: [bench/jfb/README.md](../bench/jfb/README.md).
+
+## The Wasm stack
+
+Every Wasm module the Blood toolchain links has 1 MB of stack, below its data. It is reserved when the module starts, as memory filled with zeros, and is not in the file: js-framework-benchmark's module says "17 pages" in a 3-byte memory section, and its only data is 2,976 bytes placed at the 1 MB mark. So the stack adds nothing to what is downloaded or to first paint. It does count in the memory figures, which read the size of the Wasm memory.
+
+The apps write very little of it. The stack grows down from the 1 MB mark, so the lowest byte that is no longer zero shows how deep it has been:
+
+| App | Most stack written |
+|---|---:|
+| js-framework-benchmark's app, from load through 10,000 rows, update, swap, select and remove | 7.5 KB |
+| Hackernews server, rendering its three pages | 6.4 KB |
+| Hackernews client, hydrating the feed or the user page | 8.3 KB |
+| Hackernews client, hydrating the story (1,406 comments, replies up to 14 deep) | 12.4 KB |
+
+**A smaller stack, opt in.** Blood links with the `wasm-ld` that `BLOOD_WASM_LD` names. [`tools/wasm-ld-stack`](../tools/wasm-ld-stack) passes Blood's own arguments on to `wasm-ld` with the stack size replaced by `PLASMA_WASM_STACK` (bytes, a multiple of 16, at least 16 KB):
+
+```sh
+BLOOD_WASM_LD="$PWD/tools/wasm-ld-stack" PLASMA_WASM_STACK=131072 \
+  blood build bench.dom.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/plasma_dom.wasm
+```
+
+`PLASMA_WASM_LD` names another `wasm-ld`. The script refuses a link without `--stack-first`, since without it a stack that ran out would write over the module's data. It is a POSIX shell script, so not for Windows. The benchmarks here all keep the toolchain's 1 MB.
+
+At 128 KB, every module here builds and passes its checks: the core's 30 workloads against Solid's checksums, the DOM lab, hydration, the features page, TodoMVC, templates, streaming, Transfusion, and Hackernews's pages, hydration and navigation. The module asks for 3 pages at load instead of 17. js-framework-benchmark's app then has 0.875 MB less Wasm memory at every step: 0.25 MB when ready, 1.06 MB after 1,000 rows. Subtracted from the harness's figures, not measured in it, that would make memory after 1,000 rows 2.92 MB against Solid 2's 2.90 (1.01×), 0.90 MB when ready (1.22×), and 1.80 MB after five create/clear rounds (1.53×). It changes nothing else: the module is the same size, give or take a byte of encoding.
+
+**What happens when it runs out.** A call that goes deeper than the stack takes the stack pointer below address 0, and the module traps with `RuntimeError: memory access out of bounds`. With the stack below the data, it cannot write over anything first. The call ends partway, so the instance's state is not to be trusted after it, at either size. Plasma's JSON reader refuses input nested more than 64 levels (`web/transfusion.blood`), which for Hackernews is 31 levels of replies, so real data stops there first. With that limit lifted, in a scratch build, the Hackernews server reads and renders a chain of 300 replies at 128 KB and traps at 400. At 1 MB it handles 2,000 and traps at 3,000.
 
 ## The web host
 
