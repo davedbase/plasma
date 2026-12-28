@@ -469,3 +469,24 @@ Plasma against main, the same 30 workloads (Wasm A/B, 7 rounds, the runner pause
 - **Rerun.** For four minutes the whole machine slowed (nothing in Linux's journal; WSL2 shares the CPU with Windows): replace all rows came out at 165–190 ms on vanillajs, Solid 1 and Plasma and 97 on Solid 2 (about 80 in the other runs), and Plasma's partial update, which ran next, at 151 ms with 5.8 ms of its own script (about 43 in the other runs). Both benchmarks were run again on all four entries straight away, and `run-4` holds the second measurement. Against the range of the first three runs, the rest of the run is within 4.2%, except select row, slower on Plasma (12.2 ms against 9.9–10.2) and on Solid 2 (15.5 against 12.3–13.6), each with a wide interval in this run (±2.1 and ±5.9 ms), and vanillajs's clear, faster (24.9 against 26.9–28.2). The four-run median keeps select at 10.1 ms for Plasma.
 - **Result.** Weighted geometric mean 1.03 against Solid 2's 1.10 (0.94×; it was 1.04 against 1.12 over three runs), Solid 1 1.09, vanillajs 1.01. Plasma is now ahead of Solid 2 on all nine, by 1–3% on create, replace, append and clear. Memory and size are unchanged (Wasm memory 1.125, 1.94, 1.94 MB again); first paint 193 ms against 130 (1.48×).
 - **Screenshot.** `docs/jfb-results.png` is the harness's own results app (`webdriver-ts-results`, built from the run with `createResultJS`) for the fourth run, cropped to its three tables in headless Chrome. The app's header names Chrome 158, its own fixed label; the runs used 159. The README shows it under the key benchmarks, and `bench/jfb/README.md` in its results.
+
+## Islands (2026-12-28)
+
+- **What.** Solid's `<NoHydration>` page with `<Hydration>` islands: the server's markup, with parts that hydrate each on their own, and a client that has only those parts' code.
+  - On the server, `web/islands.blood` writes an island's wrapper and its props payload.
+  - On the client, it reads the payloads, and `Dom.island(n)` (dom.blood) finds an island's root and claims its children.
+  - `plasma-web.js` and the `Dom` and `Html` structs are unchanged: an island's root is found with the existing `FIND` op.
+- **The benchmarks are unaffected.** Every module the docs build (11 Wasm modules), the Hackernews client's script and js-framework-benchmark's `main.js` are byte for byte main's (sha256, built before and after). `Dom.island` and `Dom.set_text_i64` are new functions that nothing else calls, so full LTO leaves them out. Every check passes.
+- **A trap in Solid.** A spread inside `<Hydration id="i0">` throws the keys out of step:
+  - On the server, `<Comp {...props} />` takes a hydration key (`i01`).
+  - On the client, `hydrate(() => <Comp {...props} />, root, { renderId: "i0" })` does not (`i00`).
+  - The client then finds no node to claim. It makes detached copies and binds their handlers, so the island never responds, with no error and no DOM write.
+  - `createComponent(Comp, props)` on both sides keeps the keys in step.
+- **Size.** The first build was 108.4 KB (34.2 KB brotli). Two changes took it to 103.0 KB (32.1 KB):
+  - `Dom.island` writes its selector straight into the frame's text, where it used a `std.text.Builder` before.
+  - The example writes numbers with Plasma's `push_u64` and `push_i64` (`Dom.set_text_i64` is new) instead of string interpolation, which brings in std's formatter.
+  - What it has beyond the hydration page's client: about 10 KB of code for the JSON reader, `Transfusion` and `validate_utf8_slow` (which `from_js` brings), and the picker's `List`, as in every app with a keyed list.
+- **Result** (runner paused, two runs of 20 fresh loads each).
+  - Hydrating the three islands: 0.9 ms against Solid's 1.6 to 1.7 ms (0.53 to 0.56×).
+  - First contentful paint: 32 to 36 ms against 40 to 44 ms (0.80 to 0.82×). Solid's script runs before the first paint; Plasma's Wasm compiles while the page parses, and hydrates after it.
+  - Client, brotli: 2.8 KB of JS and 32.1 KB of Wasm, against Solid's 23.1 KB.

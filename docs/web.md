@@ -12,6 +12,7 @@
 | `Swap` | `<Show>`, `<Switch>`, `<Dynamic>` |
 | `Transfusion`, `Json` | hydration data, with `Html.transfusion_begin` on the server (see [Transfusion](transfusion.md)) |
 | `web/stream.blood`, `Reveal` | streaming with loading boundaries (see [Streaming](streaming.md)) |
+| `web/islands.blood`, `Dom.island` | islands: a page that is the server's markup, with parts that hydrate each on their own (see [Islands](#islands)) |
 | `web/js/plasma-web.js` | the JS half: applies frames, dispatches events, and loads a split module (`splitModule`) |
 | `tools/split.mjs` | splits an app's module in two by what its pages run as they load, opt in (see [Splitting a module](#splitting-a-module)) |
 | `web/host/` | the DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
@@ -34,6 +35,16 @@ To hydrate, the app runs as it would to render, with `dom.hydrate(root)` first. 
 - What the server's render read goes in the page with it, so the client's components start from the same data: see [Transfusion](transfusion.md). A page whose data is slow streams, with the fallback first: see [Streaming](streaming.md).
 
 A region can be written as HTML with the same `Html` writers the server uses. `dom.html_begin()` answers an `Html` writing straight into the frame's text, and `dom.html_end(slot, at, h)` sets it as the element's `innerHTML`. Claiming it afterwards (`dom.hydrate(slot)`, the stamps, `dom.hydrated()`) builds its components over what was just written, as hydration does over the server's markup. `bench/hackernews/plasma/client/client.blood` hydrates its whole component tree from the page's Transfusion payload, and draws each navigated view and each changed region that way.
+
+## Islands
+
+A page can be the server's markup with parts that hydrate each on their own: Solid's `<NoHydration>` page with `<Hydration>` islands in it. The client runs only the islands' components, so its module holds only their code, and the rest of the page is never claimed.
+
+- **On the server,** `h.island_begin(n)` and `h.island_end()` put island `n`'s markup in a `<plasma-island data-island="n" style="display:contents">`. Islands are numbered from 0, in page order. `h.island_props_begin(n, name)` and `h.island_props_end()` write a Transfusion payload, `island:n`, holding `["name", props]`; the app writes the props between them as one JSON value.
+- **On the client,** `transfusion.island(n)` answers island `n`'s component name and a `Json` reader at its props, or none after the last island. `dom.island(n)` finds the island's root and starts claiming its children, as `dom.hydrate(ROOT)` does for a whole page. The component then stamps as it would to hydrate, and `dom.hydrated()` ends it.
+- **One runtime.** All the islands share one runtime and one `Dom`. Events are delegated from the host's root, so it must hold every island: `createHost(document.body)`.
+- **Against Solid.** Solid finds an island by its hydration keys: `<Hydration id>` on the server, `hydrate(fn, root, { renderId })` on the client. Plasma's markup has no keys, so an island is found by its number. Solid itself writes no wrapper and no props; a framework adds them. The example gives both sides the same ones.
+- `bench/web/islands` is the worked example: two counters and a picker in a page with a 200-row static table, checked against Solid's in Chrome.
 
 ## Templates
 

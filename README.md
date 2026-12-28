@@ -48,11 +48,11 @@ Every core workload's checksum matches Solid's, and the server-rendered table is
 | Folder | Contents |
 |---|---|
 | `plasma/` | The reactive core, with the same semantics as `@solidjs/signals`: signals, memos, effects, owners, async memos and transactions, optimistic memos and stores, actions, stores and projections, error and loading boundaries |
-| `web/` | The web host: server rendering, the DOM host, keyed lists, `<Show>`, `<Switch>`, `<Dynamic>`, portals, hydration, [Transfusion](docs/transfusion.md) and [streaming](docs/streaming.md). `web/js/plasma-web.js` is its JS half |
+| `web/` | The web host: server rendering, the DOM host, keyed lists, `<Show>`, `<Switch>`, `<Dynamic>`, portals, hydration, islands, [Transfusion](docs/transfusion.md) and [streaming](docs/streaming.md). `web/js/plasma-web.js` is its JS half |
 | `web/host/` | The DOM import for apps that run in a browser, kept apart so the rest of `web/` builds on any target |
 | `tools/` | `tpl.mjs`, the template compiler, and `json.mjs`, which writes Transfusion readers and writers from an app's types |
 | `bench/` | The core's workloads, and `bench/js`, which runs them on Solid and on Plasma |
-| `bench/web/` | The web host against Solid's: server rendering, the keyed app, hydration, forms and portals, TodoMVC, templates and streaming |
+| `bench/web/` | The web host against Solid's: server rendering, the keyed app, hydration, forms and portals, TodoMVC, templates, streaming and islands |
 | `bench/jfb/` | js-framework-benchmark's own harness, with Plasma's entry beside Solid 1, Solid 2 and vanillajs |
 | `bench/hackernews/` | Solid's hackernews example against the same app on Plasma |
 | `bench/transfusion/` | Transfusion against seroval |
@@ -98,7 +98,7 @@ impl plasma.App<i64, State> for Calc {
 
 ## The web host
 
-Wasm can't touch the DOM, so each update writes a frame of DOM operations into Wasm memory, and `plasma-web.js` applies it in one call. Templates are compiled from HTML with named holes by `tools/tpl.mjs`. Hydration claims the server's nodes by the templates' shapes, so the server's HTML needs no hydration keys. Forms, spreads, `<Dynamic>` and portals are checked against Solid's in Chrome, step by step. An app is one Wasm module; `tools/split.mjs` can split it in two by what its pages run as they load, as an opt-in step after the build.
+Wasm can't touch the DOM, so each update writes a frame of DOM operations into Wasm memory, and `plasma-web.js` applies it in one call. Templates are compiled from HTML with named holes by `tools/tpl.mjs`. Hydration claims the server's nodes by the templates' shapes, so the server's HTML needs no hydration keys. A page can also be islands, as with Solid's `<NoHydration>` and `<Hydration>`: the server's markup, with parts that hydrate each on their own and a client that holds only their code. Forms, spreads, `<Dynamic>` and portals are checked against Solid's in Chrome, step by step. An app is one Wasm module; `tools/split.mjs` can split it in two by what its pages run as they load, as an opt-in step after the build.
 
 **[The web host in detail →](docs/web.md)**
 

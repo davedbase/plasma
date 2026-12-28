@@ -250,6 +250,17 @@ pub fn Dom.set_text_u64(mut d: Dom, slot: u32, n: u64) {
     d.put_u64(n)
 }
 
+/// A text node's text: a number that may be negative.
+pub fn Dom.set_text_i64(mut d: Dom, slot: u32, n: i64) {
+    if d.claiming { return }
+    d.ops.push(OP_TEXT)
+    d.ops.push(slot)
+    let at = d.text.len()
+    plasma.web.push_i64(mut d.text, n)
+    d.ops.push(at.to_u32())
+    d.ops.push((d.text.len() - at).to_u32())
+}
+
 /// An element's class (Solid's `className` with a string: `setAttribute("class")`).
 pub fn Dom.set_class(mut d: Dom, slot: u32, s: str) {
     if d.claiming { return }
@@ -485,6 +496,24 @@ pub fn Dom.find(mut d: Dom, selector: str) -> u32 {
     d.ops.push(slot)
     d.put(selector)
     slot
+}
+
+/// Start hydrating island `n` (web/islands.blood): its root, the server's
+/// `<plasma-island data-island="n">`, gets a slot, and the stamps that
+/// follow claim its children until `hydrated`. Answers the root's slot.
+pub fn Dom.island(mut d: Dom, n: u32) -> u32 {
+    // `find`, with the selector written straight into the frame's text.
+    let root = d.alloc(1)
+    d.ops.push(OP_FIND)
+    d.ops.push(root)
+    let at = d.text.len()
+    d.text.push_str("plasma-island[data-island=\"")
+    plasma.web.push_u64(mut d.text, n.to_u64())
+    d.text.push_str("\"]")
+    d.ops.push(at.to_u32())
+    d.ops.push((d.text.len() - at).to_u32())
+    d.hydrate(root)
+    root
 }
 
 // ----- portals -----------------------------------------------------------------------

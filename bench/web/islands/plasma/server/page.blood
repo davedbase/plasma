@@ -1,0 +1,72 @@
+namespace bench.islands.server
+
+// The islands page on Plasma's server: ../../page.jsx's page, the server's
+// markup with three islands in it (web/islands.blood): two counters and a
+// picker, each with its component's name and props in a payload after it.
+// Only the islands' templates are the app's (../app); the rest of the page
+// is written here, so the client's module has none of it.
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "isl_emit"
+}
+
+/// The static table's rows.
+priv const ROWS: u64 = 200
+priv const A: [str; 10] = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint"]
+priv const C: [str; 10] = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black"]
+priv const N: [str; 10] = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger"]
+
+/// Island `n`: a counter, its props `{"label", "start"}`.
+priv fn counter(mut h: plasma.web.Html, n: u32, label: str, start: i64) {
+    h.island_begin(n)
+    bench.islands.Counter.write(mut h, label, start)
+    h.island_end()
+    h.island_props_begin(n, "counter")
+    h.raw("{\"label\":")
+    h.json_str(label)
+    h.raw(",\"start\":")
+    h.int(start)
+    h.raw("}")
+    h.island_props_end()
+}
+
+/// Island `n`: a picker, its props `{"items", "chosen"}`.
+priv fn picker(mut h: plasma.web.Html, n: u32, items: [str], chosen: u64) {
+    h.island_begin(n)
+    bench.islands.Picker.write(mut h)
+    for i in 0..items.len() {
+        bench.islands.PickerItem.write(mut h, if i == chosen { .Some("selected") } else { .None }, items[i])
+    }
+    bench.islands.Picker.write_after_items(mut h, items[chosen])
+    h.island_end()
+    h.island_props_begin(n, "picker")
+    h.raw("{\"items\":[")
+    for i in 0..items.len() {
+        if i > 0 { h.raw(",") }
+        h.json_str(items[i])
+    }
+    h.raw("],\"chosen\":")
+    h.int(chosen.to_i64())
+    h.raw("}")
+    h.island_props_end()
+}
+
+/// Write the page; it goes out through `isl_emit`.
+@export("isl_render")
+pub fn isl_render() {
+    let h = plasma.web.Html.new(16384)
+    h.raw("<main class=\"article\"><h1>Islands &amp; static markup</h1><p class=\"lede\">The server writes this page. Only the counters and the picker hydrate; the rest is never claimed.</p>")
+    counter(mut h, 0, "Apples", 3)
+    h.raw("<table class=\"stock\"><thead><tr><th>Item</th><th>Count</th></tr></thead><tbody>")
+    for i in 0..ROWS {
+        StockRow.write(mut h, "${A[i % 10]} ${C[(i * 7) % 10]} ${N[(i * 3) % 10]}", ((i * 37) % 100).to_i64())
+    }
+    h.raw("</tbody></table>")
+    counter(mut h, 1, "Pears", 7)
+    h.raw("<p>Between the islands, more of the server's text.</p>")
+    picker(mut h, 2, ["red", "green", "blue"], 1)
+    h.raw("<footer><p>Written on the server.</p></footer></main>")
+    provide { bench.islands.server.Out } { bench.islands.server.Out.emit(h.bytes()) }
+}
+
+pub fn root() {}

@@ -129,3 +129,14 @@ Several loading boundaries in one page, nested ones, and `<Reveal>` groups, stre
 blood build bench.stream.root --emit cdylib --target wasm32-unknown-unknown --lto full -o bench/out/stream.wasm
 node bench/web/stream/check.mjs           # --show prints every state, --bytes each page's sizes
 ```
+
+## Islands (`islands/`)
+
+A page that is the server's markup with three islands in it: two counters and a picker, with a 200-row static table between them. On Solid 2 it is a `<NoHydration>` page with `<Hydration>` islands, each hydrated by `hydrate` with its `renderId`. On Plasma it uses `web/islands.blood`. Each island's component and props come from a payload after it, and each client holds only the islands' components: `islands.jsx` on Solid, `plasma/app/islands.tpl` and `plasma/client/client.blood` on Plasma. `page.jsx` and `plasma/server/page.blood` write the page.
+
+`check.mjs` checks three things: both servers write the same page, hydrating writes nothing to the DOM, and 11 clicks give the same DOM on both. It compares the DOM in a canonical form, without comments, hydration keys or payload scripts. It then times the hydration over fresh page loads and prints both clients' sizes.
+
+```sh
+node bench/web/islands/plasma/build.mjs   # bench/out/islands_server.wasm and islands_client.wasm
+node bench/web/islands/check.mjs          # --runs N --rounds N
+```
