@@ -1,0 +1,560 @@
+namespace site.server
+
+// Plasma's website, written by Plasma's server: this module, compiled to
+// Wasm, writes the whole page (../../app.js runs it, in Node or in a
+// Cloudflare Worker). Three parts of it are islands (web/islands.blood),
+// the only parts the browser hydrates: the reactive graph, the keyed cells
+// and the counter. The client (../client) holds their code and nothing
+// else; the rest of the page is this module's, and never runs in the
+// browser.
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "site_emit"
+}
+
+priv const REPO: str = "https://github.com/davedbase/plasma"
+
+/// The graph's signals, as the server starts them.
+priv const A0: i64 = 2
+priv const B0: i64 = 3
+/// The keyed cells the server writes: keys 1 to this.
+priv const CELLS: u64 = 6
+/// The counter's start.
+priv const COUNT0: i64 = 7
+
+/// `bytes` in KB (1,024 bytes), to a tenth.
+priv fn kb(mut h: plasma.web.Html, bytes: u64) {
+    let tenths = (bytes * 10 + 512) / 1024
+    plasma.web.push_u64(mut h.out, tenths / 10)
+    h.raw(".")
+    plasma.web.push_u64(mut h.out, tenths % 10)
+    h.raw(" KB")
+}
+
+/// Text on a stamp of red ink, as Blood's site marks a phrase.
+priv fn stamp(mut h: plasma.web.Html, s: str) {
+    h.raw("<span class=\"stamp\">")
+    h.text(s)
+    h.raw("</span>")
+}
+
+/// A link out, with Blood's arrow.
+priv fn out_link(mut h: plasma.web.Html, href: str, text: str) {
+    h.raw("<a class=\"out\" href=\"")
+    h.attr_value(href)
+    h.raw("\">")
+    h.text(text)
+    h.raw(" <span aria-hidden=\"true\">↗</span></a>")
+}
+
+/// Tabs, without a script: a radio for each, and a panel for each after
+/// them (`panel_begin`/`panel_end`), shown while its radio is checked.
+priv fn tabs_begin(mut h: plasma.web.Html, name: str, labels: [str]) {
+    h.raw("<div class=\"tabs\">")
+    for i in 0..labels.len() {
+        h.raw("<input class=\"tab-input\" type=\"radio\" name=\"tab-")
+        h.raw(name)
+        h.raw("\" id=\"tab-")
+        h.raw(name)
+        h.raw("-")
+        plasma.web.push_u64(mut h.out, i)
+        h.raw(if i == 0 { "\" checked><label class=\"tab\" for=\"tab-" } else { "\"><label class=\"tab\" for=\"tab-" })
+        h.raw(name)
+        h.raw("-")
+        plasma.web.push_u64(mut h.out, i)
+        h.raw("\">")
+        h.text(labels[i])
+        h.raw("</label>")
+    }
+}
+
+priv fn panel_begin(mut h: plasma.web.Html) { h.raw("<div class=\"panel\">") }
+priv fn panel_end(mut h: plasma.web.Html) { h.raw("</div>") }
+priv fn tabs_end(mut h: plasma.web.Html) { h.raw("</div>") }
+
+/// A section: its rail (title, then what `rail` writes), then its body.
+priv fn section_begin(mut h: plasma.web.Html, id: str, title: str) {
+    h.raw("<section class=\"sec\" id=\"")
+    h.raw(id)
+    h.raw("\" aria-labelledby=\"")
+    h.raw(id)
+    h.raw("-h\"><div class=\"rail\"><h2 id=\"")
+    h.raw(id)
+    h.raw("-h\">")
+    h.text(title)
+    h.raw("</h2>")
+}
+
+priv fn body_begin(mut h: plasma.web.Html) { h.raw("</div><div class=\"body\">") }
+priv fn section_end(mut h: plasma.web.Html) { h.raw("</div></section>") }
+
+/// Blood's instruction line: what a demo is, then `▸ what to do`.
+priv fn instruction(mut h: plasma.web.Html, what: str, todo: str) {
+    h.raw("<p class=\"instruction\">")
+    h.text(what)
+    h.raw(" <span class=\"todo\"><span class=\"tri\" aria-hidden=\"true\">▸</span> ")
+    h.text(todo)
+    h.raw("</span></p>")
+}
+
+// ----- the islands ------------------------------------------------------------------
+
+/// Island `n`: the reactive graph, as the client's first run leaves it.
+priv fn graph_island(mut h: plasma.web.Html, n: u32) {
+    let sum = A0 + B0
+    let parity = if sum % 2 == 0 { "even" } else { "odd" }
+    h.island_begin(n)
+    site.Graph.write(mut h, "node effect", sum, 1, "node effect", parity, 1, "node memo", parity, 1, "node memo", sum, 1, "node signal", A0, 0, "node signal", B0, 0)
+    h.island_end()
+    h.island_props_begin(n, "graph")
+    h.raw("{\"a\":")
+    h.int(A0)
+    h.raw(",\"b\":")
+    h.int(B0)
+    h.raw("}")
+    h.island_props_end()
+}
+
+/// Island `n`: the keyed cells, keys 1 to `CELLS`.
+priv fn cells_island(mut h: plasma.web.Html, n: u32) {
+    h.island_begin(n)
+    site.Cells.write(mut h)
+    for k in 1..(CELLS + 1) {
+        site.Cell.write(mut h, site.cell_style(k), k.to_i64())
+    }
+    site.Cells.write_after_items(mut h)
+    h.island_end()
+    h.island_props_begin(n, "cells")
+    h.raw("{\"n\":")
+    plasma.web.push_u64(mut h.out, CELLS)
+    h.raw("}")
+    h.island_props_end()
+}
+
+/// Island `n`: the counter.
+priv fn counter_island(mut h: plasma.web.Html, n: u32) {
+    h.island_begin(n)
+    site.Counter.write(mut h, COUNT0)
+    h.island_end()
+    h.island_props_begin(n, "counter")
+    h.raw("{\"start\":")
+    h.int(COUNT0)
+    h.raw("}")
+    h.island_props_end()
+}
+
+// ----- the page ---------------------------------------------------------------------
+
+priv fn head(mut h: plasma.web.Html) {
+    h.raw(r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Plasma: Solid's signals, compiled to WebAssembly</title><meta name="description" content="Plasma is Solid 2.0's reactive runtime written in Blood and compiled to WebAssembly: server-rendered in Wasm, hydrated without keys, with islands. This page is written by it."><meta name="color-scheme" content="dark"><meta name="theme-color" content="#0a0a0a"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 52'%3E%3Cpath d='M20 1C26 14 38 24 38 34A18 18 0 0 1 2 34C2 24 14 14 20 1Z' fill='%23dc1f3a'/%3E%3C/svg%3E"><link rel="preload" href="/assets/fonts/ibm-plex-mono-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin><link rel="preload" href="/assets/fonts/anton-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/assets/site.css"><script>window.__plasmaModule=WebAssembly.compileStreaming(fetch("/assets/client.wasm"));</script></head><body>"##)
+}
+
+priv fn top(mut h: plasma.web.Html) {
+    h.raw("<header class=\"top\"><a class=\"mini\" href=\"#top\" aria-label=\"plasma, top of the page\">")
+    site.server.drop_icon(mut h, "mini-drop")
+    h.raw("<span>plasma</span></a><nav aria-label=\"sections\"><a href=\"#fast\">benchmarks</a><a href=\"#core\">core</a><a href=\"#islands\">islands</a><span class=\"sep\" aria-hidden=\"true\"></span>")
+    out_link(mut h, REPO, "source")
+    h.raw("</nav></header>")
+}
+
+priv fn hero(mut h: plasma.web.Html) {
+    h.raw("<section class=\"hero\" id=\"top\"><div class=\"hero-text\"><h1 class=\"wordmark\">")
+    site.server.drop_icon(mut h, "drop")
+    h.raw("<span>PLASMA</span></h1><p class=\"tagline\">a ")
+    stamp(mut h, "reactive ui runtime")
+    h.raw(" that runs as webassembly.<br>")
+    stamp(mut h, "solid 2.0's signals")
+    h.raw(" and stores, rebuilt in ")
+    stamp(mut h, "blood")
+    h.raw(".<br>rendered by the ")
+    stamp(mut h, "server in wasm")
+    h.raw(", hydrated ")
+    stamp(mut h, "without keys")
+    h.raw(".<br>in ")
+    stamp(mut h, "islands")
+    h.raw(" when a page is mostly still.</p>")
+    h.raw("<p class=\"warn\"><span class=\"red\">early pre-alpha.</span> an experiment, on blood v0.0.24. not for production.</p>")
+    tabs_begin(mut h, "start", ["this page", "deploy it", "check it"])
+    panel_begin(mut h)
+    h.raw("<div class=\"cmd\"><code>git clone <span class=\"red\">https://github.com/davedbase/plasma</span><br>cd plasma/site &amp;&amp; npm install &amp;&amp; npm start</code></div><p class=\"note\">needs blood v0.0.24 and node 22 or later. the page is at localhost:8787.</p>")
+    panel_end(mut h)
+    panel_begin(mut h)
+    h.raw("<div class=\"cmd\"><code>cd plasma/site &amp;&amp; npx wrangler login &amp;&amp; npm run deploy</code></div><p class=\"note\">the same module serves this page from a cloudflare worker.</p>")
+    panel_end(mut h)
+    panel_begin(mut h)
+    h.raw("<div class=\"cmd\"><code>cd plasma/site &amp;&amp; npm run check</code></div><p class=\"note\">loads the page in chrome: hydration writes nothing, and every island answers.</p>")
+    panel_end(mut h)
+    tabs_end(mut h)
+    h.raw("<p class=\"links\">")
+    out_link(mut h, REPO, "source")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/benchmarks.md", "benchmarks")
+    out_link(mut h, "https://github.com/anomalyco/blood", "blood")
+    h.raw("</p></div><figure class=\"hero-art\">")
+    site.server.orb(mut h)
+    h.raw("<figcaption>a write to a signal runs out along its edges: memos, then effects, then one frame to the dom.</figcaption></figure></section>")
+}
+
+priv fn fast(mut h: plasma.web.Html) {
+    section_begin(mut h, "fast", "really fast")
+    h.raw("<p>")
+    stamp(mut h, "0.136×")
+    h.raw(" the time solid 2.0.4's reactive core takes, over 30 workloads, with every checksum the same.</p><p class=\"dim\">plasma and solid in the same node or chrome, on one machine. medians.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/benchmarks.md", "all results")
+    body_begin(mut h)
+    tabs_begin(mut h, "fast", ["against solid", "the core", "js-framework-benchmark"])
+    panel_begin(mut h)
+    instruction(mut h, "each measure, plasma's over solid's.", "hover or focus a row for its figures.")
+    site.server.ratio_chart(mut h)
+    panel_end(mut h)
+    panel_begin(mut h)
+    instruction(mut h, "the same programs on both runtimes.", "hover or focus a kind of workload.")
+    site.server.core_chart(mut h)
+    panel_end(mut h)
+    panel_begin(mut h)
+    instruction(mut h, "the standard browser benchmark, with its own harness.", "lower is faster.")
+    site.server.jfb_chart(mut h)
+    panel_end(mut h)
+    tabs_end(mut h)
+    section_end(mut h)
+}
+
+priv fn core(mut h: plasma.web.Html) {
+    section_begin(mut h, "core", "the reactive core")
+    h.raw("<p>a signal changes, and only what read it runs again. a memo that comes out the same stops the update there.</p><p>solid 2.0's rules, from <code>@solidjs/signals</code>: memos, effects, owners, async, transactions, optimistic writes, stores. checked against solid on 2,000 random programs, effect by effect.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/tree/main/plasma", "plasma/")
+    body_begin(mut h)
+    instruction(mut h, "island 0: this graph, live in wasm.", "press a button and watch what runs.")
+    graph_island(mut h, 0)
+    h.raw("<ul class=\"keys\"><li><b>a + 1</b> sum and its parity change: everything runs.</li><li><b>b + 2</b> sum changes, its parity does not: parity's effect stays still.</li><li><b>a + 1, b − 1</b> one batch. sum runs once, comes out the same, and stops there.</li></ul>")
+    tabs_begin(mut h, "core", ["blood", "solid"])
+    panel_begin(mut h)
+    site.server.code(mut h, "this island in blood", r##"// island 0, in this page's client (site/plasma/client)
+let a = rt.signal(.Num(2))
+let b = rt.signal(.Num(3))
+let sum = rt.«memo»(Kind.Sum)          // a + b
+let parity = rt.«memo»(Kind.Parity)    // sum's parity
+rt.render_effect(Kind.EffSum)        // writes sum's text
+rt.render_effect(Kind.EffPar)        // writes parity's
+
+// the third button: two writes, one flush
+app.rt.set(g.a, .Num(a + 1))
+app.rt.set(g.b, .Num(b - 1))
+app.rt.«flush»()"##)
+    panel_end(mut h)
+    panel_begin(mut h)
+    site.server.code(mut h, "the same graph in solid", r##"// the same graph in solid 2.0
+const [a, setA] = createSignal(2);
+const [b, setB] = createSignal(3);
+const sum = «createMemo»(() => a() + b());
+const parity = «createMemo»(() => (sum() % 2 === 0 ? "even" : "odd"));
+createRenderEffect(sum, (v) => (sumText.data = v));
+createRenderEffect(parity, (v) => (parityText.data = v));
+
+setA((a) => a + 1);
+setB((b) => b - 1);
+«flush»();"##)
+    panel_end(mut h)
+    tabs_end(mut h)
+    section_end(mut h)
+}
+
+priv fn frame(mut h: plasma.web.Html) {
+    section_begin(mut h, "frame", "one call per update")
+    h.raw("<p>wasm can't touch the dom. so an update writes its changes into wasm memory as words, and <code>plasma-web.js</code> applies the frame in one call.</p><p>no virtual dom, as in solid: each word names the node it changes. no diff, no tree to compare.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/web.md", "the web host")
+    body_begin(mut h)
+    h.raw("<div class=\"scroll\">")
+    site.server.tape(mut h)
+    h.raw("</div>")
+    instruction(mut h, "island 1: a keyed list, as solid's <For>.", "move the cells and read the frame each move sends.")
+    cells_island(mut h, 1)
+    h.raw(r##"<div class="inspector" aria-live="polite"><div class="insp-head"><span class="insp-title">last frame</span><span class="insp-stat" data-stat>waiting for the first: the page's hydration</span></div><div class="insp-ops" data-ops></div><div class="insp-words" data-words aria-hidden="true"></div><p class="insp-note">plain javascript, watching <code>web_apply</code>: not part of plasma. a move reorders the cells it keeps and makes only the new one.</p></div>"##)
+    section_end(mut h)
+}
+
+priv fn hydration(mut h: plasma.web.Html) {
+    section_begin(mut h, "hydration", "hydration without keys")
+    h.raw("<p>the client claims the server's nodes in the order its templates have them. the markup needs no hydration keys, and the client finds no ids.</p><p>")
+    stamp(mut h, "0.17×")
+    h.raw(" solid's time to hydrate a 1,000-row table: 2.0 ms against 11.7.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/web.md", "how claiming works")
+    body_begin(mut h)
+    instruction(mut h, "the same table, as each server writes it.", "watch the scan claim plasma's rows.")
+    h.raw("<div class=\"markups\"><figure class=\"markup\"><figcaption>solid 2.0.4 <span class=\"dim\">1,001 keys, 6,078 bytes of them</span></figcaption><pre class=\"code\"><code>")
+    let solid: [str; 9] = [
+        "<div «_hk=0» class=\"container\">",
+        "  <h1>SSR probe & table</h1>",
+        "  <table class=\"table\"><tbody>",
+        "    <tr «_hk=100»>",
+        "      <td class=\"col-md-1\">1</td>",
+        "      <td class=\"col-md-4\"><a>pretty red table</a></td>",
+        "    <tr «_hk=110»>",
+        "      <td class=\"col-md-1\">2</td>",
+        "      <td class=\"col-md-4\"><a>large brown bbq</a></td>",
+    ]
+    for i in 0..solid.len() {
+        h.raw("<span class=\"ln\">")
+        site.server.highlight(mut h, solid[i])
+        h.raw("\n</span>")
+    }
+    h.raw("</code></pre></figure><figure class=\"markup scan\"><figcaption>plasma <span class=\"dim\">no keys: claimed in order</span></figcaption><pre class=\"code\"><code>")
+    let plasma_lines: [str; 9] = [
+        "<div class=\"container\">",
+        "  <h1>SSR probe & table</h1>",
+        "  <table class=\"table\"><tbody>",
+        "    <tr>",
+        "      <td class=\"col-md-1\">1</td>",
+        "      <td class=\"col-md-4\"><a>pretty red table</a></td>",
+        "    <tr>",
+        "      <td class=\"col-md-1\">2</td>",
+        "      <td class=\"col-md-4\"><a>large brown bbq</a></td>",
+    ]
+    let claims: [str; 9] = ["page", "", "", "row 1", "", "", "row 2", "", ""]
+    for i in 0..plasma_lines.len() {
+        h.raw("<span class=\"ln\" style=\"--i:")
+        plasma.web.push_u64(mut h.out, i)
+        h.raw("\">")
+        site.server.highlight(mut h, plasma_lines[i])
+        if claims[i] != "" {
+            h.raw("<span class=\"claim\">← claimed: ")
+            h.text(claims[i])
+            h.raw("</span>")
+        }
+        h.raw("\n</span>")
+    }
+    h.raw("</code></pre></figure></div>")
+    section_end(mut h)
+}
+
+priv fn islands(mut h: plasma.web.Html, client_js: u64, client_wasm: u64) {
+    section_begin(mut h, "islands", "islands")
+    h.raw("<p>a page that is mostly still can hydrate in parts: the server's markup, with islands that each hydrate on their own, as solid's <code>&lt;NoHydration&gt;</code> and <code>&lt;Hydration&gt;</code>.</p><p>this page is one. ")
+    stamp(mut h, "three islands")
+    h.raw(" hydrate; the rest is the server's html, and the client holds none of its code.</p><p class=\"dim\">this page's client: ")
+    kb(mut h, client_js)
+    h.raw(" of js and ")
+    kb(mut h, client_wasm)
+    h.raw(" of wasm, brotli.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/web.md", "islands in the web host")
+    body_begin(mut h)
+    h.raw("<div class=\"scroll\">")
+    site.server.archipelago(mut h)
+    h.raw("</div>")
+    h.raw("<div class=\"xray-row\"><input type=\"checkbox\" id=\"xray\" class=\"xray-input\"><label for=\"xray\" class=\"xray\"><span class=\"box\" aria-hidden=\"true\"></span>x-ray</label><span class=\"instruction inline\"><span class=\"todo\"><span class=\"tri\" aria-hidden=\"true\">▸</span> switch it on to outline the islands on this page.</span></span></div>")
+    instruction(mut h, "island 2: the smallest there is.", "count.")
+    counter_island(mut h, 2)
+    tabs_begin(mut h, "islands", ["server", "client", "the html"])
+    panel_begin(mut h)
+    site.server.code(mut h, "the server writes island 2", r##"// site/plasma/server: island 2, and its props after it
+h.«island_begin»(2)
+site.Counter.write(mut h, 7)
+h.island_end()
+h.«island_props_begin»(2, "counter")
+h.raw("{\"start\":7}")
+h.island_props_end()"##)
+    panel_end(mut h)
+    panel_begin(mut h)
+    site.server.code(mut h, "the client hydrates each island", r##"// site/plasma/client: each island claims its own markup
+let tf = plasma.web.Transfusion.read(payloads)
+let next = tf.«island»(n)
+while next is .Some(island) {
+    let props = island.props
+    if island.name == "counter" { hydrate_counter(mut rt, n, mut props) }
+    n += 1
+    next = tf.«island»(n)
+}"##)
+    panel_end(mut h)
+    panel_begin(mut h)
+    site.server.code(mut h, "what the server sent for island 2", r##"<«plasma-island» data-island="2" style="display:contents">
+  <div class="counter">…</div>
+</plasma-island>
+<script type="application/json" «data-transfusion="island:2"»>
+  ["counter",{"start":7}]
+</script>"##)
+    panel_end(mut h)
+    tabs_end(mut h)
+    section_end(mut h)
+}
+
+priv fn transfusion(mut h: plasma.web.Html) {
+    section_begin(mut h, "transfusion", "transfusion")
+    h.raw("<p>what the server's render read goes into the page for the client. seroval sends a script that rebuilds js objects. transfusion sends inert json, and the client's wasm reads it straight into the app's types.</p><p>")
+    stamp(mut h, "0.13×")
+    h.raw(" seroval's time to serialize a story with 1,406 comments.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/transfusion.md", "how it works")
+    body_begin(mut h)
+    h.raw("<div class=\"split\">")
+    site.server.iv_bag(mut h)
+    h.raw("<figure class=\"chart\"><figcaption>serializing solid's hackernews data, in node: transfusion's time as a share of seroval 1.8.1's. <span class=\"dim\">each row is scaled to its own seroval time.</span></figcaption><div class=\"legend\"><span class=\"key ghost\"></span>seroval <span class=\"key red\"></span>transfusion</div><div class=\"plot shares\"><ol class=\"rows\">")
+    let names: [str; 3] = ["feed, 30 stories", "story, 1,406 comments", "user"]
+    let ser: [str; 3] = ["61.5 µs", "4,926 µs", "2.1 µs"]
+    let tf: [str; 3] = ["12.7 µs", "624 µs", "0.5 µs"]
+    let share: [u64; 3] = [21, 13, 22]
+    for i in 0..3u64 {
+        h.raw("<li class=\"row\" tabindex=\"0\"><span class=\"name\">")
+        h.text(names[i])
+        h.raw("</span><span class=\"track\"><span class=\"bar ghost\" style=\"left:0;width:100%\"></span><span class=\"bar share\" style=\"left:0;width:")
+        plasma.web.push_u64(mut h.out, share[i])
+        h.raw("%\"></span></span><span class=\"value\">0.")
+        plasma.web.push_u64(mut h.out, share[i])
+        h.raw("×</span><span class=\"tip\" role=\"tooltip\"><b>")
+        h.text(tf[i])
+        h.raw("</b> against seroval's ")
+        h.text(ser[i])
+        h.raw("</span></li>")
+    }
+    h.raw("</ol></div><details class=\"table-view\"><summary>table</summary><table><thead><tr><th>page</th><th>seroval</th><th>transfusion</th><th>transfusion / seroval</th></tr></thead><tbody>")
+    for i in 0..3u64 {
+        h.raw("<tr><td>")
+        h.text(names[i])
+        h.raw("</td><td>")
+        h.text(ser[i])
+        h.raw("</td><td>")
+        h.text(tf[i])
+        h.raw("</td><td>0.")
+        plasma.web.push_u64(mut h.out, share[i])
+        h.raw("×</td></tr>")
+    }
+    h.raw("</tbody></table></details></figure></div>")
+    section_end(mut h)
+}
+
+priv fn streaming(mut h: plasma.web.Html) {
+    section_begin(mut h, "streaming", "streaming")
+    h.raw("<p>a page whose data is slow streams: the fallback goes first, and the content follows in the same response, as solid's <code>renderToStream</code>. out of order, as solid does, or in place, so the browser paints it as it parses.</p><p>")
+    stamp(mut h, "2.3×")
+    h.raw(" sooner, the story's view painted, in place.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/streaming.md", "streaming in detail")
+    body_begin(mut h)
+    instruction(mut h, "the hackernews story, 1,406 comments, its data 100 ms away. warm loads, medians of 20.", "each beat is a paint or the hydration.")
+    h.raw("<figure class=\"chart wide\"><div class=\"scroll\">")
+    site.server.heartbeat(mut h)
+    h.raw("</div>")
+    h.raw(r##"<details class="table-view"><summary>table</summary><table><thead><tr><th>story page</th><th>solid</th><th>plasma, in place</th></tr></thead><tbody><tr><td>first contentful paint (the fallback)</td><td>32 ms</td><td>36 ms</td></tr><tr><td>largest contentful paint (the view)</td><td>328 ms</td><td>144 ms</td></tr><tr><td>hydrated</td><td>374 ms</td><td>236 ms</td></tr><tr><td>sent, brotli</td><td>291.8 KB</td><td>205.7 KB</td></tr></tbody></table></details></figure>"##)
+    section_end(mut h)
+}
+
+priv fn panel(mut h: plasma.web.Html) {
+    section_begin(mut h, "panel", "the panel")
+    h.raw("<p>what is in plasma, beside what is in solid 2.0.4: the same api, measured the same way.</p><p class=\"dim\">as a blood panel, since it is one.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma#whats-here", "what's here")
+    body_begin(mut h)
+    h.raw(r##"<div class="lab"><div class="lab-head"><span class="lab-title">PLASMA PANEL</span><span class="lab-meta">specimen: this page · reference: solid 2.0.4 · method: the same programs, both runtimes</span></div><table><thead><tr><th>test</th><th>plasma</th><th>reference</th><th class="flag"><span class="sr">flag</span></th></tr></thead><tbody><tr><td>signals, memos, effects, owners</td><td>present</td><td>present</td><td></td></tr><tr><td>async memos and transactions</td><td>present</td><td>present</td><td></td></tr><tr><td>optimistic memos and stores</td><td>present</td><td>present</td><td></td></tr><tr><td>stores and projections</td><td>present</td><td>present</td><td></td></tr><tr><td>error and loading boundaries</td><td>present</td><td>present</td><td></td></tr><tr><td>keyed lists, show, switch, dynamic, portals</td><td>present</td><td>present</td><td></td></tr><tr><td>islands</td><td>present</td><td>present</td><td></td></tr><tr><td>streaming</td><td>in place, out of order</td><td>out of order</td><td class="flag">+</td></tr><tr><td>server rendering</td><td>in wasm</td><td>in js</td><td class="flag">*</td></tr><tr><td>hydration keys, 1,000-row table</td><td>not detected</td><td>1,001</td><td class="flag">*</td></tr><tr><td>serializer</td><td>transfusion: inert json</td><td>seroval: a script</td><td class="flag">*</td></tr><tr><td>virtual dom</td><td>not detected</td><td>not detected</td><td></td></tr><tr><td>garbage collector</td><td>not detected</td><td>v8's</td><td class="flag">*</td></tr><tr><td>written in</td><td>blood, as wasm</td><td>javascript</td><td class="flag">*</td></tr></tbody></table><p class="lab-foot"><span>* differs from reference</span><span>+ more than reference</span><span>checked: 30 core workloads by checksum · 2,000 random async programs · 198 streaming orders</span></p></div>"##)
+    section_end(mut h)
+}
+
+priv fn deploy(mut h: plasma.web.Html) {
+    section_begin(mut h, "deploy", "to the edge")
+    h.raw("<p>the server is one wasm module. it runs in node, in a cloudflare worker, or anywhere webassembly does, and writes the same bytes in each.</p><p>this page is served that way: <code>site/worker.js</code>.</p>")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/cloudflare.md", "deploying to cloudflare")
+    body_begin(mut h)
+    tabs_begin(mut h, "deploy", ["worker", "commands"])
+    panel_begin(mut h)
+    site.server.code(mut h, "site/worker.js", r##"// site/worker.js: the page, from a cloudflare worker
+import module from "./dist/site_server.wasm";
+import facts from "./dist/facts.json";
+import { createSite } from "./app.js";
+
+const site = «createSite»(module, facts);
+export default { fetch: (request) => site.fetch(request) };"##)
+    panel_end(mut h)
+    panel_begin(mut h)
+    site.server.code(mut h, "deploying this page", r##"cd plasma/site
+npm install
+npx wrangler login     // once: your cloudflare account
+npm run «deploy»         // builds, then wrangler deploy"##)
+    panel_end(mut h)
+    tabs_end(mut h)
+    section_end(mut h)
+}
+
+priv fn footer(mut h: plasma.web.Html, server_wasm: u64, total: u64) {
+    h.raw("<footer class=\"foot\"><div class=\"foot-mark\" aria-hidden=\"true\">PLASMA</div><p>this page: ")
+    kb(mut h, total)
+    h.raw(" of html, written by a ")
+    kb(mut h, server_wasm)
+    h.raw(" webassembly module. three islands hydrate; the rest is the server's.</p><p class=\"dim\">plasma is an independent experiment, not part of solid. written in blood.</p><p class=\"links\">")
+    out_link(mut h, REPO, "source")
+    out_link(mut h, "https://github.com/davedbase/plasma/blob/main/docs/benchmarks.md", "benchmarks")
+    out_link(mut h, "https://github.com/anomalyco/blood", "blood")
+    out_link(mut h, "https://github.com/solidjs/solid", "solid")
+    h.raw("</p></footer>")
+}
+
+priv fn write_page(mut h: plasma.web.Html, client_js: u64, client_wasm: u64, server_wasm: u64, total: u64) {
+    head(mut h)
+    site.server.defs(mut h)
+    top(mut h)
+    h.raw("<main class=\"page\">")
+    hero(mut h)
+    fast(mut h)
+    core(mut h)
+    frame(mut h)
+    hydration(mut h)
+    islands(mut h, client_js, client_wasm)
+    transfusion(mut h)
+    streaming(mut h)
+    panel(mut h)
+    deploy(mut h)
+    h.raw("</main>")
+    footer(mut h, server_wasm, total)
+    h.raw("<script type=\"module\" src=\"/assets/client.js\"></script></body></html>")
+}
+
+/// Write the page; it goes out through `site_emit`. `client_js` and
+/// `client_wasm` are the client's sizes, brotli; `server_wasm` is this
+/// module's; `total` is the page's own size, which the footer states (the
+/// server writes the page once to measure it, at its start: ../../app.js).
+@export("site_render")
+pub fn site_render(client_js: u64, client_wasm: u64, server_wasm: u64, total: u64) {
+    let h = plasma.web.Html.new(if total > 0 { total + 64 } else { 81920 })
+    write_page(mut h, client_js, client_wasm, server_wasm, total)
+    provide { site.server.Out } { site.server.Out.emit(h.bytes()) }
+}
+
+pub fn root() {}
+
+// ----- tests -------------------------------------------------------------------------
+
+/// How many times `sub` is in `s`.
+priv fn count(s: str, sub: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while std.text.find_sub_in(s, at, std.text.len(s), sub) is .Some(i) {
+        n += 1
+        at = i + 1
+    }
+    n
+}
+
+test "the page has three islands, each with its payload, in order" {
+    let h = plasma.web.Html.new(0)
+    write_page(mut h, 3584, 35020, 124000, 68000)
+    let s = h.finish()
+    assert count(s, "<plasma-island ") == 3
+    assert count(s, "data-transfusion=\"island:") == 3
+    let a = std.text.find_sub_in(s, 0, std.text.len(s), "island:0\">[\"graph\",{\"a\":2,\"b\":3}]") ?? 0
+    let b = std.text.find_sub_in(s, 0, std.text.len(s), "island:1\">[\"cells\",{\"n\":6}]") ?? 0
+    let c = std.text.find_sub_in(s, 0, std.text.len(s), "island:2\">[\"counter\",{\"start\":7}]") ?? 0
+    assert a > 0 && b > a && c > b
+}
+
+test "the page states the sizes it is given, in KB to a tenth" {
+    let h = plasma.web.Html.new(0)
+    write_page(mut h, 3584, 35020, 124000, 68000)
+    let s = h.finish()
+    assert count(s, "this page's client: 3.5 KB of js and 34.2 KB of wasm, brotli.") == 1
+    assert count(s, "this page: 66.4 KB of html, written by a 121.1 KB webassembly module.") == 1
+}
+
+test "the server writes the graph as the client's first run leaves it" {
+    let h = plasma.web.Html.new(0)
+    graph_island(mut h, 0)
+    let s = h.finish()
+    // a + b = 5, odd; every computation has run once and no signal is written.
+    assert count(s, "runs <!---->1</text>") == 4
+    assert count(s, "writes <!---->0</text>") == 2
+    assert count(s, "sum = <!---->5</text>") == 1
+    assert count(s, ">odd</text>") == 2
+    assert count(s, "class=\"node memo\"") == 2
+}

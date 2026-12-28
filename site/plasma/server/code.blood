@@ -1,0 +1,126 @@
+namespace site.server
+
+// Code samples, highlighted on the server as the page is written: Blood,
+// and the JavaScript and templates the page shows, by one small lexer.
+// Text between « and » is stamped (`<mark>`), as Blood's site stamps what a
+// sample is about.
+
+priv const KEYWORDS: [str; 44] = [
+    "fn", "pub", "priv", "let", "if", "else", "match", "impl", "for", "while", "in", "is", "return", "mut", "move",
+    "needs", "fails", "provide", "test", "assert", "struct", "enum", "namespace", "const", "true", "false", "self",
+    "Self", "import", "export", "from", "default", "new", "async", "await", "template", "break", "continue", "try",
+    "catch", "loop", "extern", "service", "var",
+]
+
+priv fn is_word_start(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 }
+priv fn is_word(b: u8) -> bool { is_word_start(b) || (b >= 48 && b <= 57) }
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// Whether `s[from..to]` is a keyword.
+priv fn is_keyword(s: str, from: u64, to: u64) -> bool {
+    for k in 0..KEYWORDS.len() {
+        let w = KEYWORDS[k]
+        if std.text.len(w) == to - from {
+            let same = true
+            for i in 0..(to - from) {
+                if std.text.byte(w, i) != std.text.byte(s, from + i) { same = false; break }
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+/// `s[from..to]` in a span of class `cls` (none for ""), escaped.
+priv fn span(mut h: plasma.web.Html, s: str, from: u64, to: u64, cls: str) {
+    if to <= from { return }
+    if cls != "" {
+        h.raw("<span class=\"")
+        h.raw(cls)
+        h.raw("\">")
+    }
+    let start = from
+    for i in from..to {
+        let b = std.text.byte(s, i)
+        if b == 38 || b == 60 || b == 62 {
+            if start < i { h.out.push_str_range(s, start, i - start) }
+            h.raw(if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else { "&gt;" })
+            start = i + 1
+        }
+    }
+    if start < to { h.out.push_str_range(s, start, to - start) }
+    if cls != "" { h.raw("</span>") }
+}
+
+/// `src`, highlighted, in a `<pre class="code">`; `label` names it for a
+/// screen reader.
+pub fn code(mut h: plasma.web.Html, label: str, src: str) {
+    h.raw("<pre class=\"code\" aria-label=\"")
+    h.attr_value(label)
+    h.raw("\"><code>")
+    highlight(mut h, src)
+    h.raw("</code></pre>")
+}
+
+/// `src`, highlighted, with no wrapper.
+pub fn highlight(mut h: plasma.web.Html, src: str) {
+    let n = std.text.len(src)
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(src, i)
+        // « and » (C2 AB, C2 BB): a stamp's ends.
+        if b == 0xC2 && i + 1 < n && (std.text.byte(src, i + 1) == 0xAB || std.text.byte(src, i + 1) == 0xBB) {
+            h.raw(if std.text.byte(src, i + 1) == 0xAB { "<mark>" } else { "</mark>" })
+            i += 2
+        } else if b == 47 && i + 1 < n && std.text.byte(src, i + 1) == 47 {
+            let e = std.text.find_byte_in(src, i, n, 10)
+            span(mut h, src, i, e, "c")
+            i = e
+        } else if b == 34 {
+            let e = i + 1
+            while e < n && std.text.byte(src, e) != 34 {
+                if std.text.byte(src, e) == 92 { e += 1 }
+                e += 1
+            }
+            let end = if e < n { e + 1 } else { n }
+            span(mut h, src, i, end, "s")
+            i = end
+        } else if b == 64 && i + 1 < n && is_word_start(std.text.byte(src, i + 1)) {
+            let e = i + 1
+            while e < n && (is_word(std.text.byte(src, e)) || std.text.byte(src, e) == 46) { e += 1 }
+            span(mut h, src, i, e, "a")
+            i = e
+        } else if is_digit(b) {
+            let e = i
+            while e < n && (is_word(std.text.byte(src, e)) || std.text.byte(src, e) == 46) { e += 1 }
+            span(mut h, src, i, e, "n")
+            i = e
+        } else if is_word_start(b) {
+            let e = i
+            while e < n && is_word(std.text.byte(src, e)) { e += 1 }
+            let cls = if is_keyword(src, i, e) { "k" } else if b >= 65 && b <= 90 { "t" } else if e < n && std.text.byte(src, e) == 40 { "f" } else { "" }
+            span(mut h, src, i, e, cls)
+            i = e
+        } else if b == 32 || b == 10 {
+            let e = i
+            while e < n && (std.text.byte(src, e) == 32 || std.text.byte(src, e) == 10) { e += 1 }
+            span(mut h, src, i, e, "")
+            i = e
+        } else if b >= 0x80 {
+            // Any other scalar, whole.
+            let e = i + 1
+            while e < n && std.text.byte(src, e) >= 0x80 && std.text.byte(src, e) < 0xC0 { e += 1 }
+            span(mut h, src, i, e, "")
+            i = e
+        } else {
+            let e = i
+            while e < n {
+                let c = std.text.byte(src, e)
+                if c == 32 || c == 10 || c == 34 || c == 64 || c >= 0x80 || is_word(c) || (c == 47 && e + 1 < n && std.text.byte(src, e + 1) == 47) { break }
+                e += 1
+            }
+            span(mut h, src, i, e, "p")
+            i = e
+        }
+    }
+}

@@ -1,0 +1,13 @@
+/// The site's server: the page, written in Wasm, for ../../app.js.
+Package {
+    name: "site-server"
+    src: "."
+    entry: "site.server.root"
+    deps: [
+        Dep { name: "site-app", source: .Path { path: "../app" } },
+        Dep { name: "plasma-web", source: .Path { path: "../../../web" } },
+    ]
+    caps: []
+    test_caps: [.Fs]
+    ffi: Ffi { symbols: ["site_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

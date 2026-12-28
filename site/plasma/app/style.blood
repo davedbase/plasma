@@ -1,0 +1,13 @@
+namespace site
+
+/// A cell's tilt and shade, its own for its key: the server writes it, and
+/// the client sets it on a cell it makes.
+pub fn cell_style(key: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("--tilt:")
+    plasma.web.push_i64(mut b, ((key * 37) % 41).to_i64() - 20)
+    b.push_str("deg;--shade:")
+    plasma.web.push_u64(mut b, 55 + (key * 53) % 35)
+    b.push_str("%")
+    b.finish()
+}

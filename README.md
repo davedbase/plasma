@@ -172,3 +172,18 @@ npx wrangler login && npm run deploy   # to a Cloudflare account
 ```
 
 **[Deploying to Cloudflare in detail →](docs/cloudflare.md)**
+
+## The website
+
+<p><img src="docs/site.png" alt="Plasma's website: the red PLASMA wordmark, a stamped tagline, and a dithered sphere holding a reactive graph" width="720"></p>
+
+`site/` is a page about Plasma, written by Plasma: its server module writes the whole page for each request, and three parts of it are islands, live in Wasm. They are a reactive graph that counts its runs, keyed cells with an inspector that decodes each frame, and a counter. The look follows Blood's site. It runs in Node or as a Cloudflare Worker, with the same bytes from each.
+
+```sh
+cd site && npm install
+npm start                              # http://localhost:8787
+npm run check                          # Node and a local Worker, in Chrome
+npx wrangler login && npm run deploy   # to a Cloudflare account
+```
+
+**[The website in detail →](site/README.md)**

@@ -1,0 +1,15 @@
+/// The site's islands client: each island hydrated on its own, in the browser.
+Package {
+    name: "site-client"
+    src: "."
+    entry: "site.client.root"
+    deps: [
+        Dep { name: "site-app", source: .Path { path: "../app" } },
+        Dep { name: "plasma", source: .Path { path: "../../../plasma" } },
+        Dep { name: "plasma-web", source: .Path { path: "../../../web" } },
+        Dep { name: "plasma-web-host", source: .Path { path: "../../../web/host" }, allow_ffi: true },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["site_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

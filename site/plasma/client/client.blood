@@ -1,0 +1,396 @@
+namespace site.client
+
+// The site's islands client: three islands, each hydrated on its own
+// (web/islands.blood), in one runtime and one `Dom`. The rest of the page
+// is the server's, and this module has none of its code.
+//
+// - `graph`: Plasma's reactive core, live. Signals a and b, memo sum
+//   (a + b), memo parity (of sum), and an effect on each memo. Each
+//   computation counts its runs and replays its flash when it runs, so the
+//   page shows what an update reran: b + 2 changes sum but not parity, so
+//   parity's effect does not run; a + 1 and b - 1 in one batch run sum once,
+//   and since sum does not change, nothing after it runs.
+// - `cells`: a keyed list (Solid's `<For>`): each cell is made once for its
+//   key, and a shuffle moves the cells without making any.
+// - `counter`: the smallest island there is.
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(i64)
+    Flag(bool)
+}
+
+pub enum Kind {
+    Sum
+    Parity
+    /// The effect on sum: its text.
+    EffSum
+    /// The effect on parity: its text.
+    EffPar
+    /// The cells, by key.
+    Cells
+    /// The counter's count.
+    Count
+}
+
+/// The graph island's nodes: their slots, and how often each ran.
+@derive(Copy)
+struct Graph {
+    a: plasma.Id
+    b: plasma.Id
+    sum: plasma.Id
+    parity: plasma.Id
+    a_writes: i64
+    b_writes: i64
+    sum_runs: i64
+    par_runs: i64
+    eff_sum_runs: i64
+    eff_par_runs: i64
+    t: site.Graph
+}
+
+struct Cells {
+    keys: Vec<u64>
+    next: u64
+    /// Changes when the keys do.
+    version: plasma.Id
+    list: plasma.web.List
+    ul: u32
+    /// The shuffle's state (xorshift).
+    seed: u64
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    graph: Graph
+    cells: Cells
+    count: plasma.Id
+    count_text: u32
+    graph_tpl: plasma.web.Tpl
+    cells_tpl: plasma.web.Tpl
+    cell_tpl: plasma.web.Tpl
+    counter_tpl: plasma.web.Tpl
+    click: u32
+}
+
+priv const A_INC: u32 = 1
+priv const B_INC: u32 = 2
+priv const BOTH: u32 = 3
+priv const ADD: u32 = 4
+priv const SHUFFLE: u32 = 5
+priv const REVERSE: u32 = 6
+priv const DROP: u32 = 7
+priv const DEC: u32 = 8
+priv const INC: u32 = 9
+
+priv fn num(v: Val) -> i64 {
+    match v {
+        .Num(n) => n
+        _ => 0
+    }
+}
+
+/// A node ran: its count goes up, and its class is set again, the other of
+/// its two flashes, so the animation plays from the start.
+priv fn ran(mut d: plasma.web.Dom, slot: u32, kind: str, runs: i64) {
+    d.set_attr(slot, "class", if runs % 2 == 0 { "node ${kind} flash-a" } else { "node ${kind} flash-b" })
+}
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Sum => {
+                let g = rt.state.graph
+                let v = num(rt.get(g.a)) + num(rt.get(g.b))
+                let runs = g.sum_runs + 1
+                rt.state.graph.sum_runs = runs
+                rt.state.dom.set_text_i64(g.t.sum_runs, runs)
+                rt.state.dom.set_text_i64(g.t.sum_val, v)
+                ran(mut rt.state.dom, g.t.sum_cls, "memo", runs)
+                .Num(v)
+            }
+            .Parity => {
+                let g = rt.state.graph
+                let even = num(rt.get(g.sum)) % 2 == 0
+                let runs = g.par_runs + 1
+                rt.state.graph.par_runs = runs
+                rt.state.dom.set_text_i64(g.t.par_runs, runs)
+                rt.state.dom.set_text(g.t.par_val, if even { "even" } else { "odd" })
+                ran(mut rt.state.dom, g.t.par_cls, "memo", runs)
+                .Flag(even)
+            }
+            .EffSum => {
+                let g = rt.state.graph
+                let v = rt.get(g.sum)
+                let runs = g.eff_sum_runs + 1
+                rt.state.graph.eff_sum_runs = runs
+                rt.state.dom.set_text_i64(g.t.eff_sum_runs, runs)
+                ran(mut rt.state.dom, g.t.eff_sum_cls, "effect", runs)
+                v
+            }
+            .EffPar => {
+                let g = rt.state.graph
+                let v = rt.get(g.parity)
+                let runs = g.eff_par_runs + 1
+                rt.state.graph.eff_par_runs = runs
+                rt.state.dom.set_text_i64(g.t.eff_par_runs, runs)
+                ran(mut rt.state.dom, g.t.eff_par_cls, "effect", runs)
+                v
+            }
+            .Cells => {
+                update_cells(mut rt)
+                .Nil
+            }
+            .Count => {
+                let s = rt.state.count
+                rt.get(s)
+            }
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .EffSum => {
+                let slot = rt.state.graph.t.eff_sum_val
+                rt.state.dom.set_text_i64(slot, num(value))
+            }
+            .EffPar => {
+                let slot = rt.state.graph.t.eff_par_val
+                rt.state.dom.set_text(slot, if value == .Flag(true) { "even" } else { "odd" })
+            }
+            .Count => {
+                let slot = rt.state.count_text
+                rt.state.dom.set_text_i64(slot, num(value))
+            }
+            _ => {}
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {}
+}
+
+// ----- cells ----------------------------------------------------------------------
+
+priv fn update_cells(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let v = rt.state.cells.version
+    let _ = rt.get(v)
+    let keys = std.mem.take(mut rt.state.cells.keys)
+    let list = std.mem.take(mut rt.state.cells.list)
+    let ul = rt.state.cells.ul
+    rt.state.dom.claim_from(ul)
+    list.update(mut rt, keys, build_cell)
+    rt.state.dom.reconcile(ul, list.last, list.nodes, plasma.web.NONE, true)
+    let slots = rt.state.cell_tpl.slots
+    for i in 0..list.dead.len() { rt.state.dom.release(list.dead[i], slots) }
+    list.dead.clear()
+    rt.state.cells.list = move list
+    rt.state.cells.keys = move keys
+}
+
+priv fn build_cell(mut rt: plasma.Runtime<Kind, Val, State>, key: u64, index: u64) -> u32 {
+    let c = site.Cell.stamp(mut rt.state.dom, rt.state.cell_tpl)
+    rt.state.dom.set_attr(c.style, "style", site.cell_style(key))
+    rt.state.dom.set_text_u64(c.key, key)
+    c.root
+}
+
+/// The next number of the shuffle's xorshift.
+priv fn next_random(mut c: Cells) -> u64 {
+    let x = c.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    c.seed = x
+    x
+}
+
+// ----- hydration -------------------------------------------------------------------
+
+priv fn read_i64(mut props: plasma.web.Json, keys: [str], want: u64) -> i64 {
+    let v: i64 = 0
+    let more = props.object()
+    while more {
+        let k = props.key(keys)
+        if k == want { v = props.int() } else { props.skip() }
+        more = props.more(125)
+    }
+    v
+}
+
+/// The graph: props `{"a", "b"}`.
+priv fn hydrate_graph(mut rt: plasma.Runtime<Kind, Val, State>, n: u32, mut props: plasma.web.Json) {
+    let a0: i64 = 0
+    let b0: i64 = 0
+    let more = props.object()
+    while more {
+        let k = props.key(["a", "b"])
+        if k == 0 { a0 = props.int() } else if k == 1 { b0 = props.int() } else { props.skip() }
+        more = props.more(125)
+    }
+    let root = rt.state.dom.island(n)
+    let t = site.Graph.stamp(mut rt.state.dom, rt.state.graph_tpl)
+    rt.state.dom.insert(root, plasma.web.NONE, [t.root])
+    rt.state.graph.a = rt.signal(.Num(a0))
+    rt.state.graph.b = rt.signal(.Num(b0))
+    rt.state.graph.t = t
+    rt.state.graph.sum = rt.memo(Kind.Sum)
+    rt.state.graph.parity = rt.memo(Kind.Parity)
+    rt.render_effect(Kind.EffSum)
+    rt.render_effect(Kind.EffPar)
+    let click = rt.state.click
+    rt.state.dom.handler(t.a_inc, click, A_INC, 0)
+    rt.state.dom.handler(t.b_inc, click, B_INC, 0)
+    rt.state.dom.handler(t.both, click, BOTH, 0)
+}
+
+/// The cells: props `{"n"}`, keys 1 to n.
+priv fn hydrate_cells(mut rt: plasma.Runtime<Kind, Val, State>, n: u32, mut props: plasma.web.Json) {
+    let count = read_i64(mut props, ["n"], 0).to_u64()
+    let root = rt.state.dom.island(n)
+    let t = site.Cells.stamp(mut rt.state.dom, rt.state.cells_tpl)
+    rt.state.dom.insert(root, plasma.web.NONE, [t.root])
+    let keys: Vec<u64> = []
+    for k in 1..(count + 1) { keys.push(k) }
+    rt.state.cells.version = rt.signal(.Num(0))
+    rt.state.cells.list = plasma.web.List.new(mut rt)
+    rt.state.cells.keys = move keys
+    rt.state.cells.next = count + 1
+    rt.state.cells.ul = t.items
+    let click = rt.state.click
+    rt.state.dom.handler(t.add, click, ADD, 0)
+    rt.state.dom.handler(t.shuffle, click, SHUFFLE, 0)
+    rt.state.dom.handler(t.reverse, click, REVERSE, 0)
+    rt.state.dom.handler(t.drop, click, DROP, 0)
+    rt.render_effect(Kind.Cells)
+}
+
+/// The counter: props `{"start"}`.
+priv fn hydrate_counter(mut rt: plasma.Runtime<Kind, Val, State>, n: u32, mut props: plasma.web.Json) {
+    let start = read_i64(mut props, ["start"], 0)
+    let root = rt.state.dom.island(n)
+    let t = site.Counter.stamp(mut rt.state.dom, rt.state.counter_tpl)
+    rt.state.dom.insert(root, plasma.web.NONE, [t.root])
+    rt.state.count = rt.signal(.Num(start))
+    rt.state.count_text = t.count
+    let click = rt.state.click
+    rt.state.dom.handler(t.dec, click, DEC, 0)
+    rt.state.dom.handler(t.inc, click, INC, 0)
+    rt.render_effect(Kind.Count)
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+/// Hydrate the page's islands from their payloads (plasma-web.js's
+/// `transfusion()`, gathered): answers the app's handle.
+@export("site_hydrate")
+pub fn site_hydrate(transfusion: [u8]) -> u64 {
+    let none = plasma.web.Tpl { id: 0, slots: 0 }
+    let id = plasma.Id { index: 0, generation: 0 }
+    let state = State {
+        dom: plasma.web.Dom.new(),
+        graph: Graph { a: id, b: id, sum: id, parity: id, a_writes: 0, b_writes: 0, sum_runs: 0, par_runs: 0, eff_sum_runs: 0, eff_par_runs: 0, t: std.Default.default<site.Graph>() },
+        cells: Cells { keys: [], next: 1, version: id, list: std.Default.default<plasma.web.List>(), ul: 0, seed: 0x9E3779B97F4A7C15 },
+        count: id, count_text: 0,
+        graph_tpl: none, cells_tpl: none, cell_tpl: none, counter_tpl: none, click: 0,
+    }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    rt.state.graph_tpl = site.Graph.template(mut rt.state.dom)
+    rt.state.cells_tpl = site.Cells.template(mut rt.state.dom)
+    rt.state.cell_tpl = site.Cell.template(mut rt.state.dom)
+    rt.state.counter_tpl = site.Counter.template(mut rt.state.dom)
+    rt.state.click = rt.state.dom.event("click")
+    let tf = plasma.web.Transfusion.read(plasma.web.from_js(transfusion))
+    let n: u32 = 0
+    let next = tf.island(n)
+    while next is .Some(island) {
+        let props = island.props
+        if island.name == "graph" { hydrate_graph(mut rt, n, mut props) }
+        else if island.name == "cells" { hydrate_cells(mut rt, n, mut props) }
+        else if island.name == "counter" { hydrate_counter(mut rt, n, mut props) }
+        n += 1
+        next = tf.island(n)
+    }
+    rt.state.dom.hydrated()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+priv fn bump_cells(mut rt: plasma.Runtime<Kind, Val, State>) {
+    let s = rt.state.cells.version
+    let v = num(rt.get(s))
+    rt.set(s, .Num(v + 1))
+}
+
+@export("site_event")
+pub fn site_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    if handler == A_INC || handler == B_INC || handler == BOTH {
+        let g = app.rt.state.graph
+        {
+            let a = num(app.rt.get(g.a))
+            let b = num(app.rt.get(g.b))
+            let aw = g.a_writes
+            let bw = g.b_writes
+            if handler == A_INC || handler == BOTH {
+                app.rt.set(g.a, .Num(a + 1))
+                aw += 1
+                app.rt.state.dom.set_text_i64(g.t.a_val, a + 1)
+                app.rt.state.dom.set_text_i64(g.t.a_writes, aw)
+                ran(mut app.rt.state.dom, g.t.a_cls, "signal", aw)
+            }
+            if handler == B_INC || handler == BOTH {
+                let to = if handler == B_INC { b + 2 } else { b - 1 }
+                app.rt.set(g.b, .Num(to))
+                bw += 1
+                app.rt.state.dom.set_text_i64(g.t.b_val, to)
+                app.rt.state.dom.set_text_i64(g.t.b_writes, bw)
+                ran(mut app.rt.state.dom, g.t.b_cls, "signal", bw)
+            }
+            app.rt.state.graph.a_writes = aw
+            app.rt.state.graph.b_writes = bw
+        }
+    } else if handler == ADD || handler == SHUFFLE || handler == REVERSE || handler == DROP {
+        {
+            let c = std.mem.take(mut app.rt.state.cells.keys)
+            if handler == ADD {
+                if c.len() < 12 {
+                    c.push(app.rt.state.cells.next)
+                    app.rt.state.cells.next += 1
+                }
+            } else if handler == SHUFFLE {
+                let k = c.len()
+                while k > 1 {
+                    let j = next_random(mut app.rt.state.cells) % k
+                    k -= 1
+                    let t = c[k]
+                    c[k] = c[j]
+                    c[j] = t
+                }
+            } else if handler == REVERSE {
+                let n = c.len()
+                for i in 0..(n / 2) {
+                    let t = c[i]
+                    c[i] = c[n - 1 - i]
+                    c[n - 1 - i] = t
+                }
+            } else if c.len() > 0 {
+                c.remove(0) ?? 0
+            }
+            app.rt.state.cells.keys = move c
+            bump_cells(mut app.rt)
+        }
+    } else if handler == DEC || handler == INC {
+        let s = app.rt.state.count
+        let v = num(app.rt.get(s))
+        app.rt.set(s, .Num(if handler == INC { v + 1 } else { v - 1 }))
+    }
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+    0
+}
+
+pub fn root() {}

@@ -1,0 +1,9 @@
+/// The site's islands: their templates, which the server writes (../server)
+/// and the client claims (../client).
+Package {
+    name: "site-app"
+    src: "."
+    deps: [Dep { name: "plasma-web", source: .Path { path: "../../../web" } }]
+    caps: []
+    test_caps: []
+}

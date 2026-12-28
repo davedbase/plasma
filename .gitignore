@@ -23,3 +23,6 @@ bench/jfb/frameworks/keyed/*/dist/
 bench/hackernews/plasma/cloudflare/dist/
 bench/hackernews/plasma/cloudflare/public/
 bench/hackernews/plasma/cloudflare/.wrangler/
+site/dist/
+site/public/
+site/.wrangler/
