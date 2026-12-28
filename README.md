@@ -151,4 +151,6 @@ blood build bench.plasma.root --emit cdylib --target wasm32-unknown-unknown --lt
 cd bench/js && npm ci && node driver.mjs ../out/plasma_bench.wasm
 ```
 
+Every Wasm module gets the Blood toolchain's 1 MB stack. It is reserved at load, not downloaded, and the apps here write at most 12.4 KB of it. To link with a smaller one, put `BLOOD_WASM_LD="$PWD/tools/wasm-ld-stack" PLASMA_WASM_STACK=<bytes>` before `blood build`. The benchmarks keep the default; [The Wasm stack](docs/benchmarks.md#the-wasm-stack) has the measurements.
+
 The web benchmarks and checks are in [bench/web/README.md](bench/web/README.md) and [bench/hackernews/README.md](bench/hackernews/README.md).

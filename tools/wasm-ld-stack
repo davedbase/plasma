@@ -1,0 +1,58 @@
+#!/bin/sh
+# Opt-in: link a Wasm module with a smaller stack than the Blood toolchain's
+# 1 MB. Blood runs the linker `BLOOD_WASM_LD` names; this one runs wasm-ld
+# with Blood's own arguments, the stack size replaced.
+#
+#   BLOOD_WASM_LD="$PWD/tools/wasm-ld-stack" PLASMA_WASM_STACK=131072 \
+#     blood build bench.dom.root --emit cdylib --target wasm32-unknown-unknown --lto full -o app.wasm
+#
+# PLASMA_WASM_STACK: the stack in bytes, a multiple of 16, at least 16384.
+# PLASMA_WASM_LD: the wasm-ld to run (default: `wasm-ld` on PATH).
+#
+# The stack is all of a module's memory below its data (`--stack-first`), so
+# a smaller one only takes away memory a module reserves at load. If a call
+# goes deeper than the stack, the stack pointer passes address 0 and the
+# module traps with "memory access out of bounds"; it does not write over
+# its data. So this refuses a link without `--stack-first`. See
+# docs/benchmarks.md ("The Wasm stack") for how much stack the apps use.
+set -eu
+
+size="${PLASMA_WASM_STACK:-}"
+case "$size" in
+  "" | *[!0-9]*)
+    echo "wasm-ld-stack: set PLASMA_WASM_STACK to the stack size in bytes (e.g. 131072)" >&2
+    exit 2 ;;
+esac
+if [ $((size % 16)) -ne 0 ] || [ "$size" -lt 16384 ]; then
+  echo "wasm-ld-stack: PLASMA_WASM_STACK=$size: it must be a multiple of 16 and at least 16384" >&2
+  exit 2
+fi
+
+# Copy the arguments, with `-z stack-size=N` (or `-zstack-size=N`) replaced.
+first=0 found=0 z=0
+for a do
+  shift
+  if [ "$z" = 1 ]; then
+    z=0
+    case "$a" in
+      stack-size=*) set -- "$@" -z "stack-size=$size"; found=1 ;;
+      *) set -- "$@" -z "$a" ;;
+    esac
+    continue
+  fi
+  case "$a" in
+    -z) z=1; continue ;;
+    -zstack-size=*) set -- "$@" -z "stack-size=$size"; found=1; continue ;;
+    --stack-first) first=1 ;;
+  esac
+  set -- "$@" "$a"
+done
+[ "$z" = 1 ] && set -- "$@" -z
+
+if [ "$first" = 0 ]; then
+  echo "wasm-ld-stack: the link has no --stack-first, so a deep call could write over the module's data; not linking" >&2
+  exit 1
+fi
+[ "$found" = 1 ] || set -- "$@" -z "stack-size=$size"
+
+exec "${PLASMA_WASM_LD:-wasm-ld}" "$@"
