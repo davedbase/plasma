@@ -208,6 +208,8 @@ pub struct Runtime<K, V, S> {
     txs: Vec<Tx>
     free_tx: Vec<u32>
     flights: Vec<Flight>
+    /// How many flights are live.
+    flying: u32
     /// The transaction this flush joined, or NIL.
     flush_tx: u32
     /// Effect runs released by this seam's landings, after its own.
@@ -216,6 +218,19 @@ pub struct Runtime<K, V, S> {
     deferred_render: Vec<u32>
     deferred_user: Vec<u32>
     held_trims: Vec<u32>
+    /// Signals an action wrote since the last flush: their readers re-run
+    /// in the action's transaction, in a round of their own.
+    lane: Vec<u32>
+    /// Computations to run again at the next flush (`refresh`), and those
+    /// an action refreshes, each with its transaction (in the lane's round).
+    refreshes: Vec<Refresh>
+    lane_refreshes: Vec<Refresh>
+    /// Overridden memos whose readers re-ran over a change beneath the
+    /// guess: they re-run when it ends, whatever it ends as.
+    told: Vec<u32>
+    /// After an action's lane round: one more than the writes that waited
+    /// for it, which wait for its landing's re-runs too; else 0.
+    lane_defer: u64
     /// Actions by handle: the transaction each holds open (NIL once done),
     /// the slot's generation, and the free slots.
     actions: Vec<u32>
@@ -227,6 +242,11 @@ pub struct Runtime<K, V, S> {
     over_tx: Vec<u32>
     /// Optimistic values to show at the next flush.
     shows: Vec<Write<V>>
+    /// Lists actions changed the shape of, until they land.
+    guessed: Vec<ListGuess<V>>
+    /// The transaction the flush at its seam ran in (its runs are that
+    /// transaction's), or NIL.
+    seam_tx: u32
     /// An action is done: the next flush has a landing to look for.
     land_due: bool
     // Stores.
@@ -245,11 +265,14 @@ pub struct Runtime<K, V, S> {
     /// Loading boundaries re-armed in this flush (`arm`).
     armed: Vec<u32>
     /// By node, for Solid's verdict readers (what reads `pending` or
-    /// `latest`): its generation + 1, shifted by 2, or 0 (grown on demand).
+    /// `latest`): its generation + 1, shifted by 3, or 0 (grown on demand).
     /// Bit 1: a probe (it read `pending`); bit 2: provisional in this flush
-    /// (it read a value this flush staged, listed in `provisional`).
+    /// (it read a value this flush staged, listed in `provisional`); bit 4:
+    /// for this flush only, over an optimistic value going on show (listed
+    /// in `shown`).
     verdict: Vec<u64>
     provisional: Vec<u32>
+    shown: Vec<u32>
     /// Verdict readers' effects to apply ahead of the frame (`seam_verdict`).
     ahead: Vec<u32>
     /// Async flushes so far, and how many boundary fallbacks are made (at
@@ -272,8 +295,8 @@ pub fn plasma.Runtime.new<K, V, S>(move state: S) -> plasma.Runtime<K, V, S> {
         buckets: [], heap_max: 0, heap_len: 0, heap_cursor: 0, restart_from: std.u64.MAX,
         in_heap_pass: false, heap_marked: false, marked: [], render_queue: [], user_queue: [],
         dormant: [], flushing: false, async_live: 0, staged: [], tx_of: [], flight_of: [], stage_list: [],
-        txs: [], free_tx: [], flights: [], flush_tx: NIL,
-        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], armed: [], verdict: [], provisional: [], ahead: [], flush_no: 0, fb_live: 0, errs: [], uncaught: [], stats: Stats {}, state,
+        txs: [], free_tx: [], flights: [], flying: 0, flush_tx: NIL,
+        landed_render: [], landed_user: [], deferred_render: [], deferred_user: [], held_trims: [], lane: [], refreshes: [], lane_refreshes: [], told: [], lane_defer: 0, actions: [], action_gen: [], free_action: [], truth: [], over_tx: [], shows: [], guessed: [], seam_tx: NIL, land_due: false, sobjs: [], spare_slots: [], free_sobj: [], proj: [], bounds: [], bound_of: [], revs: [], rev_of: [], armed: [], verdict: [], provisional: [], shown: [], ahead: [], flush_no: 0, fb_live: 0, errs: [], uncaught: [], stats: Stats {}, state,
     }
 }
 
@@ -482,7 +505,39 @@ pub fn plasma.Runtime.dispose<K: plasma.App<V, S> + std.Storable, V: std.Eq + st
 
 // ----- reads and writes -------------------------------------------------------
 
+/// A read. Mostly a running computation reads what its last run read, in the
+/// same order, from a node with nothing to update: then only that link is
+/// touched, in place. Anything else is `prepare_read_slow`, told whether the
+/// node has nothing to update (then only `link` is left to do). Each read
+/// site inlines this, so it is kept small: the app's `run` inlines into
+/// `recompute` only while its reads fit.
+@inline(always)
 priv fn plasma.Runtime.prepare_read<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) -> u32 {
+    let i = id.index
+    let x = i.to_u64()
+    let r = rt.observer
+    let f = rt.nodes[x].flags
+    let plain = r != NIL && rt.nodes[x].generation == id.generation && f & (FREE | DORMANT | STALE | RECOMPUTING) == 0
+        && (f & COMPUTED == 0 || !rt.in_heap_pass || rt.nodes[x].height.to_u64() < rt.heap_cursor)
+    if plain {
+        let rx = r.to_u64()
+        let prev = rt.nodes[rx].deps_tail
+        let next = if prev == NIL { rt.nodes[rx].deps_head } else { rt.links[prev.to_u64()].next_dep }
+        if next != NIL && rt.links[next.to_u64()].dep == i {
+            rt.links[next.to_u64()].version = rt.nodes[rx].track
+            rt.nodes[rx].deps_tail = next
+            return i
+        }
+    }
+    rt.prepare_read_slow(id, plain)
+}
+
+@inline(never)
+priv fn plasma.Runtime.prepare_read_slow<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, id: Id, plain: bool) -> u32 {
+    if plain {
+        rt.link(id.index, rt.observer)
+        return id.index
+    }
     let i = rt.index(id)
     assert i != NIL
     let x = i.to_u64()
@@ -681,7 +736,8 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
     rt.version = if rt.version == std.u32.MAX { 1 } else { rt.version + 1 }
     let node = rt.nodes[x]
     let generation = node.generation
-    rt.nodes[x].flags = (node.flags & ~(STALE | IN_HEAP | DORMANT | BLOCKED | ASKED)) | RECOMPUTING
+    // A run replaces the last one's reads, the stale ones too (`stale_reader`).
+    rt.nodes[x].flags = (node.flags & ~(STALE | IN_HEAP | DORMANT | BLOCKED | ASKED | FRAME_READ)) | RECOMPUTING
     rt.nodes[x].track = rt.version
     rt.nodes[x].deps_tail = NIL
     let .Some(kind) = std.mem.replace(mut rt.kinds[x], .None) else { return }
@@ -713,12 +769,24 @@ priv fn plasma.Runtime.recompute<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         rt.queue_effect(i)
     } else if node.track == 0 || node.flags & UNEQUAL != 0 || rt.values[x] != value {
         rt.values[x] = move value
-        rt.insert_subs(i)
+        rt.insert_subs_here(i)
     }
 }
 
 
+@cold
+priv fn plasma.Runtime.grow_buckets<K, V, S>(mut rt: plasma.Runtime<K, V, S>, h: u64) {
+    while rt.buckets.len() <= h { rt.buckets.push([]) }
+}
+
 priv fn plasma.Runtime.insert_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    rt.insert_subs_here(i)
+}
+
+/// `insert_subs` in place, for the sync core's two hot sites: a memo that
+/// changed and a signal written.
+@inline(always)
+priv fn plasma.Runtime.insert_subs_here<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
     let n = rt.nodes[i.to_u64()]
     let computed = n.flags & COMPUTED != 0
     let l = n.subs_head
@@ -788,9 +856,10 @@ priv fn plasma.Runtime.heap_insert<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: 
     rt.push_bucket(s)
 }
 
+@inline(always)
 priv fn plasma.Runtime.push_bucket<K, V, S>(mut rt: plasma.Runtime<K, V, S>, s: u32) {
     let h = rt.nodes[s.to_u64()].height.to_u64()
-    while rt.buckets.len() <= h { rt.buckets.push([]) }
+    if rt.buckets.len() <= h { rt.grow_buckets(h) }
     rt.buckets[h].push(s)
     rt.heap_len += 1
     if h > rt.heap_max { rt.heap_max = h }
@@ -947,7 +1016,7 @@ priv fn plasma.Runtime.commit_writes<K, V: std.Eq + std.Storable, S>(mut rt: pla
         let .Some(value) = std.mem.replace(mut writes[k].value, .None) else { continue }
         if rt.values[x] != value || rt.nodes[x].flags & UNEQUAL != 0 {
             rt.values[x] = move value
-            rt.insert_subs(node)
+            rt.insert_subs_here(node)
         }
     }
     writes.clear()
@@ -1124,8 +1193,6 @@ priv struct Tx {
     reruns: Vec<u32>
     /// Actions still running: the transaction lands only after them.
     open: u32
-    /// Signals an action wrote: their readers learn at the landing.
-    writes: Vec<u32>
     /// Optimistic memos its actions override.
     overrides: Vec<u32>
 }
@@ -1159,6 +1226,7 @@ pub fn plasma.Runtime.ask<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> Ticket {
     rt.kill_flight(i)
     let t = rt.flights.len().to_u32()
     rt.flights.push(Flight { node: i, generation: rt.nodes[i.to_u64()].generation, live: true })
+    rt.flying += 1
     rt.flight_of[i.to_u64()] = t
     Ticket { index: t }
 }
@@ -1169,11 +1237,16 @@ pub fn plasma.Runtime.answer<K: plasma.App<V, S> + std.Storable, V: std.Eq + std
     let t = ticket.index.to_u64()
     if t >= rt.flights.len() || !rt.flights[t].live { return }
     rt.flights[t].live = false
+    rt.flying -= 1
     let i = rt.flights[t].node
     let x = i.to_u64()
     if rt.nodes[x].generation != rt.flights[t].generation || rt.nodes[x].flags & (FREE | DISPOSED) != 0 { return }
     rt.flight_of[x] = NIL
     rt.nodes[x].flags &= ~PENDING
+    // The value it had: what only waited for it waits no more, and needs
+    // no run (Solid's equal answer).
+    let f = rt.nodes[x].flags
+    let equal = f & UNINIT == 0 && !(f & STAGED != 0 && rt.staged[x] is .Some(_)) && rt.values[x] == value
     rt.stage(i, move value)
     // A held reader whose source settles resumes its transaction: the
     // landing flush joins it.
@@ -1184,7 +1257,44 @@ pub fn plasma.Runtime.answer<K: plasma.App<V, S> + std.Storable, V: std.Eq + std
         if rt.nodes[s.to_u64()].flags & HELD != 0 { rt.join(rt.tx_of[s.to_u64()]) }
         l = rt.links[l.to_u64()].next_sub
     }
-    rt.insert_subs(i)
+    if equal { rt.unpend_subs(i) } else { rt.insert_subs(i) }
+}
+
+/// `i` settled with the value it had. A reader the question only marked
+/// pending (it did not run since) is not pending anymore, unless something
+/// else it reads is; one that ran and stopped at it runs again.
+@cold
+priv fn plasma.Runtime.unpend_subs<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let l = rt.nodes[i.to_u64()].subs_head
+    while l != NIL {
+        let link = rt.links[l.to_u64()]
+        l = link.next_sub
+        let sub = link.sub
+        let sx = sub.to_u64()
+        let sf = rt.nodes[sx].flags
+        if sf & (FREE | DISPOSED) != 0 || sf & PENDING == 0 { continue }
+        if sf & BLOCKED != 0 || link.version != rt.nodes[sx].track || (rt.verdict.len() != 0 && rt.is_verdict(sub)) {
+            rt.heap_insert(sub)
+            continue
+        }
+        if rt.reads_pending(sub) { continue }
+        rt.nodes[sx].flags &= ~PENDING
+        if sf & EFFECT != 0 {
+            if rt.bounds.len() != 0 { rt.unwait(sub) }
+        } else {
+            rt.unpend_subs(sub)
+        }
+    }
+}
+
+/// Whether something `i` reads is pending.
+priv fn plasma.Runtime.reads_pending<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    let l = rt.nodes[i.to_u64()].deps_head
+    while l != NIL {
+        if rt.nodes[rt.links[l.to_u64()].dep.to_u64()].flags & PENDING != 0 { return true }
+        l = rt.links[l.to_u64()].next_dep
+    }
+    false
 }
 
 /// Solid's `isPending` over one node, tracked: whether its value waits on a
@@ -1241,7 +1351,7 @@ priv fn plasma.Runtime.has_value<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -
 @inline(always)
 priv fn plasma.Runtime.is_verdict<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
     let x = i.to_u64()
-    x < rt.verdict.len() && rt.verdict[x] >> 2 == rt.nodes[x].generation.to_u64() + 1
+    x < rt.verdict.len() && rt.verdict[x] >> 3 == rt.nodes[x].generation.to_u64() + 1
 }
 
 priv fn plasma.Runtime.is_probe<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
@@ -1252,8 +1362,52 @@ priv fn plasma.Runtime.mark_verdict<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i:
     let x = i.to_u64()
     while rt.verdict.len() <= x { rt.verdict.push(0) }
     let tag = rt.nodes[x].generation.to_u64() + 1
-    if rt.verdict[x] >> 2 != tag { rt.verdict[x] = tag << 2 }
+    if rt.verdict[x] >> 3 != tag { rt.verdict[x] = tag << 3 } else { rt.verdict[x] &= ~4 }
     if probe { rt.verdict[x] |= 1 }
+}
+
+/// `i` re-runs over an optimistic value going on show: for this flush it
+/// reads as a `latest` reader does, ahead of what is held (`clear_shown`).
+priv fn plasma.Runtime.mark_shown<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    if rt.is_verdict(i) { return }
+    let x = i.to_u64()
+    while rt.verdict.len() <= x { rt.verdict.push(0) }
+    rt.verdict[x] = (rt.nodes[x].generation.to_u64() + 1) << 3 | 4
+    rt.shown.push(i)
+}
+
+priv fn plasma.Runtime.is_shown<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    rt.is_verdict(i) && rt.verdict[i.to_u64()] & 4 != 0
+}
+
+@cold
+priv fn plasma.Runtime.leave_hold<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    rt.nodes[x].flags &= ~(HELD | PARKED | STAGED)
+    rt.staged[x] = .None
+    rt.tx_of[x] = NIL
+}
+
+/// `leave_hold` for a reader that shows a guess: a run it has parked keeps
+/// its place among the hold's, and applies what it last ran (Solid's run
+/// stays in its transition's queue).
+@cold
+priv fn plasma.Runtime.show_out<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    rt.nodes[x].flags &= ~(HELD | STAGED)
+    rt.staged[x] = .None
+    rt.tx_of[x] = NIL
+}
+
+@cold
+priv fn plasma.Runtime.clear_shown<K, V, S>(mut rt: plasma.Runtime<K, V, S>) {
+    let list = std.mem.take(mut rt.shown)
+    for k in 0..list.len() {
+        let i = list[k]
+        if rt.is_verdict(i) && rt.verdict[i.to_u64()] & 4 != 0 { rt.verdict[i.to_u64()] = 0 }
+    }
+    list.clear()
+    rt.shown = move list
 }
 
 priv fn plasma.Runtime.mark_provisional<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
@@ -1277,7 +1431,7 @@ priv fn plasma.Runtime.rerun_probes<K, V, S>(mut rt: plasma.Runtime<K, V, S>, n:
 // `r` read verdict reader `i`'s new value: it is one too, of the same kind.
 priv fn plasma.Runtime.inherit_verdict<K, V, S>(mut rt: plasma.Runtime<K, V, S>, r: u32, i: u32) {
     let bits = rt.verdict[i.to_u64()]
-    rt.mark_verdict(r, bits & 1 != 0)
+    if bits & 4 != 0 { rt.mark_shown(r) } else { rt.mark_verdict(r, bits & 1 != 0) }
     if bits & 2 != 0 { rt.mark_provisional(r) }
 }
 
@@ -1299,7 +1453,8 @@ priv fn plasma.Runtime.clear_provisional<K, V, S>(mut rt: plasma.Runtime<K, V, S
 priv fn plasma.Runtime.seam_verdict<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, n: u32) {
     let x = n.to_u64()
     if rt.nodes[x].flags & HELD != 0 {
-        rt.nodes[x].flags &= ~HELD
+        // Its held run is for the frame this run replaces on screen.
+        rt.nodes[x].flags &= ~(HELD | PARKED)
         rt.tx_of[x] = NIL
     }
     if rt.verdict[x] & 3 != 0 {
@@ -1345,6 +1500,7 @@ priv fn plasma.Runtime.kill_flight<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: 
     if x >= rt.flight_of.len() { return }
     let f = rt.flight_of[x]
     if f != NIL {
+        if rt.flights[f.to_u64()].live { rt.flying -= 1 }
         rt.flights[f.to_u64()].live = false
         rt.flight_of[x] = NIL
     }
@@ -1375,6 +1531,7 @@ priv fn plasma.Runtime.list_stage<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u
     }
 }
 
+@inline(always)
 priv fn plasma.Runtime.stage<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
     rt.list_stage(i)
     rt.staged[i.to_u64()] = .Some(move value)
@@ -1396,9 +1553,19 @@ priv fn plasma.Runtime.visible_eq<K, V: std.Eq + std.Clone, S>(rt: plasma.Runtim
 /// A signal's held write, committed at a flush while async memos are alive.
 priv fn plasma.Runtime.stage_write<K, V: std.Eq + std.Clone + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
     let x = i.to_u64()
-    // A write to a held node joins its transaction.
-    if rt.nodes[x].flags & HELD != 0 { rt.join(rt.tx_of[x]) }
-    if rt.visible_eq(i, value) { return }
+    let f = rt.nodes[x].flags
+    if f & (HELD | OVERRIDE) != 0 {
+        // A store leaf an action guesses at: the write goes beneath.
+        if f & OVERRIDE != 0 {
+            rt.write_beneath(i, move value)
+            return
+        }
+        // A write to a held node joins its transaction.
+        rt.join(rt.tx_of[x])
+    }
+    // A version signal (a store's shape, a position another record took)
+    // tells its readers whatever it holds.
+    if f & UNEQUAL == 0 && rt.visible_eq(i, value) { return }
     rt.stage(i, move value)
     rt.insert_subs(i)
 }
@@ -1417,12 +1584,24 @@ priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq 
     let asked = f & ASKED != 0
     if f & OVERRIDE != 0 && !blocked {
         // Shown: the action's value. The memo's own value waits in `truth`.
-        rt.trim_tail(i)
-        rt.truth[x] = .Some(move value)
-        return
+        if rt.flush_tx == NIL || rt.flush_tx != rt.over_tx[x] {
+            rt.settle_beneath(i, move value)
+            return
+        }
+        // In its action's own transaction it is that value too, for the
+        // readers that run there (Solid's lane); the screen keeps the
+        // action's.
+        rt.truth[x] = .Some(value.clone())
     }
-    // A re-run of a held computation joins its hold.
-    if f & HELD != 0 { rt.join(rt.tx_of[x]) }
+    if f & HELD != 0 {
+        if !rt.shown.is_empty() && rt.is_shown(i) {
+            rt.show_out(i)
+        } else if f & EFFECT != 0 && !blocked && rt.tx_of[x] != rt.flush_tx {
+            rt.leave_hold(i)
+        } else {
+            rt.join(rt.tx_of[x])
+        }
+    }
     let f = rt.nodes[x].flags
     // Dependencies are the committed frame's until a pass replaces it, as in
     // Solid: a first pass trims now; a pass that stopped at something not
@@ -1473,6 +1652,23 @@ priv fn plasma.Runtime.settle_run<K: plasma.App<V, S> + std.Storable, V: std.Eq 
     } else {
         if !first { rt.held_trims.push(i) }
         if was_pending { rt.insert_subs(i) }
+    }
+}
+
+/// An overridden memo's run outside its action's transaction: the value
+/// goes beneath the guess. The first change beneath tells the readers, which
+/// see the guess still (Solid's join the action's lane then). They re-run
+/// now only if all are render effects: a memo or a user effect among them
+/// holds them in the lane until it ends.
+@cold
+priv fn plasma.Runtime.settle_beneath<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
+    let x = i.to_u64()
+    rt.trim_tail(i)
+    let tell = rt.values[x] != value && !rt.told.contains(i)
+    rt.truth[x] = .Some(move value)
+    if tell {
+        rt.told.push(i)
+        if rt.all_render(i) { rt.insert_subs(i) }
     }
 }
 
@@ -1569,7 +1765,7 @@ priv fn plasma.Runtime.new_tx<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> u32 {
         return t
     }
     let t = rt.txs.len().to_u32()
-    rt.txs.push(Tx { live: true, nodes: [], render: [], user: [], reruns: [], open: 0, writes: [], overrides: [] })
+    rt.txs.push(Tx { live: true, nodes: [], render: [], user: [], reruns: [], open: 0, overrides: [] })
     t
 }
 
@@ -1605,9 +1801,10 @@ priv fn plasma.Runtime.merge<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, i
     for k in 0..user.len() { rt.txs[to].user.push(user[k]) }
     let reruns = std.mem.take(mut rt.txs[from].reruns)
     for k in 0..reruns.len() { rt.txs[to].reruns.push(reruns[k]) }
-    if rt.txs[from].open != 0 || !rt.txs[from].writes.is_empty() || !rt.txs[from].overrides.is_empty() {
+    if rt.txs[from].open != 0 || !rt.txs[from].overrides.is_empty() {
         rt.merge_actions(t, into)
     }
+    for k in 0..rt.guessed.len() { if rt.guessed[k].tx == t { rt.guessed[k].tx = into } }
     rt.txs[from].live = false
     rt.free_tx.push(t)
 }
@@ -1628,6 +1825,18 @@ priv fn plasma.Runtime.commit_node<K: plasma.App<V, S> + std.Storable, V: std.Eq
         if rt.nodes[x].flags & (COMPUTED | EFFECT) == COMPUTED { rt.trim_tail(i) }
     } else {
         rt.nodes[x].flags &= ~STAGED
+    }
+}
+
+/// `commit_node` for a node a guess covers: the value goes beneath it.
+@cold
+priv fn plasma.Runtime.commit_beneath<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let x = i.to_u64()
+    let v = std.mem.replace(mut rt.staged[x], .None)
+    rt.nodes[x].flags &= ~(STAGED | UNINIT)
+    if v is .Some(_) {
+        rt.truth[x] = move v
+        if rt.nodes[x].flags & (COMPUTED | EFFECT) == COMPUTED { rt.trim_tail(i) }
     }
 }
 
@@ -1685,9 +1894,11 @@ priv fn plasma.Runtime.seam<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
     if !rt.ahead.is_empty() { rt.apply_ahead() }
     if !rt.provisional.is_empty() { rt.clear_provisional() }
     // Landings: each transaction nothing waits on.
+    rt.seam_tx = t
     for u in 0..rt.txs.len() {
         if rt.txs[u].live && !rt.tx_blocked(u.to_u32()) { rt.land(u.to_u32()) }
     }
+    rt.seam_tx = NIL
     // This flush's own runs: parked with its transaction, or run now, before
     // the runs the landings released.
     if t != NIL && rt.txs[t.to_u64()].live {
@@ -1731,7 +1942,21 @@ priv fn plasma.Runtime.flush_async<K: plasma.App<V, S> + std.Storable, V: std.Eq
     let rounds: u64 = 0
     loop {
         rt.sweep_dormant()
-        rt.stage_writes()
+        // An action's writes and refreshes take a round of their own, held
+        // with it; what its landing re-runs takes the next, ahead of the
+        // other writes too.
+        if !rt.lane.is_empty() || !rt.lane_refreshes.is_empty() {
+            rt.lane_defer = rt.writes.len() + 1
+            rt.run_lane()
+        } else if rt.lane_defer != 0 && rt.heap_len != 0 {
+            let from = rt.lane_defer - 1
+            rt.lane_defer = 0
+            rt.stage_writes_from(from)
+        } else {
+            rt.lane_defer = 0
+            rt.stage_writes()
+            if !rt.refreshes.is_empty() { rt.run_refreshes(false) }
+        }
         if !rt.shows.is_empty() { rt.show_optimistic() }
         if rt.heap_len == 0 && rt.render_queue.is_empty() && rt.user_queue.is_empty() && rt.writes.is_empty()
             && rt.stage_list.is_empty() && rt.flush_tx == NIL && !rt.land_due
@@ -1749,6 +1974,7 @@ priv fn plasma.Runtime.flush_async<K: plasma.App<V, S> + std.Storable, V: std.Eq
     rt.flushing = false
     rt.flush_no += 1
     if rt.armed.len() != 0 { rt.disarm() }
+    if !rt.shown.is_empty() { rt.clear_shown() }
     rt.stats.flushes += 1
 }
 
@@ -1765,6 +1991,23 @@ priv fn plasma.Runtime.stage_writes<K: plasma.App<V, S> + std.Storable, V: std.E
     }
     writes.clear()
     rt.spare_writes = move writes
+}
+
+/// `stage_writes` for the writes from `from` on: the earlier ones wait.
+@cold
+priv fn plasma.Runtime.stage_writes_from<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, from: u64) {
+    let k = from
+    while k < rt.writes.len() {
+        let node = rt.writes[k].node
+        let x = node.to_u64()
+        let value = std.mem.replace(mut rt.writes[k].value, .None)
+        k += 1
+        if rt.nodes[x].flags & (SIGNAL | FREE) != SIGNAL { continue }
+        rt.nodes[x].write = NIL
+        let .Some(v) = move value else { continue }
+        rt.stage_write(node, move v)
+    }
+    rt.writes.truncate(from)
 }
 
 @cold
@@ -1814,7 +2057,7 @@ priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
         let r = reruns[k]
         let f = rt.nodes[r.to_u64()].flags
         if f & FRAME_READ != 0 && f & (FREE | DISPOSED) == 0 {
-            rt.nodes[r.to_u64()].flags &= ~(FRAME_READ | QUEUED | PARKED)
+            rt.nodes[r.to_u64()].flags &= ~(FRAME_READ | QUEUED)
             // Its children's queued runs were for the frame it replaces.
             let c = rt.nodes[r.to_u64()].first_child
             while c != NIL {
@@ -1841,14 +2084,16 @@ priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
             // whose answer flips.
             if rt.nodes[x].flags & UNINIT == 0 { rt.rerun_probes(n) }
         }
+        // A memo the transaction's own guess covers lands in `land_actions`.
+        if rt.nodes[x].flags & OVERRIDE != 0 && rt.over_tx[x] == u { continue }
         rt.tx_of[x] = NIL
         rt.nodes[x].flags &= ~HELD
-        rt.commit_node(n)
+        if rt.nodes[x].flags & OVERRIDE != 0 { rt.commit_beneath(n) } else { rt.commit_node(n) }
     }
     if !rt.ahead.is_empty() { rt.apply_ahead() }
     // The held runs follow this flush's own; when a reader re-derives next
     // round they wait for it, ahead of that round's own runs.
-    if !rt.txs[ux].writes.is_empty() || !rt.txs[ux].overrides.is_empty() { rt.land_actions(u) }
+    if !rt.txs[ux].overrides.is_empty() || !rt.guessed.is_empty() { rt.land_actions(u) }
     let render = std.mem.take(mut rt.txs[ux].render)
     let user = std.mem.take(mut rt.txs[ux].user)
     if frame {
@@ -1865,10 +2110,12 @@ priv fn plasma.Runtime.land<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.
 // ----- optimistic values and actions ----------------------------------------
 //
 // An action is a transaction an app opens with `rt.action()` and closes with
-// `rt.action_done(a)`: what it writes with `rt.action_set` is held until the
-// action is done and nothing else in its transaction waits (async it started,
-// say), then lands as one. A write to an optimistic memo shows at once (from
-// the next flush) and stays until that landing; then the memo is its own
+// `rt.action_done(a)`: what it writes with `rt.action_set` goes through its
+// transaction at the next flush (its readers re-run there, held, and an async
+// memo over it asks there), and lands when the action is done and nothing
+// else in its transaction waits (the async it started, say), as one. A
+// write to an optimistic memo shows at once (from the next flush) and stays
+// until that landing; then the memo is its own
 // value again, re-derived on the landed world, and readers hear of it only if
 // that differs from what they were shown. Actions that override the same
 // memo, or write the same signal, are one transaction.
@@ -1928,7 +2175,9 @@ pub fn plasma.Runtime.action_done<K, V, S>(mut rt: plasma.Runtime<K, V, S>, a: A
 }
 
 /// A write that is part of action `a`. To an optimistic memo: shown from the
-/// next flush until the action lands. To a signal: held until it lands.
+/// next flush until the action lands. To a signal: its readers re-run in the
+/// action's transaction at the next flush, and what they make is held until
+/// it lands.
 pub fn plasma.Runtime.action_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, a: Action, id: Id, move value: V) {
     let i = rt.index(id)
     let t = rt.action_tx(a)
@@ -1937,14 +2186,7 @@ pub fn plasma.Runtime.action_set<K: plasma.App<V, S> + std.Storable, V: std.Eq +
     let x = i.to_u64()
     let f = rt.nodes[x].flags
     if f & OPTIMISTIC != 0 {
-        let o = rt.over_tx[x]
-        if o == NIL {
-            rt.over_tx[x] = t
-            rt.txs[t.to_u64()].overrides.push(i)
-        } else if o != t {
-            rt.merge(t, o)
-        }
-        rt.shows.push(Write { node: i, value: .Some(move value) })
+        rt.guess(t, i, move value)
         return
     }
     if f & SIGNAL == 0 { return }
@@ -1955,8 +2197,101 @@ pub fn plasma.Runtime.action_set<K: plasma.App<V, S> + std.Storable, V: std.Eq +
         rt.tx_of[x] = u
         rt.txs[u.to_u64()].nodes.push(i)
     }
-    rt.txs[u.to_u64()].writes.push(i)
     rt.staged[x] = .Some(move value)
+    // Its readers re-run in the transaction at the next flush, as in Solid's
+    // lane: an async memo over it asks there, and its answer is the action's
+    // to wait for.
+    rt.lane.push(i)
+}
+
+/// A computation to run again (`refresh`).
+@derive(Copy)
+priv struct Refresh {
+    node: u32
+    generation: u32
+    tx: u32
+}
+
+/// Run `id` again at the next flush, though nothing it read changed: an
+/// async memo asks again (Solid's `refresh`).
+pub fn plasma.Runtime.refresh<K: plasma.App<V, S>, V, S>(mut rt: plasma.Runtime<K, V, S>, id: Id) {
+    let i = rt.index(id)
+    if i == NIL || rt.nodes[i.to_u64()].flags & COMPUTED == 0 { return }
+    rt.want_async()
+    rt.refreshes.push(Refresh { node: i, generation: id.generation, tx: NIL })
+}
+
+/// `refresh` as part of action `a`: the run is in the action's transaction,
+/// so the action lands only once what it asks is answered.
+pub fn plasma.Runtime.action_refresh<K, V, S>(mut rt: plasma.Runtime<K, V, S>, a: Action, id: Id) {
+    let i = rt.index(id)
+    let t = rt.action_tx(a)
+    if i == NIL || t == NIL || rt.nodes[i.to_u64()].flags & COMPUTED == 0 { return }
+    rt.lane_refreshes.push(Refresh { node: i, generation: id.generation, tx: t })
+}
+
+/// The refreshed computations go into the heap, an action's in its
+/// transaction.
+@cold
+priv fn plasma.Runtime.run_refreshes<K, V, S>(mut rt: plasma.Runtime<K, V, S>, lane: bool) {
+    let list = if lane { std.mem.take(mut rt.lane_refreshes) } else { std.mem.take(mut rt.refreshes) }
+    for k in 0..list.len() {
+        let r = list[k]
+        let x = r.node.to_u64()
+        if rt.nodes[x].generation != r.generation || rt.nodes[x].flags & (FREE | DISPOSED) != 0 { continue }
+        if r.tx != NIL && rt.txs[r.tx.to_u64()].live { rt.join(r.tx) }
+        rt.heap_insert(r.node)
+    }
+}
+
+/// The signals actions wrote: their readers re-run, held with the actions.
+@cold
+priv fn plasma.Runtime.run_lane<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) {
+    if !rt.lane_refreshes.is_empty() { rt.run_refreshes(true) }
+    let lane = std.mem.take(mut rt.lane)
+    for k in 0..lane.len() {
+        let i = lane[k]
+        let x = i.to_u64()
+        if rt.nodes[x].flags & (FREE | HELD) != HELD { continue }
+        rt.join(rt.tx_of[x])
+        rt.insert_subs(i)
+    }
+    lane.clear()
+    rt.lane = move lane
+}
+
+/// Transaction `t`'s guess `value` for optimistic node `i`, shown from the
+/// next flush. Guesses at one node are one transaction.
+priv fn plasma.Runtime.guess<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, i: u32, move value: V) {
+    let x = i.to_u64()
+    // A guess at what a transaction holds joins the action to it (Solid's
+    // are one transition then).
+    let h = if rt.nodes[x].flags & HELD != 0 { rt.tx_of[x] } else { NIL }
+    let t = if h != NIL && h != t && rt.txs[h.to_u64()].live { rt.merge(t, h); h } else { t }
+    let o = rt.over_tx[x]
+    if o == NIL {
+        rt.over_tx[x] = t
+        rt.txs[t.to_u64()].overrides.push(i)
+    } else if o != t {
+        rt.merge(t, o)
+    }
+    rt.shows.push(Write { node: i, value: .Some(move value) })
+}
+
+/// Whether `v` is what node `i` holds beneath any guess.
+priv fn plasma.Runtime.beneath_is<K, V: std.Eq, S>(rt: plasma.Runtime<K, V, S>, i: u32, v: V) -> bool {
+    let x = i.to_u64()
+    if rt.nodes[x].flags & OVERRIDE != 0 && rt.truth[x] is .Some(t) { return t == v }
+    rt.values[x] == v
+}
+
+/// A write to a store leaf an action guesses at: its value beneath the
+/// guess, for when the action lands. The readers re-run, and still see the
+/// guess, as Solid's do.
+@cold
+priv fn plasma.Runtime.write_beneath<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, move value: V) {
+    rt.truth[i.to_u64()] = .Some(move value)
+    rt.insert_subs(i)
 }
 
 /// The start of a flush: optimistic values go on show, and their readers
@@ -1969,6 +2304,11 @@ priv fn plasma.Runtime.show_optimistic<K: plasma.App<V, S> + std.Storable, V: st
         let x = i.to_u64()
         let .Some(v) = std.mem.replace(mut shows[k].value, .None) else { continue }
         if rt.nodes[x].flags & (FREE | DISPOSED) != 0 || rt.over_tx[x] == NIL { continue }
+        // A guess whose action lands in this flush shows only if it is what
+        // the node holds beneath: else it would go as it came, and Solid
+        // never shows it.
+        let u = rt.over_tx[x]
+        if rt.txs[u.to_u64()].open == 0 && !rt.tx_blocked(u) && !rt.beneath_is(i, v) { continue }
         if rt.nodes[x].flags & OVERRIDE == 0 {
             // The memo's own value, for when the override ends.
             rt.nodes[x].flags |= OVERRIDE
@@ -1976,6 +2316,9 @@ priv fn plasma.Runtime.show_optimistic<K: plasma.App<V, S> + std.Storable, V: st
         }
         if rt.values[x] != v {
             rt.values[x] = move v
+            // Its readers show it now, ahead of anything that holds them.
+            let l = rt.nodes[x].subs_head
+            if rt.could_hold_any() { rt.shown_readers(i) }
             rt.insert_subs(i)
         }
     }
@@ -1991,8 +2334,6 @@ priv fn plasma.Runtime.merge_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t
     rt.txs[to].open += rt.txs[from].open
     rt.txs[from].open = 0
     for k in 0..rt.actions.len() { if rt.actions[k] == t { rt.actions[k] = into } }
-    let writes = std.mem.take(mut rt.txs[from].writes)
-    for k in 0..writes.len() { rt.txs[to].writes.push(writes[k]) }
     let overrides = std.mem.take(mut rt.txs[from].overrides)
     for k in 0..overrides.len() {
         let o = overrides[k]
@@ -2001,28 +2342,112 @@ priv fn plasma.Runtime.merge_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, t
     }
 }
 
-/// A landing's actions: the signals they wrote tell their readers (the
-/// values committed with the transaction's nodes), and each override ends,
-/// its memo re-derived on the landed world.
+/// A landing's actions: each override ends, its memo re-derived on the
+/// landed world (the signals they wrote told their readers in the
+/// transaction, `run_lane`).
 @cold
-priv fn plasma.Runtime.land_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, u: u32) {
+priv fn plasma.Runtime.land_actions<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, u: u32) {
     let ux = u.to_u64()
-    let writes = std.mem.take(mut rt.txs[ux].writes)
-    for k in 0..writes.len() {
-        let i = writes[k]
-        if rt.nodes[i.to_u64()].flags & FREE == 0 { rt.insert_subs(i) }
-    }
+    // Lists it changed the shape of hold what they did before.
+    if !rt.guessed.is_empty() { rt.land_lists(u) }
     let overrides = std.mem.take(mut rt.txs[ux].overrides)
     for k in 0..overrides.len() {
         let i = overrides[k]
         let x = i.to_u64()
         if rt.over_tx[x] != u { continue }
         rt.over_tx[x] = NIL
-        rt.truth[x] = .None
+        let truth = std.mem.replace(mut rt.truth[x], .None)
         if rt.nodes[x].flags & (FREE | DISPOSED) != 0 { continue }
         rt.nodes[x].flags &= ~OVERRIDE
-        rt.heap_insert(i)
+        if rt.nodes[x].flags & SIGNAL != 0 {
+            // A store's leaf: its own value again, and its readers re-run
+            // whatever it is, as Solid's do when a guess dissolves. A run of
+            // one of them the transaction made is void: it re-runs.
+            if truth is .Some(_) {
+                let .Some(v) = move truth else { continue }
+                rt.values[x] = move v
+            }
+            let void = if u == rt.seam_tx { PARKED | QUEUED } else { PARKED }
+            let l = rt.nodes[x].subs_head
+            while l != NIL {
+                let sub = rt.links[l.to_u64()].sub
+                if rt.nodes[sub.to_u64()].flags & EFFECT != 0 { rt.nodes[sub.to_u64()].flags &= ~void }
+                l = rt.links[l.to_u64()].next_sub
+            }
+            rt.insert_subs(i)
+        } else {
+            // A memo: the latest it derived beneath the guess (Solid's
+            // lane's). Its readers re-run if what they see changes, or if they
+            // re-ran beneath it; not if it derived that in the transaction,
+            // where they re-ran over it.
+            let told = rt.untell(i)
+            let heard = rt.nodes[x].flags & HELD != 0 && rt.tx_of[x] == u
+            rt.truth[x] = move truth
+            if heard {
+                rt.tx_of[x] = NIL
+                rt.nodes[x].flags &= ~HELD
+                rt.commit_beneath(i)
+            }
+            let truth = std.mem.replace(mut rt.truth[x], .None)
+            if truth is .Some(_) {
+                let .Some(v) = move truth else { continue }
+                let changed = rt.values[x] != v
+                rt.values[x] = move v
+                if told && !heard {
+                    rt.tell_lane(i)
+                } else if changed && !heard {
+                    rt.insert_subs(i)
+                }
+            } else {
+                rt.heap_insert(i)
+            }
+        }
     }
+}
+
+/// A guess its readers joined beneath ends: they re-run whatever it ends
+/// as, and so do the readers of a memo among them, on down (Solid's lane's
+/// members).
+@cold
+priv fn plasma.Runtime.tell_lane<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let seen: Vec<u32> = [i]
+    let at: u64 = 0
+    while at < seen.len() {
+        let n = seen[at]
+        at += 1
+        let h = rt.nodes[n.to_u64()].height
+        let l = rt.nodes[n.to_u64()].subs_head
+        while l != NIL {
+            let sub = rt.links[l.to_u64()].sub
+            l = rt.links[l.to_u64()].next_sub
+            if seen.contains(sub) { continue }
+            if rt.nodes[sub.to_u64()].height <= h { rt.raise_height(sub, h + 1) }
+            rt.heap_insert(sub)
+            if rt.nodes[sub.to_u64()].flags & (COMPUTED | EFFECT) == COMPUTED { seen.push(sub) }
+        }
+    }
+}
+
+/// Whether every reader of `i` is a render effect.
+priv fn plasma.Runtime.all_render<K, V, S>(rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    let l = rt.nodes[i.to_u64()].subs_head
+    while l != NIL {
+        if rt.nodes[rt.links[l.to_u64()].sub.to_u64()].flags & (EFFECT | RENDER) != EFFECT | RENDER { return false }
+        l = rt.links[l.to_u64()].next_sub
+    }
+    true
+}
+
+/// Whether `i` is in `told`, which it leaves.
+priv fn plasma.Runtime.untell<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) -> bool {
+    if rt.told.is_empty() { return false }
+    for k in 0..rt.told.len() {
+        if rt.told[k] == i {
+            let _ = rt.told.swap_remove(k) ?? NIL
+            return true
+        }
+    }
+    false
 }
 
 // ----- stores -----------------------------------------------------------------
@@ -2039,6 +2464,7 @@ priv fn plasma.Runtime.land_actions<K, V, S>(mut rt: plasma.Runtime<K, V, S>, u:
 /// Plain data a store is made of: a leaf value, a record or list matched by
 /// position, or a list of records matched by key (Solid's `reconcile(data,
 /// key)` keys the items that have the key; here the data says which do).
+@derive(std.Eq)
 pub enum Data<V> {
     Leaf(V)
     Tree(Vec<Data<V>>)
@@ -2074,8 +2500,20 @@ priv struct SObj<V> {
     shape: u32
     /// The projection that writes this record or list, or NIL.
     writer: u32
+    /// In an optimistic store: writes are an action's guesses, but for its
+    /// projection's own (`rt.optimistic_store`).
+    opt: bool
     generation: u32
     live: bool
+}
+
+/// A list an action changed the shape of (`action_store_push`,
+/// `action_store_remove`): what it held before, for when the action lands.
+priv struct ListGuess<V> {
+    obj: u32
+    generation: u32
+    tx: u32
+    truth: Vec<Data<V>>
 }
 
 /// A store holding `data`, which must be a record or list.
@@ -2090,9 +2528,10 @@ priv fn plasma.Runtime.new_obj<K, V, S>(mut rt: plasma.Runtime<K, V, S>) -> u32 
         rt.free_sobj.truncate(rt.free_sobj.len() - 1)
         rt.sobjs[o.to_u64()].live = true
         rt.sobjs[o.to_u64()].writer = NIL
+        rt.sobjs[o.to_u64()].opt = false
         return o
     }
-    rt.sobjs.push(SObj { slots: [], sigs: [], shape: NIL, writer: NIL, generation: 0, live: true })
+    rt.sobjs.push(SObj { slots: [], sigs: [], shape: NIL, writer: NIL, opt: false, generation: 0, live: true })
     (rt.sobjs.len() - 1).to_u32()
 }
 
@@ -2149,6 +2588,7 @@ priv fn plasma.Runtime.materialize<K: plasma.App<V, S> + std.Storable, V: std.Eq
     let .Some(data) = move d else { return NIL }
     let c2 = rt.build_obj(move data)
     rt.sobjs[c2.to_u64()].writer = rt.sobjs[ox].writer
+    rt.sobjs[c2.to_u64()].opt = rt.sobjs[ox].opt
     rt.sobjs[ox].slots[k].child = c2
     c2
 }
@@ -2286,7 +2726,7 @@ pub fn plasma.Runtime.store_len<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
 /// Write leaf `k` of `st`: held until the flush, like a signal's write.
 pub fn plasma.Runtime.store_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64, move value: V) {
     let o = rt.obj(st)
-    if o == NIL { return }
+    if o == NIL || rt.sobjs[o.to_u64()].opt && rt.not_truth(o) { return }
     rt.put_leaf(o, k, move value)
 }
 
@@ -2338,14 +2778,14 @@ priv fn plasma.Runtime.put_leaf<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
 /// list is merged into the one there by position.
 pub fn plasma.Runtime.store_put<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64, move item: Data<V>) {
     let o = rt.obj(st)
-    if o == NIL { return }
+    if o == NIL || rt.sobjs[o.to_u64()].opt && rt.not_truth(o) { return }
     rt.reconcile_slot(o, k, move item, std.u64.MAX)
 }
 
 /// Append an item to list `st`.
 pub fn plasma.Runtime.store_push<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, move item: Data<V>) {
     let o = rt.obj(st)
-    if o == NIL { return }
+    if o == NIL || rt.sobjs[o.to_u64()].opt && rt.not_truth(o) { return }
     rt.push_item(o, move item)
     rt.reshaped(o)
 }
@@ -2371,7 +2811,12 @@ priv fn plasma.Runtime.push_item<K: plasma.App<V, S> + std.Storable, V: std.Eq +
 /// of the positions they leave re-run.
 pub fn plasma.Runtime.store_remove<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, k: u64) {
     let o = rt.obj(st)
-    if o == NIL { return }
+    if o == NIL || rt.sobjs[o.to_u64()].opt && rt.not_truth(o) { return }
+    rt.remove_item(o, k)
+}
+
+/// Remove item `k` of `o`, as `store_remove`.
+priv fn plasma.Runtime.remove_item<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, k: u64) {
     let ox = o.to_u64()
     let n = rt.sobjs[ox].slots.len()
     if k >= n { return }
@@ -2475,9 +2920,300 @@ pub fn plasma.Runtime.draft_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
         return
     }
     let x = sig.to_u64()
+    if rt.nodes[x].flags & OVERRIDE != 0 {
+        rt.write_beneath(sig, move value)
+        return
+    }
     if rt.values[x] != value {
         rt.values[x] = move value
         rt.insert_subs(sig)
+    }
+}
+
+// ----- optimistic stores ----------------------------------------------------
+//
+// Solid's `createOptimisticStore`: a store whose writes are an action's
+// guesses. A guess shows from the next flush, its readers ahead of anything
+// held, and stays until the action lands; then the store is its own again,
+// and the readers of what was guessed re-run. A write that is not an action's
+// is no guess and is dropped, as in Solid, but for the writes of the store's
+// own projection: they are the store's own values, beneath any guess.
+// Guesses at one leaf or list are one transaction.
+//
+// A leaf's guess overrides its signal as an action does an optimistic memo
+// (`guess`), its own value beneath in `truth`. A list's push or removal
+// changes the list; what it held before is kept (`ListGuess`) and put back
+// by position when the action lands.
+
+/// An optimistic store holding `data`, a record or list.
+pub fn plasma.Runtime.optimistic_store<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move data: Data<V>) -> Store {
+    rt.want_async()
+    let o = rt.build_obj(move data)
+    rt.sobjs[o.to_u64()].opt = true
+    Store { index: o, generation: rt.sobjs[o.to_u64()].generation }
+}
+
+/// An optimistic store a projection writes (Solid's `createOptimisticStore`
+/// over a function): its writes are the store's own values, beneath any
+/// guess.
+pub fn plasma.Runtime.optimistic_projection<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, move kind: K, move data: Data<V>) -> Store {
+    rt.want_async()
+    let o = rt.build_obj(move data)
+    rt.sobjs[o.to_u64()].opt = true
+    let i = rt.alloc(COMPUTED, .Some(move kind), std.Default.default<V>())
+    while rt.proj.len() <= i.to_u64() { rt.proj.push(NIL) }
+    rt.proj[i.to_u64()] = o
+    rt.set_writer(o, i)
+    rt.recompute(i)
+    Store { index: o, generation: rt.sobjs[o.to_u64()].generation }
+}
+
+/// A write to optimistic record or list `o` that is no guess and not its
+/// projection's: dropped.
+@cold
+priv fn plasma.Runtime.not_truth<K, V, S>(rt: plasma.Runtime<K, V, S>, o: u32) -> bool {
+    let w = rt.sobjs[o.to_u64()].writer
+    w == NIL || rt.observer != w
+}
+
+/// Action `a`'s guess at leaf `k` of optimistic `st`.
+pub fn plasma.Runtime.action_store_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, a: Action, st: Store, k: u64, move value: V) {
+    let o = rt.obj(st)
+    let t = rt.action_tx(a)
+    if o == NIL || t == NIL || !rt.sobjs[o.to_u64()].opt || k >= rt.sobjs[o.to_u64()].slots.len() || !rt.is_leaf(o, k) { return }
+    let sig = rt.slot_sig(o, k)
+    rt.grow_async(sig)
+    rt.nodes[sig.to_u64()].flags |= OPTIMISTIC
+    rt.guess(t, sig, move value)
+}
+
+/// Action `a`'s guess: `item` at the end of optimistic list `st`.
+pub fn plasma.Runtime.action_store_push<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, a: Action, st: Store, move item: Data<V>) {
+    let o = rt.obj(st)
+    let t = rt.action_tx(a)
+    if o == NIL || t == NIL || !rt.sobjs[o.to_u64()].opt { return }
+    rt.guess_list(t, o)
+    rt.push_item(o, move item)
+    rt.reshaped(o)
+}
+
+/// Action `a`'s guess: item `k` of optimistic list `st` gone.
+pub fn plasma.Runtime.action_store_remove<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, a: Action, st: Store, k: u64) {
+    let o = rt.obj(st)
+    let t = rt.action_tx(a)
+    if o == NIL || t == NIL || !rt.sobjs[o.to_u64()].opt || k >= rt.sobjs[o.to_u64()].slots.len() { return }
+    rt.guess_list(t, o)
+    rt.remove_item(o, k)
+}
+
+/// Transaction `t` changes the shape of list `o`: the first such guess
+/// keeps what it holds; one transaction for all of them. Its readers show
+/// the guess ahead of anything held.
+@cold
+priv fn plasma.Runtime.guess_list<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, t: u32, o: u32) {
+    let ox = o.to_u64()
+    rt.shown_obj(o)
+    // Its length's readers hear first, as Solid's.
+    let shape = rt.sobjs[ox].shape
+    if shape != NIL { rt.insert_subs(shape) }
+    let g = rt.sobjs[ox].generation
+    for k in 0..rt.guessed.len() {
+        if rt.guessed[k].obj == o && rt.guessed[k].generation == g {
+            let u = rt.guessed[k].tx
+            if u != t { rt.merge(t, u) }
+            return
+        }
+    }
+    let truth = rt.obj_items(o)
+    rt.guessed.push(ListGuess { obj: o, generation: g, tx: t, truth })
+}
+
+/// The readers of `o`'s shape and positions show what a guess makes of
+/// them, ahead of anything held.
+priv fn plasma.Runtime.shown_obj<K, V, S>(mut rt: plasma.Runtime<K, V, S>, o: u32) {
+    let ox = o.to_u64()
+    let shape = rt.sobjs[ox].shape
+    if shape != NIL { rt.shown_readers(shape) }
+    for k in 0..rt.sobjs[ox].sigs.len() {
+        let sig = rt.sobjs[ox].sigs[k]
+        if sig != NIL { rt.shown_readers(sig) }
+    }
+}
+
+/// The readers of guessed node `i` show the guess now, ahead of anything
+/// that holds them (`mark_shown`). An effect that is not held and reads
+/// nothing else that could hold it (a computation, or a held or pending
+/// node) shows it as it is: it is left unmarked, so no verdict table grows.
+priv fn plasma.Runtime.shown_readers<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32) {
+    let l = rt.nodes[i.to_u64()].subs_head
+    while l != NIL {
+        let sub = rt.links[l.to_u64()].sub
+        l = rt.links[l.to_u64()].next_sub
+        if rt.could_hold(sub, i) { rt.mark_shown(sub) }
+    }
+}
+
+/// Whether anything could hold a reader of a guess now: a flight, a write
+/// staged this round, or a transaction holding nodes.
+priv fn plasma.Runtime.could_hold_any<K, V, S>(rt: plasma.Runtime<K, V, S>) -> bool {
+    if rt.flying != 0 || !rt.stage_list.is_empty() { return true }
+    for t in 0..rt.txs.len() {
+        if rt.txs[t].live && !rt.txs[t].nodes.is_empty() { return true }
+    }
+    false
+}
+
+priv fn plasma.Runtime.could_hold<K, V, S>(rt: plasma.Runtime<K, V, S>, sub: u32, i: u32) -> bool {
+    let f = rt.nodes[sub.to_u64()].flags
+    if f & HELD != 0 || f & EFFECT == 0 { return true }
+    let l = rt.nodes[sub.to_u64()].deps_head
+    while l != NIL {
+        let d = rt.links[l.to_u64()].dep
+        if d != i && rt.nodes[d.to_u64()].flags & (COMPUTED | HELD | PENDING) != 0 { return true }
+        l = rt.links[l.to_u64()].next_dep
+    }
+    false
+}
+
+/// What `o` holds, as data: each leaf's own value (beneath a guess).
+priv fn plasma.Runtime.obj_items<K, V: std.Clone + std.Default, S>(rt: plasma.Runtime<K, V, S>, o: u32) -> Vec<Data<V>> {
+    let ox = o.to_u64()
+    let out: Vec<Data<V>> = []
+    for k in 0..rt.sobjs[ox].slots.len() {
+        let c = rt.sobjs[ox].slots[k].child
+        if c != NIL {
+            out.push(.Tree(rt.obj_items(c)))
+        } else if rt.sobjs[ox].slots[k].raw {
+            if rt.sobjs[ox].slots[k].data is .Some(d) { out.push(d.clone()) } else { out.push(.Tree([])) }
+        } else {
+            let sig = rt.sig_at(o, k)
+            if sig != NIL && rt.nodes[sig.to_u64()].flags & OVERRIDE != 0 && rt.truth[sig.to_u64()] is .Some(v) {
+                out.push(.Leaf(v.clone()))
+            } else {
+                out.push(.Leaf(rt.leaf_value(o, k)))
+            }
+        }
+    }
+    out
+}
+
+/// The guess at list `o`'s shape, an index into `guessed`, or NIL.
+priv fn plasma.Runtime.guess_of<K, V, S>(rt: plasma.Runtime<K, V, S>, o: u32) -> u32 {
+    let g = rt.sobjs[o.to_u64()].generation
+    for k in 0..rt.guessed.len() {
+        if rt.guessed[k].obj == o && rt.guessed[k].generation == g { return k.to_u32() }
+    }
+    NIL
+}
+
+/// The store's own data for list `o`, which an action changed the shape of:
+/// it waits beneath the guess, whose readers re-run and still see it, as
+/// Solid's do.
+@cold
+priv fn plasma.Runtime.list_beneath<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, move data: Data<V>) {
+    let k = rt.guess_of(o).to_u64()
+    if data is .Keyed(_) {
+        let .Keyed(xs) = move data else { return }
+        rt.guessed[k].truth = move xs
+    } else if data is .Tree(_) {
+        let .Tree(xs) = move data else { return }
+        rt.guessed[k].truth = move xs
+    } else {
+        return
+    }
+    rt.obj_readers(o, 0)
+}
+
+/// Each reader of `o`'s shape and positions re-runs; with `void` set, a run
+/// of one that is queued or held is dropped first.
+priv fn plasma.Runtime.obj_readers<K, V, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, void: u32) {
+    let ox = o.to_u64()
+    let shape = rt.sobjs[ox].shape
+    if shape != NIL { rt.void_readers(shape, void) }
+    for k in 0..rt.sobjs[ox].sigs.len() {
+        let sig = rt.sobjs[ox].sigs[k]
+        if sig != NIL { rt.void_readers(sig, void) }
+    }
+    if void != 0 { return }
+    if shape != NIL { rt.insert_subs(shape) }
+    for k in 0..rt.sobjs[ox].sigs.len() {
+        let sig = rt.sobjs[ox].sigs[k]
+        if sig != NIL { rt.insert_subs(sig) }
+    }
+}
+
+priv fn plasma.Runtime.void_readers<K, V, S>(mut rt: plasma.Runtime<K, V, S>, i: u32, void: u32) {
+    if void == 0 { return }
+    let l = rt.nodes[i.to_u64()].subs_head
+    while l != NIL {
+        let sub = rt.links[l.to_u64()].sub
+        if rt.nodes[sub.to_u64()].flags & EFFECT != 0 { rt.nodes[sub.to_u64()].flags &= ~void }
+        l = rt.links[l.to_u64()].next_sub
+    }
+}
+
+/// Transaction `u` lands: the lists it changed the shape of hold what they
+/// did before (or what came beneath since), by position. A run of a reader
+/// the transaction made is void; what changes tells its readers.
+@cold
+priv fn plasma.Runtime.land_lists<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, u: u32) {
+    let k = 0
+    while k < rt.guessed.len() {
+        if rt.guessed[k].tx != u {
+            k += 1
+            continue
+        }
+        let g = rt.guessed.remove(k) ?? ListGuess { obj: NIL, generation: 0, tx: NIL, truth: [] }
+        let o = g.obj
+        if o == NIL || !rt.sobjs[o.to_u64()].live || rt.sobjs[o.to_u64()].generation != g.generation { continue }
+        rt.obj_readers(o, if u == rt.seam_tx { PARKED | QUEUED } else { PARKED })
+        rt.restore_items(o, move g.truth)
+    }
+}
+
+/// `o` holds `items` again, position by position: a record or list still
+/// at its position keeps its signals.
+priv fn plasma.Runtime.restore_items<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, move items: Vec<Data<V>>) {
+    let ox = o.to_u64()
+    let n = items.len()
+    let live = rt.sobjs[ox].slots.len()
+    // A new arrangement tells its length's readers (this is a landing),
+    // first, as Solid's.
+    let shape = rt.sobjs[ox].shape
+    if shape != NIL && (live != n || rt.obj_items(o) != items) { rt.insert_subs(shape) }
+    for k in 0..n {
+        let item = std.mem.replace(mut items[k], .Tree([]))
+        if k >= live {
+            rt.push_item(o, move item)
+            continue
+        }
+        if item is .Leaf(_) {
+            let .Leaf(v) = move item else { continue }
+            rt.put_leaf(o, k, move v)
+            continue
+        }
+        let c = rt.materialize(o, k)
+        if c != NIL {
+            let xs: Vec<Data<V>> = []
+            if item is .Keyed(_) {
+                let .Keyed(ys) = move item else { continue }
+                xs = move ys
+            } else {
+                let .Tree(ys) = move item else { continue }
+                xs = move ys
+            }
+            rt.restore_items(c, move xs)
+        } else {
+            rt.clear_slot(o, k)
+            rt.sobjs[ox].slots[k].data = .Some(move item)
+            rt.sobjs[ox].slots[k].raw = true
+            rt.slot_moved(o, k)
+        }
+    }
+    if live > n {
+        for j in n..live { rt.clear_slot(o, j) }
+        rt.sobjs[ox].slots.truncate(n)
+        rt.past_end(o, n)
     }
 }
 
@@ -2492,7 +3228,7 @@ pub fn plasma.Runtime.draft_set<K: plasma.App<V, S> + std.Storable, V: std.Eq + 
 /// slot `key`.
 pub fn plasma.Runtime.reconcile<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, st: Store, move data: Data<V>, key: u64) {
     let o = rt.obj(st)
-    if o == NIL { return }
+    if o == NIL || rt.sobjs[o.to_u64()].opt && rt.not_truth(o) { return }
     rt.reconcile_obj(o, move data, key)
 }
 
@@ -2556,6 +3292,11 @@ priv fn plasma.Runtime.slot_key<K, V: std.Clone + std.Default, S>(rt: plasma.Run
 }
 
 priv fn plasma.Runtime.reconcile_obj<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable + std.Hash, S>(mut rt: plasma.Runtime<K, V, S>, o: u32, move data: Data<V>, key: u64) {
+    // A list an action changed the shape of: the data goes beneath.
+    if !rt.guessed.is_empty() && rt.guess_of(o) != NIL {
+        rt.list_beneath(o, move data)
+        return
+    }
     if data is .Keyed(_) {
         let .Keyed(xs) = move data else { return }
         rt.reconcile_keyed(o, move xs, key)

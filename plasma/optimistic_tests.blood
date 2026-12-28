@@ -123,3 +123,164 @@ test "a landing that changes nothing the action showed reverts the memo" {
     assert w.rt.get(w.opt) == 0
     assert w.rt.state.applied == [1007, 2007, 9007, 1000, 2000, 9000]
 }
+
+// What readers apply when the memo's source changes beneath a guess, against
+// @solidjs/signals 2.0.4 (bench/oracle/opt-beneath.mjs): a shape says what
+// reads the memo, in order (r a render effect, u a user effect, m a memo
+// over it and a render effect over that); steps, space-separated: g<v> an
+// action guesses v and waits, c<v> count = v outside any action, d the
+// oldest waiting action ends.
+priv const BENEATH: [str; 40] = [
+    "rru g101 d : 1000 2000 9000 / 1101 2101 9101 / 1000 2000 9000",
+    "rru g101 c5 d : 1000 2000 9000 / 1101 2101 9101 /  / 1005 2005 9005",
+    "rru g101 c101 d : 1000 2000 9000 / 1101 2101 9101 /  / ",
+    "rru g101 c5 c101 d : 1000 2000 9000 / 1101 2101 9101 /  /  / 1101 2101 9101",
+    "rru g101 c5 c0 d : 1000 2000 9000 / 1101 2101 9101 /  /  / 1000 2000 9000",
+    "rru g101 c5 c6 d : 1000 2000 9000 / 1101 2101 9101 /  /  / 1006 2006 9006",
+    "rru g101 g102 c5 d d : 1000 2000 9000 / 1101 2101 9101 / 1102 2102 9102 /  /  / 1005 2005 9005",
+    "rru g101 c5 g102 d d : 1000 2000 9000 / 1101 2101 9101 /  / 1102 2102 9102 /  / 1005 2005 9005",
+    "rru g101 c5 d g102 c7 d : 1000 2000 9000 / 1101 2101 9101 /  / 1005 2005 9005 / 1102 2102 9102 /  / 1007 2007 9007",
+    "rru g101 c5 c5 d : 1000 2000 9000 / 1101 2101 9101 /  /  / 1005 2005 9005",
+    "r g101 d : 1000 / 1101 / 1000",
+    "r g101 c5 d : 1000 / 1101 / 1101 / 1005",
+    "r g101 c101 d : 1000 / 1101 /  / ",
+    "r g101 c5 c101 d : 1000 / 1101 / 1101 /  / 1101",
+    "r g101 c5 c0 d : 1000 / 1101 / 1101 /  / 1000",
+    "r g101 c5 c6 d : 1000 / 1101 / 1101 /  / 1006",
+    "r g101 g102 c5 d d : 1000 / 1101 / 1102 / 1102 /  / 1005",
+    "r g101 c5 g102 d d : 1000 / 1101 / 1101 / 1102 /  / 1005",
+    "r g101 c5 d g102 c7 d : 1000 / 1101 / 1101 / 1005 / 1102 / 1102 / 1007",
+    "r g101 c5 c5 d : 1000 / 1101 / 1101 /  / 1005",
+    "rr g101 d : 1000 2000 / 1101 2101 / 1000 2000",
+    "rr g101 c5 d : 1000 2000 / 1101 2101 / 1101 2101 / 1005 2005",
+    "rr g101 c101 d : 1000 2000 / 1101 2101 /  / ",
+    "rr g101 c5 c101 d : 1000 2000 / 1101 2101 / 1101 2101 /  / 1101 2101",
+    "rr g101 c5 c0 d : 1000 2000 / 1101 2101 / 1101 2101 /  / 1000 2000",
+    "rr g101 c5 c6 d : 1000 2000 / 1101 2101 / 1101 2101 /  / 1006 2006",
+    "rr g101 g102 c5 d d : 1000 2000 / 1101 2101 / 1102 2102 / 1102 2102 /  / 1005 2005",
+    "rr g101 c5 g102 d d : 1000 2000 / 1101 2101 / 1101 2101 / 1102 2102 /  / 1005 2005",
+    "rr g101 c5 d g102 c7 d : 1000 2000 / 1101 2101 / 1101 2101 / 1005 2005 / 1102 2102 / 1102 2102 / 1007 2007",
+    "rr g101 c5 c5 d : 1000 2000 / 1101 2101 / 1101 2101 /  / 1005 2005",
+    "rm g101 d : 1000 2000 / 1101 2101 / 1000 2000",
+    "rm g101 c5 d : 1000 2000 / 1101 2101 /  / 1005 2005",
+    "rm g101 c101 d : 1000 2000 / 1101 2101 /  / ",
+    "rm g101 c5 c101 d : 1000 2000 / 1101 2101 /  /  / 1101 2101",
+    "rm g101 c5 c0 d : 1000 2000 / 1101 2101 /  /  / 1000 2000",
+    "rm g101 c5 c6 d : 1000 2000 / 1101 2101 /  /  / 1006 2006",
+    "rm g101 g102 c5 d d : 1000 2000 / 1101 2101 / 1102 2102 /  /  / 1005 2005",
+    "rm g101 c5 g102 d d : 1000 2000 / 1101 2101 /  / 1102 2102 /  / 1005 2005",
+    "rm g101 c5 d g102 c7 d : 1000 2000 / 1101 2101 /  / 1005 2005 / 1102 2102 /  / 1007 2007",
+    "rm g101 c5 c5 d : 1000 2000 / 1101 2101 /  /  / 1005 2005",
+]
+
+priv fn beneath_run(shape: str, steps: str) -> str {
+    let rt = plasma.Runtime.new<Opt, i64, Log>(Log { applied: [] })
+    let count = rt.signal(0)
+    let opt = rt.optimistic(.Of(count))
+    let sh = shape.clone()
+    rt.root { rt, move _owner =>
+        let k: i64 = 0
+        for j in 0..std.text.len(sh) {
+            let ch = std.text.byte(sh, j)
+            if ch == 114 {
+                rt.render_effect(.Render { k, src: opt })
+                k += 1
+            } else if ch == 109 {
+                let m = rt.memo(.Of(opt))
+                rt.render_effect(.Render { k, src: m })
+                k += 1
+            } else {
+                rt.effect(.User(opt))
+            }
+        }
+    }
+    rt.flush()
+    let out = applied_now(mut rt)
+    let waits: Vec<plasma.Action> = []
+    let parts = steps.split(" ")
+    for j in 0..parts.len() {
+        let st = parts[j].clone()
+        let ch = std.text.byte(st, 0)
+        if ch == 103 {
+            let a = rt.action()
+            rt.action_set(a, opt, number_in(st))
+            waits.push(a)
+        } else if ch == 99 {
+            rt.set(count, number_in(st))
+        } else if waits.len() != 0 {
+            let a = waits.remove(0) ?? plasma.Action { index: 0, generation: 0 }
+            rt.action_done(a)
+        }
+        rt.flush()
+        out = "${out} / ${applied_now(mut rt)}"
+    }
+    out
+}
+
+/// The number after a step's letter.
+priv fn number_in(st: str) -> i64 {
+    let v: i64 = 0
+    for j in 1..std.text.len(st) { v = v * 10 + (std.text.byte(st, j) - 48).to_i64() }
+    v
+}
+
+priv fn applied_now(mut rt: plasma.Runtime<Opt, i64, Log>) -> str {
+    let log = std.mem.take(mut rt.state.applied)
+    let out = ""
+    for k in 0..log.len() { out = if k == 0 { "${log[k]}" } else { "${out} ${log[k]}" } }
+    out
+}
+
+priv fn beneath_same(key: str) -> bool {
+    for r in 0..BENEATH.len() {
+        let row = BENEATH[r]
+        let colon = std.text.find_sub_in(row, 0, std.text.len(row), " : ") ?? 0
+        if row[0..colon] == key {
+            let sp = std.text.find_sub_in(key, 0, std.text.len(key), " ") ?? 0
+            let got = beneath_run(key[0..sp].clone(), key[(sp + 1)..std.text.len(key)].clone())
+            return got == row[(colon + 3)..std.text.len(row)]
+        }
+    }
+    false
+}
+
+test "beneath a guess, rru g101 d, as Solid's" { assert beneath_same("rru g101 d") }
+test "beneath a guess, rru g101 c5 d, as Solid's" { assert beneath_same("rru g101 c5 d") }
+test "beneath a guess, rru g101 c101 d, as Solid's" { assert beneath_same("rru g101 c101 d") }
+test "beneath a guess, rru g101 c5 c101 d, as Solid's" { assert beneath_same("rru g101 c5 c101 d") }
+test "beneath a guess, rru g101 c5 c0 d, as Solid's" { assert beneath_same("rru g101 c5 c0 d") }
+test "beneath a guess, rru g101 c5 c6 d, as Solid's" { assert beneath_same("rru g101 c5 c6 d") }
+test "beneath a guess, rru g101 g102 c5 d d, as Solid's" { assert beneath_same("rru g101 g102 c5 d d") }
+test "beneath a guess, rru g101 c5 g102 d d, as Solid's" { assert beneath_same("rru g101 c5 g102 d d") }
+test "beneath a guess, rru g101 c5 d g102 c7 d, as Solid's" { assert beneath_same("rru g101 c5 d g102 c7 d") }
+test "beneath a guess, rru g101 c5 c5 d, as Solid's" { assert beneath_same("rru g101 c5 c5 d") }
+test "beneath a guess, r g101 d, as Solid's" { assert beneath_same("r g101 d") }
+test "beneath a guess, r g101 c5 d, as Solid's" { assert beneath_same("r g101 c5 d") }
+test "beneath a guess, r g101 c101 d, as Solid's" { assert beneath_same("r g101 c101 d") }
+test "beneath a guess, r g101 c5 c101 d, as Solid's" { assert beneath_same("r g101 c5 c101 d") }
+test "beneath a guess, r g101 c5 c0 d, as Solid's" { assert beneath_same("r g101 c5 c0 d") }
+test "beneath a guess, r g101 c5 c6 d, as Solid's" { assert beneath_same("r g101 c5 c6 d") }
+test "beneath a guess, r g101 g102 c5 d d, as Solid's" { assert beneath_same("r g101 g102 c5 d d") }
+test "beneath a guess, r g101 c5 g102 d d, as Solid's" { assert beneath_same("r g101 c5 g102 d d") }
+test "beneath a guess, r g101 c5 d g102 c7 d, as Solid's" { assert beneath_same("r g101 c5 d g102 c7 d") }
+test "beneath a guess, r g101 c5 c5 d, as Solid's" { assert beneath_same("r g101 c5 c5 d") }
+test "beneath a guess, rr g101 d, as Solid's" { assert beneath_same("rr g101 d") }
+test "beneath a guess, rr g101 c5 d, as Solid's" { assert beneath_same("rr g101 c5 d") }
+test "beneath a guess, rr g101 c101 d, as Solid's" { assert beneath_same("rr g101 c101 d") }
+test "beneath a guess, rr g101 c5 c101 d, as Solid's" { assert beneath_same("rr g101 c5 c101 d") }
+test "beneath a guess, rr g101 c5 c0 d, as Solid's" { assert beneath_same("rr g101 c5 c0 d") }
+test "beneath a guess, rr g101 c5 c6 d, as Solid's" { assert beneath_same("rr g101 c5 c6 d") }
+test "beneath a guess, rr g101 g102 c5 d d, as Solid's" { assert beneath_same("rr g101 g102 c5 d d") }
+test "beneath a guess, rr g101 c5 g102 d d, as Solid's" { assert beneath_same("rr g101 c5 g102 d d") }
+test "beneath a guess, rr g101 c5 d g102 c7 d, as Solid's" { assert beneath_same("rr g101 c5 d g102 c7 d") }
+test "beneath a guess, rr g101 c5 c5 d, as Solid's" { assert beneath_same("rr g101 c5 c5 d") }
+test "beneath a guess, rm g101 d, as Solid's" { assert beneath_same("rm g101 d") }
+test "beneath a guess, rm g101 c5 d, as Solid's" { assert beneath_same("rm g101 c5 d") }
+test "beneath a guess, rm g101 c101 d, as Solid's" { assert beneath_same("rm g101 c101 d") }
+test "beneath a guess, rm g101 c5 c101 d, as Solid's" { assert beneath_same("rm g101 c5 c101 d") }
+test "beneath a guess, rm g101 c5 c0 d, as Solid's" { assert beneath_same("rm g101 c5 c0 d") }
+test "beneath a guess, rm g101 c5 c6 d, as Solid's" { assert beneath_same("rm g101 c5 c6 d") }
+test "beneath a guess, rm g101 g102 c5 d d, as Solid's" { assert beneath_same("rm g101 g102 c5 d d") }
+test "beneath a guess, rm g101 c5 g102 d d, as Solid's" { assert beneath_same("rm g101 c5 g102 d d") }
+test "beneath a guess, rm g101 c5 d g102 c7 d, as Solid's" { assert beneath_same("rm g101 c5 d g102 c7 d") }
+test "beneath a guess, rm g101 c5 c5 d, as Solid's" { assert beneath_same("rm g101 c5 c5 d") }
