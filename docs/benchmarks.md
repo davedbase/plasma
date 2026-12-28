@@ -70,18 +70,19 @@ Where Plasma is closest to Solid:
 
 ## js-framework-benchmark
 
-[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), Solid 1 and the benchmark's vanillajs baseline, in headless Chrome 159.
+[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), Solid 1 and the benchmark's vanillajs baseline, in headless Chrome 159. Each figure is the median of three full runs of the harness.
 
 | | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| Duration, weighted geometric mean of nine | 1.05 | 1.13 | 1.20 | 1.11 | 0.93× |
-| Clear rows | 27.2 ms | 45.1 ms | 31.1 ms | 45.9 ms | 1.48× |
-| Memory after 1,000 rows | 1.86 MB | 2.67 MB | 2.90 MB | 4.49 MB with Wasm memory | 1.55× |
+| Duration, weighted geometric mean of nine | 1.01 | 1.10 | 1.11 | 1.05 | 0.95× |
+| Partial update | 44.7 ms | 45.7 ms | 48.7 ms | 42.5 ms | 0.87× |
+| Clear rows | 27.2 ms | 35.0 ms | 30.1 ms | 30.3 ms | 1.01× |
+| Memory after 1,000 rows | 1.87 MB | 2.67 MB | 2.90 MB | 4.49 MB with Wasm memory | 1.55× |
 | Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.0 KB | 1.43× |
-| First paint | 61.8 ms | 55.9 ms | 132 ms | 212 ms | 1.60× |
+| First paint | 61.8 ms | 57.8 ms | 132 ms | 212 ms | 1.60× |
 
-- **Fastest of the four** at partial update and remove row, and within 3% of vanillajs at select.
-- **Clear rows** is Plasma's slowest. The harness slows the CPU 4× for it, which magnifies script time.
+- **Ahead of Solid 2 or within 1% on all nine.** Fastest of the four at partial update, and level with vanillajs at remove row.
+- **Three runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm.
 - **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 2.625 MB after 1,000 rows, the same after they are cleared.
 - **First paint** waits for the Wasm module to compile and the app to render.
 

@@ -2,14 +2,16 @@
 // with Plasma in it: its own harness, at a pinned commit, runs Plasma's
 // entry beside Solid's and the benchmark's vanillajs baseline.
 //
-//   node run.mjs                 setup, build, bench, table
+//   node run.mjs                 setup, build, bench (3 runs), table
 //   node run.mjs setup           fetch the harness into upstream/ and install it
 //   node run.mjs build           build Plasma from source, put the entries in, build them
-//   node run.mjs bench [opts]    start the harness's server and run its benchmarks, then memory
+//   node run.mjs bench [opts]    start the harness's server, run its benchmarks (each run
+//                                archived in results/run-N), then Plasma's Wasm memory
 //   node run.mjs memory          Plasma's Wasm memory after the memory benchmarks' steps
-//   node run.mjs table           results as markdown, into results/ (raw JSON beside it)
+//   node run.mjs table           results/results.md: each figure the median over the runs
 //
-// bench options, passed on to the harness: --count N (runs per benchmark;
+// bench options: --runs N (whole runs of the harness; default 1, 3 for a bare
+// `node run.mjs`). Passed on to the harness: --count N (runs per benchmark;
 // the harness's default is 15 for CPU), --benchmark ID... (e.g. 01_ 04_),
 // --framework keyed/NAME... (default: every framework below).
 // CHROME_BIN picks the browser (default: google-chrome on the PATH).
@@ -186,15 +188,42 @@ const STARTUP = [
   ["43_first-paint", "first paint", "ms"],
 ];
 
-function table() {
-  const dir = join(upstream, "webdriver-ts", "results");
+// The results of each archived run (results/run-N), or else the harness's
+// own results folder: framework name -> benchmark id -> that run's stats.
+function readRun(dir) {
   const byName = new Map();
-  for (const file of readdirSync(dir).filter((f) => f.endsWith(".json"))) {
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".json") && f.includes("-keyed_"))) {
     const r = JSON.parse(readFileSync(join(dir, file), "utf8"));
     const name = r.framework.replace(/-keyed$/, "");
     if (!FRAMEWORKS.some((f) => name === f || name.startsWith(`${f}-v`))) continue;
     if (!byName.has(name)) byName.set(name, {});
     byName.get(name)[r.benchmark] = r.values.total ?? r.values.DEFAULT;
+  }
+  return byName;
+}
+
+const runDirs = () =>
+  existsSync(results)
+    ? readdirSync(results)
+        .filter((d) => /^run-\d+$/.test(d))
+        .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)))
+        .map((d) => join(results, d))
+    : [];
+
+function table() {
+  const dirs = runDirs();
+  const runs = (dirs.length ? dirs : [join(upstream, "webdriver-ts", "results")]).map(readRun);
+  // Each benchmark's figure is the median over the runs of the harness's
+  // median, as the core's driver takes the median of its runs.
+  const byName = new Map();
+  for (const name of new Set(runs.flatMap((r) => [...r.keys()]))) {
+    const out = {};
+    for (const id of new Set(runs.flatMap((r) => Object.keys(r.get(name) ?? {})))) {
+      const ms = runs.map((r) => r.get(name)?.[id]?.median).filter((v) => v !== undefined).sort((a, b) => a - b);
+      const h = ms.length >> 1;
+      out[id] = { median: ms.length % 2 ? ms[h] : (ms[h - 1] + ms[h]) / 2, runs: ms.length };
+    }
+    byName.set(name, out);
   }
   const order = (n) => FRAMEWORKS.findIndex((f) => n === f || n.startsWith(`${f}-v`));
   const names = [...byName.keys()].sort((a, b) => order(a) - order(b));
@@ -204,7 +233,8 @@ function table() {
   const fmt = (v) => (v >= 100 ? v.toFixed(0) : v.toFixed(1));
   const ratio = (row) => (row[plasma] && row[solid2] ? `${(row[plasma] / row[solid2]).toFixed(2)}×` : "");
 
-  let md = "Duration, median ms (factor against the fastest here):\n\n" + head("Benchmark");
+  const over = runs.length > 1 ? `, the median of ${runs.length} runs of the harness` : "";
+  let md = `Duration, median ms${over} (factor against the fastest here):\n\n` + head("Benchmark");
   const logs = Object.fromEntries(names.map((n) => [n, 0]));
   let weights = 0;
   for (const [id, label, w] of CPU) {
@@ -245,21 +275,68 @@ function table() {
     }
   }
   mkdirSync(results, { recursive: true });
-  for (const n of names) {
-    for (const file of readdirSync(dir).filter((f) => f.startsWith(`${n}-keyed_`))) {
-      cpSync(join(dir, file), join(results, file));
-    }
-  }
   writeFileSync(join(results, "results.md"), md);
   console.log(md);
 }
 
-const [step = "all", ...extra] = process.argv.slice(2);
+// The result files a run should have written, for the --benchmark filter
+// it was given (as the harness filters: an id containing an argument).
+function expected(filters) {
+  const ids = [...CPU, ...MEM, ...STARTUP].map(([id]) => id);
+  const asRun = (id) => (id.startsWith("4") ? "40_sizes" : id);
+  return filters.length ? ids.filter((id) => filters.some((f) => asRun(id).toLowerCase().includes(f))) : ids;
+}
+
+// Runs the harness `count` times. After each run, a benchmark that failed
+// (the harness reading Chrome's trace back can fail) is run again once, and
+// the run's results are archived in results/run-N.
+async function bench(extra, count) {
+  const dir = join(upstream, "webdriver-ts", "results");
+  const fi = extra.indexOf("--framework");
+  const names = fi >= 0 ? extra.slice(fi + 1).filter((a) => a.startsWith("keyed/")).map((a) => a.slice(6)) : FRAMEWORKS;
+  const bi = extra.indexOf("--benchmark");
+  const filters = bi >= 0 ? extra.slice(bi + 1).filter((a) => !a.startsWith("--") && !a.startsWith("keyed/")) : [];
+  const want = expected(filters);
+  for (let k = 0; k < count; k++) {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const attempt = (args) => {
+      try {
+        harness(args);
+      } catch {
+        console.log("the harness reported failures; what is missing runs again");
+      }
+    };
+    attempt(extra);
+    if (extra.includes("--smoketest")) continue;
+    const have = readRun(dir);
+    const missing = names.flatMap((n) => {
+      const got = [...have].find(([name]) => name === n || name.startsWith(`${n}-v`))?.[1] ?? {};
+      return want.filter((id) => !got[id]).map((id) => [n, id.startsWith("4") ? "40_" : id]);
+    });
+    if (missing.length) {
+      const fws = [...new Set(missing.map(([n]) => `keyed/${n}`))];
+      const ids = [...new Set(missing.map(([, id]) => id))];
+      console.log("running again:", fws, ids);
+      attempt(["--framework", ...fws, "--benchmark", ...ids]);
+    }
+    const n = runDirs().length + 1;
+    const out = join(results, `run-${n}`);
+    mkdirSync(out, { recursive: true });
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".json"))) cpSync(join(dir, file), join(out, file));
+    console.log(`archived ${out}`);
+  }
+}
+
+const [step = "all", ...rest] = process.argv.slice(2);
+const ri = rest.indexOf("--runs");
+const count = ri >= 0 ? Number(rest[ri + 1]) : step === "all" ? 3 : 1;
+const extra = ri >= 0 ? [...rest.slice(0, ri), ...rest.slice(ri + 2)] : rest;
 if (step === "setup" || step === "all") setup();
 if (step === "build" || step === "all") build();
 if (step === "bench" || step === "all") {
   await withServer(async () => {
-    harness(step === "all" ? [] : extra);
+    await bench(step === "all" ? [] : extra, count);
     if (!extra.includes("--smoketest")) await wasmMemory();
   });
 }
