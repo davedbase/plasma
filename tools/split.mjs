@@ -66,7 +66,29 @@ try {
 }
 
 const tmp = mkdtempSync(join(process.env.PLASMA_TMP ?? tmpdir(), "plasma-split-"));
+// Each browser runs in its own process group (see launch); a group is
+// signalled whole, and gives false once no process is left in it.
 const browsers = new Set();
+const signalGroup = (chrome, signal) => {
+  try {
+    process.kill(-chrome.pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const cleanup = () => {
+  if ([...browsers].filter((c) => signalGroup(c, "SIGKILL")).length)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // a moment for them to go
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+};
+// Stopped by a signal, it still removes its folder. Killed outright, it can't,
+// but its browser exits with it (see launch).
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+  process.once(signal, () => {
+    cleanup();
+    process.kill(process.pid, signal);
+  });
 try {
   const instrumented = join(tmp, "instrumented.wasm");
   run("--instrument", ...FEATURES, input, "-o", instrumented);
@@ -99,8 +121,7 @@ try {
   console.error(`split: ${e.stderr?.trim() || e.message}`);
   process.exitCode = 1;
 } finally {
-  for (const c of browsers) c.kill();
-  rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  cleanup();
 }
 
 // Loads `page` in a fresh headless Chrome, answering its module's request
@@ -157,12 +178,24 @@ async function profile(page, body) {
 }
 
 // A minimal DevTools client for a fresh headless Chrome (as bench/web/cdp.mjs,
-// with event handlers).
+// with event handlers). The browser holds a DevTools pipe to this process
+// (--remote-debugging-pipe), unused but for this: it quits when the pipe
+// closes, so it never outlives the run, even one that is killed. It runs in
+// its own process group, so that close() can wait for all of its processes:
+// its network service writes to the profile for a few ms after the main one
+// exits.
 async function launch() {
   const profileDir = mkdtempSync(join(tmp, "chrome-"));
-  const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", `--user-data-dir=${profileDir}`, "--remote-debugging-port=0", "about:blank"], { stdio: "ignore" });
+  const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", `--user-data-dir=${profileDir}`, "--remote-debugging-port=0", "--remote-debugging-pipe", "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], detached: true });
   browsers.add(chrome);
-  chrome.once("exit", () => browsers.delete(chrome));
+  const released = new Promise((ok) =>
+    chrome.once("exit", async () => {
+      for (let t = 0; t < 400 && signalGroup(chrome, 0); t++) await new Promise((r) => setTimeout(r, 5));
+      if (signalGroup(chrome, "SIGKILL")) await new Promise((r) => setTimeout(r, 100));
+      browsers.delete(chrome);
+      ok();
+    })
+  );
   const portFile = join(profileDir, "DevToolsActivePort");
   for (let i = 0; i < 200 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
   if (!existsSync(portFile)) throw new Error("Chrome did not start (set CHROME to its binary)");
@@ -189,9 +222,8 @@ async function launch() {
   };
   const close = async () => {
     ws.close();
-    const exited = new Promise((ok) => chrome.once("exit", ok));
     chrome.kill();
-    await exited;
+    await released;
   };
   return { send, on, once, evaluate, close };
 }
