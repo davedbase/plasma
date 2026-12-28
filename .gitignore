@@ -20,3 +20,6 @@ bench/hackernews/solid/dist/
 bench/jfb/upstream/
 bench/jfb/frameworks/keyed/*/node_modules/
 bench/jfb/frameworks/keyed/*/dist/
+bench/hackernews/plasma/cloudflare/dist/
+bench/hackernews/plasma/cloudflare/public/
+bench/hackernews/plasma/cloudflare/.wrangler/

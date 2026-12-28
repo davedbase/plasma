@@ -160,3 +160,15 @@ cd bench/js && npm ci && node driver.mjs ../out/plasma_bench.wasm
 Every Wasm module gets the Blood toolchain's 1 MB stack. It is reserved at load, not downloaded, and the apps here write at most 12.4 KB of it. To link with a smaller one, put `BLOOD_WASM_LD="$PWD/tools/wasm-ld-stack" PLASMA_WASM_STACK=<bytes>` before `blood build`. The benchmarks keep the default; [The Wasm stack](docs/benchmarks.md#the-wasm-stack) has the measurements.
 
 The web benchmarks and checks are in [bench/web/README.md](bench/web/README.md) and [bench/hackernews/README.md](bench/hackernews/README.md).
+
+## Deploying to Cloudflare
+
+An app's server is a Wasm module, which runs in a Cloudflare Worker as it does in Node; the client's files are the Worker's static assets. `web/js/plasma-server.js` instantiates the module and streams its pages. The hackernews example deploys this way, with pages byte for byte the Node server's:
+
+```sh
+cd bench/hackernews/plasma/cloudflare && npm ci
+npm run dev                            # locally, in workerd
+npx wrangler login && npm run deploy   # to a Cloudflare account
+```
+
+**[Deploying to Cloudflare in detail →](docs/cloudflare.md)**
