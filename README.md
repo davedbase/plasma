@@ -96,9 +96,33 @@ Wasm can't touch the DOM, so each update writes a frame of DOM operations into W
 
 ## Transfusion
 
-Transfusion is Plasma's counterpart of seroval: it carries what the server's render read into the page for the client. Seroval sends a script that rebuilds JS objects. Transfusion sends inert JSON, which the client's Wasm reads straight into the app's types. On the hackernews story page it serializes in 0.13× seroval's time, and Chrome reads it in 0.44–0.55× of seroval's.
+Transfusion is Plasma's counterpart of seroval: it carries what the server's render read into the page for the client. Seroval sends a script that rebuilds JS objects. Transfusion sends inert JSON, which the client's Wasm reads straight into the app's types.
 
-**[How it works →](docs/transfusion.md)** · **[Measured against seroval →](docs/benchmarks.md#transfusion-against-seroval)**
+### Against seroval
+
+Both get the same data from Solid's hackernews example. Seroval 1.8.1 runs as Solid's server runs it; Transfusion runs as Plasma's does, in Wasm on both sides.
+
+Serializing, in Node on one core:
+
+| Page | seroval | Transfusion | Transfusion / seroval |
+|---|---:|---:|---:|
+| Feed, 30 stories | 61.5 µs | 12.7 µs | 0.21× |
+| Story, 1,406 comments | 4,926 µs | 624 µs | 0.13× |
+| User | 2.1 µs | 0.5 µs | 0.22× |
+
+Deserializing, in headless Chrome:
+
+| Page | seroval | Transfusion, first visit | Transfusion, return visit |
+|---|---:|---:|---:|
+| Feed | 0.48 ms | 2.09 ms | 0.34 ms (0.70×) |
+| Story | 20.4 ms | 11.2 ms (0.55×) | 9.05 ms (0.44×) |
+| User | 0.10 ms | 0.49 ms | 0.08 ms (0.75×) |
+
+- **The story's payload** is about the same size from both: 602.9 KB from Transfusion against 608.9 KB from seroval.
+- **On a first visit**, the browser compiles Transfusion's reader on its first call. That is most of the time on the small pages. On a return visit, the compiled reader is cached.
+- **As the story page sends it,** the payload leaves out the comments' text, which the client reads from the markup instead. That brings it to 128.9 KB, and Chrome reads it in 2.0 ms on a return visit.
+
+**[How it works →](docs/transfusion.md)** · **[The method, payload sizes and Node timings →](docs/benchmarks.md#transfusion-against-seroval)**
 
 ## Streaming
 
