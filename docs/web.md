@@ -46,6 +46,7 @@ A page can be the server's markup with parts that hydrate each on their own: Sol
 - **One runtime.** All the islands share one runtime and one `Dom`. Events are delegated from the host's root, so it must hold every island: `createHost(document.body)`.
 - **Against Solid.** Solid finds an island by its hydration keys: `<Hydration id>` on the server, `hydrate(fn, root, { renderId })` on the client. Plasma's markup has no keys, so an island is found by its number. Solid itself writes no wrapper and no props; a framework adds them. The example gives both sides the same ones.
 - `bench/web/islands` is the worked example: two counters and a picker in a page with a 200-row static table, checked against Solid's in Chrome.
+- [Plasma's website](../site/README.md) is a page of islands too: a reactive graph, keyed cells and a counter in a page the server writes, on Node or a Cloudflare Worker.
 
 ## Templates
 

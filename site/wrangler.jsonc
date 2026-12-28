@@ -1,0 +1,10 @@
+// Plasma's site on Cloudflare Workers. `npm run deploy` builds it, then
+// deploys it to the Cloudflare account `npx wrangler login` signed into.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "plasma-site",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "public" },
+  "observability": { "enabled": false }
+}

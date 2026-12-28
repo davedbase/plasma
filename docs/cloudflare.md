@@ -67,6 +67,24 @@ npm run deploy        # builds, then uploads the Worker and its assets; prints i
   With a byte added to one page and a streamed page sent before its data, it fails on both.
 - **npm 11** does not run install scripts it has not been told to allow. Wrangler's two (esbuild's and workerd's) only fetch a platform binary when its package is missing, and `npm ci` installs that package, so they are not needed. That was tested on Linux x64.
 
+## The website
+
+`site/` deploys the same way: a Worker (`site/worker.js`) that writes the page with the site's server module for each request, and the client, the stylesheet and the fonts as its assets.
+
+```sh
+cd site && npm install
+npm run dev:worker    # builds, then serves it locally in workerd
+npm run check         # on Node, then on a local Worker: the same bytes, and the islands in Chrome
+npx wrangler login    # once
+npm run deploy        # builds, then deploys the Worker plasma-site
+```
+
+- **Startup.** `createSite` instantiates the module and writes the page once, to measure it (the footer states its size). That is about 20 ms in Node with compiling, and a Worker gets the module compiled; it runs in the global scope, under the 1 s limit.
+- **A request** pays one render: 0.6 to 1.2 ms warm, in Node.
+- **Size.** 125 KiB to upload, 37 KiB gzipped (`wrangler deploy --dry-run`).
+
+More in [site/README.md](../site/README.md).
+
 ## Limits
 
 These are Cloudflare's [Workers limits](https://developers.cloudflare.com/workers/platform/limits/), against the example as measured in Node, which runs the same V8 as workerd.

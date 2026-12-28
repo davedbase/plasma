@@ -513,3 +513,19 @@ Plasma against main, the same 30 workloads (Wasm A/B, 7 rounds, the runner pause
   - Each wrangler runs in its own process group, which is stopped and waited for, so nothing is left running.
 - **Size.** 833 KiB to upload, 280 KiB gzipped (`wrangler deploy --dry-run`), against a 3 MB limit on Free. Most of it is the story's fixture.
 - **Not done:** a deploy. It needs a Cloudflare account (`wrangler login`), so nothing was measured on Cloudflare itself.
+
+## The website (2026-12-28)
+
+- **What.** `site/`: one page about Plasma, written by Plasma's server module for each request, on Node or a Cloudflare Worker, in the look of Blood's site.
+  - Its three islands are the demos: a reactive graph whose nodes count their runs, keyed cells with an inspector that decodes each frame as it is applied, and a counter.
+  - The rest is the server's: the charts, drawn from the repo's figures with a table for each; SVG drawings in dither; code samples highlighted on the server; CSS-only tabs, tooltips and an x-ray that outlines the islands.
+- **The benchmarks are unaffected.** The site is three new workspace members, and nothing outside `site/` changed but the member list. Every module the docs build (15 Wasm modules), the Hackernews client's script and js-framework-benchmark's `main.js` are byte for byte what they were (sha256).
+- **The graph checks Solid's rules live.** `check.mjs` presses each button and reads the run counts.
+  - `b + 2` changes sum but not its parity, so parity reruns and its effect does not.
+  - `a + 1, b − 1` is two writes and one flush: sum runs once and comes out the same, so nothing after it runs.
+  - With a flush planted between the two writes, the check fails on four counts.
+- **The page's size in its footer.** Writing the page twice per request to state its own size cost double. `createSite` writes it once at startup to measure it instead, which also compiles the render's code before the first request. A request's render went from 10 ms the first time (cold code, two passes) to 0.6 ms.
+- **Phones.** The charts' tooltips are hidden until hover, but placed absolutely and unwrapped, so they widened the page to 485 px on a 390 px phone, and the browser zoomed out to fit. They now wrap within their row. On phones, the wide drawings and the graph get a minimum width and scroll sideways at a size that reads.
+- **Hydration.** 1.6 to 2.0 ms on a return visit, of which 1.2 to 1.6 ms is the host applying the frame: four templates parsed, one of them the graph's SVG, and nine nodes claimed. The inspector costs about 0.5 ms more, and is timed apart. A first visit takes 5 to 9 ms, as Chrome compiles the client on its first call.
+- **Size.** The client is 3.5 KB of JS and 34.3 KB of Wasm (brotli). The server module is 121.9 KB: 85.8 KB of code, 41 KB of it `write_page` with its writes inlined, and 38.5 KB of the page's text. The Worker uploads 125 KiB, 37 KiB gzipped.
+- **Not done:** a deploy. It needs the Cloudflare account's `wrangler login`.

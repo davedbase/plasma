@@ -1,0 +1,19 @@
+{
+  "name": "plasma-site",
+  "private": true,
+  "type": "module",
+  "description": "Plasma's website: server-rendered by Plasma, with islands",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && node server.mjs",
+    "check": "node check.mjs",
+    "dev:worker": "node build.mjs && wrangler dev",
+    "deploy": "node build.mjs && wrangler deploy"
+  },
+  "devDependencies": {
+    "@fontsource/anton": "6.0.1",
+    "@fontsource/ibm-plex-mono": "6.0.1",
+    "esbuild": "0.28.2",
+    "wrangler": "4.177.0"
+  }
+}

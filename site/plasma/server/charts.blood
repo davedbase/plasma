@@ -1,0 +1,267 @@
+namespace site.server
+
+// The page's charts, drawn on the server from their data: HTML with each
+// mark placed in percent of its track. Every row takes the keyboard's focus
+// and shows its figures on hover and focus (CSS, no script), and every
+// chart has its table. Figures are the repo's (README.md and
+// docs/benchmarks.md): medians, on one machine, against Solid 2.0.4.
+
+/// A ratio, Plasma's over Solid's: its name, both sides' figures, and the
+/// ratio in thousandths.
+struct Ratio {
+    name: str
+    solid: str
+    plasma: str
+    milli: u64
+}
+
+priv fn ratios() -> Vec<Ratio> {
+    [
+        Ratio { name: "hackernews story page, server render", solid: "26.0 ms", plasma: "0.97 ms", milli: 37 },
+        Ratio { name: "hydration data, serialized (seroval / transfusion)", solid: "4,926 µs", plasma: "624 µs", milli: 127 },
+        Ratio { name: "reactive core, 30 workloads (geometric mean)", solid: "1.00", plasma: "0.136", milli: 136 },
+        Ratio { name: "hydrating a 1,000-row table", solid: "11.7 ms", plasma: "2.0 ms", milli: 171 },
+        Ratio { name: "server render, a 1,000-row table", solid: "288 µs", plasma: "81 µs", milli: 281 },
+        Ratio { name: "hackernews story, data 100 ms away: view painted", solid: "328 ms", plasma: "144 ms", milli: 439 },
+        Ratio { name: "todomvc, 100 items, warm", solid: "20.4 ms", plasma: "9.7 ms", milli: 475 },
+        Ratio { name: "hydrating three islands", solid: "1.6 ms", plasma: "0.9 ms", milli: 560 },
+        Ratio { name: "hackernews story page, bytes sent (brotli)", solid: "238.2 KB", plasma: "205.3 KB", milli: 862 },
+        Ratio { name: "js-framework-benchmark, weighted mean", solid: "1.10", plasma: "1.03", milli: 936 },
+        Ratio { name: "js-framework-benchmark, memory with wasm", solid: "2.90 MB", plasma: "3.80 MB", milli: 1310 },
+        Ratio { name: "js-framework-benchmark, compressed size", solid: "20.3 KB", plasma: "29.9 KB", milli: 1473 },
+        Ratio { name: "js-framework-benchmark, first paint", solid: "130 ms", plasma: "193 ms", milli: 1485 },
+        Ratio { name: "islands page, client (brotli)", solid: "23.1 KB", plasma: "34.9 KB", milli: 1511 },
+    ]
+}
+
+/// `milli` thousandths on a log scale from 2^lo to 2^hi, in tenths of a
+/// percent of the track.
+priv fn log_at(milli: u64, lo: f64, hi: f64) -> u64 {
+    let x = (milli.to_f64() / 1000.0).log2()
+    let t = (x - lo) / (hi - lo)
+    let c = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    (c * 1000.0 + 0.5).to_u64()
+}
+
+/// Tenths of a percent, as CSS: `37.5%`.
+priv fn pct(mut h: plasma.web.Html, tenths: u64) {
+    plasma.web.push_u64(mut h.out, tenths / 10)
+    if tenths % 10 != 0 {
+        h.raw(".")
+        plasma.web.push_u64(mut h.out, tenths % 10)
+    }
+    h.raw("%")
+}
+
+/// A ratio in thousandths, as the page writes it: `0.28×`, `1.47×`, `0.037×`.
+priv fn times(mut h: plasma.web.Html, milli: u64) {
+    if milli >= 1000 {
+        let c = (milli + 5) / 10
+        plasma.web.push_u64(mut h.out, c / 100)
+        h.raw(if c % 100 < 10 { ".0" } else { "." })
+        plasma.web.push_u64(mut h.out, c % 100)
+        h.raw("×")
+        return
+    }
+    plasma.web.push_u64(mut h.out, milli / 1000)
+    h.raw(".")
+    let f = milli % 1000
+    if f < 100 {
+        h.raw("0")
+        if f < 10 { h.raw("0") }
+        plasma.web.push_u64(mut h.out, f)
+    } else if f % 10 == 0 {
+        plasma.web.push_u64(mut h.out, f / 10)
+    } else {
+        plasma.web.push_u64(mut h.out, f)
+    }
+    h.raw("×")
+}
+
+/// The tick marks of a log axis from 2^lo to 2^hi: each at its place, named.
+priv fn log_ticks(mut h: plasma.web.Html, ticks: [u64], names: [str], lo: f64, hi: f64) {
+    h.raw("<div class=\"axis\" aria-hidden=\"true\">")
+    for i in 0..ticks.len() {
+        h.raw("<span style=\"--at:")
+        pct(mut h, log_at(ticks[i], lo, hi))
+        h.raw("\">")
+        h.text(names[i])
+        h.raw("</span>")
+    }
+    h.raw("</div>")
+}
+
+/// Plasma's figures over Solid's, on one log scale: left of the line is
+/// faster or smaller.
+pub fn ratio_chart(mut h: plasma.web.Html) {
+    let lo: f64 = -5.0
+    let hi: f64 = 1.0
+    let one = log_at(1000, lo, hi)
+    let rows = ratios()
+    h.raw("<figure class=\"chart\" style=\"--one:")
+    pct(mut h, one)
+    h.raw("\"><figcaption>plasma's time, size or memory over solid 2.0.4's, on a log scale. <span class=\"dim\">left of the line, plasma is faster or smaller; right of it, slower or bigger.</span></figcaption>")
+    h.raw("<div class=\"plot ratio\">")
+    log_ticks(mut h, [50, 100, 250, 500, 1000, 2000], ["0.05×", "0.1×", "0.25×", "0.5×", "1× solid", "2×"], lo, hi)
+    h.raw("<ol class=\"rows\">")
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if i == 0 { h.raw("<li class=\"group\" aria-hidden=\"true\">faster or smaller</li>") }
+        if r.milli >= 1000 && i > 0 && rows[i - 1].milli < 1000 { h.raw("<li class=\"group\" aria-hidden=\"true\">where plasma costs more</li>") }
+        let at = log_at(r.milli, lo, hi)
+        let left = if at < one { at } else { one }
+        let width = if at < one { one - at } else { at - one }
+        h.raw("<li class=\"row\" tabindex=\"0\"><span class=\"name\">")
+        h.text(r.name)
+        h.raw("</span><span class=\"track\"><span class=\"bar ")
+        h.raw(if at < one { "left" } else { "right" })
+        h.raw("\" style=\"left:")
+        pct(mut h, left)
+        h.raw(";width:")
+        pct(mut h, width)
+        h.raw("\"></span></span><span class=\"value\">")
+        times(mut h, r.milli)
+        h.raw("</span><span class=\"tip\" role=\"tooltip\"><b>")
+        times(mut h, r.milli)
+        h.raw("</b> plasma ")
+        h.text(r.plasma)
+        h.raw(" · solid ")
+        h.text(r.solid)
+        h.raw("</span></li>")
+    }
+    h.raw("</ol></div>")
+    h.raw("<details class=\"table-view\"><summary>table</summary><table><thead><tr><th>measure</th><th>solid 2.0.4</th><th>plasma</th><th>plasma / solid</th></tr></thead><tbody>")
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        h.raw("<tr><td>")
+        h.text(r.name)
+        h.raw("</td><td>")
+        h.text(r.solid)
+        h.raw("</td><td>")
+        h.text(r.plasma)
+        h.raw("</td><td>")
+        times(mut h, r.milli)
+        h.raw("</td></tr>")
+    }
+    h.raw("</tbody></table></details></figure>")
+}
+
+/// js-framework-benchmark's weighted mean: each entry a dot on one axis.
+pub fn jfb_chart(mut h: plasma.web.Html) {
+    let names: [str; 4] = ["vanillajs", "plasma", "solid 1.9.3", "solid 2.0.4"]
+    let values: [u64; 4] = [101, 103, 109, 110]
+    let from: u64 = 100
+    let to: u64 = 112
+    h.raw("<figure class=\"chart\"><figcaption>js-framework-benchmark's own harness: the weighted geometric mean of nine durations, each over the fastest entry's. <span class=\"dim\">lower is faster. median of four runs, in headless chrome 159.</span></figcaption>")
+    h.raw("<div class=\"plot dots\"><div class=\"axis\" aria-hidden=\"true\">")
+    let t: u64 = from
+    while t <= to {
+        h.raw("<span style=\"--at:")
+        pct(mut h, (t - from) * 1000 / (to - from))
+        h.raw("\">1.")
+        if t - 100 < 10 { h.raw("0") }
+        plasma.web.push_u64(mut h.out, t - 100)
+        h.raw("</span>")
+        t += 4
+    }
+    h.raw("</div><ol class=\"rows\">")
+    for i in 0..4u64 {
+        let me = names[i] == "plasma"
+        h.raw("<li class=\"row")
+        if me { h.raw(" me") }
+        h.raw("\" tabindex=\"0\"><span class=\"name\">")
+        h.text(names[i])
+        h.raw("</span><span class=\"track\"><span class=\"dot\" style=\"--at:")
+        pct(mut h, (values[i] - from) * 1000 / (to - from))
+        h.raw("\"></span></span><span class=\"value\">1.")
+        if values[i] - 100 < 10 { h.raw("0") }
+        plasma.web.push_u64(mut h.out, values[i] - 100)
+        h.raw("</span><span class=\"tip\" role=\"tooltip\"><b>1.")
+        if values[i] - 100 < 10 { h.raw("0") }
+        plasma.web.push_u64(mut h.out, values[i] - 100)
+        h.raw("</b> ")
+        h.text(names[i])
+        h.raw("</span></li>")
+    }
+    h.raw("</ol></div><details class=\"table-view\"><summary>table</summary><table><thead><tr><th>entry</th><th>weighted geometric mean</th></tr></thead><tbody>")
+    for i in 0..4u64 {
+        h.raw("<tr><td>")
+        h.text(names[i])
+        h.raw("</td><td>1.")
+        if values[i] - 100 < 10 { h.raw("0") }
+        plasma.web.push_u64(mut h.out, values[i] - 100)
+        h.raw("</td></tr>")
+    }
+    h.raw("</tbody></table></details></figure>")
+}
+
+/// The reactive core's workloads by kind: each kind's range of ratios.
+pub fn core_chart(mut h: plasma.web.Html) {
+    let names: [str; 5] = ["kairo's graph shapes (8)", "async transitions, optimistic updates (2)", "updates and propagation (4)", "creating signals, memos, effects, owners (6)", "stores (10)"]
+    let lows: [u64; 5] = [80, 90, 140, 210, 10]
+    let highs: [u64; 5] = [140, 110, 170, 470, 810]
+    let lo: f64 = -7.0
+    let hi: f64 = 0.5
+    h.raw("<figure class=\"chart\" style=\"--one:")
+    pct(mut h, log_at(1000, lo, hi))
+    h.raw("\"><figcaption>the reactive core: 30 workloads, the same programs on solid 2.0.4 and on plasma, in node. each kind's fastest to slowest ratio, on a log scale. <span class=\"dim\">every workload's checksum matches solid's.</span></figcaption>")
+    h.raw("<div class=\"plot ranges\">")
+    log_ticks(mut h, [10, 50, 100, 250, 500, 1000], ["0.01×", "0.05×", "0.1×", "0.25×", "0.5×", "1× solid"], lo, hi)
+    h.raw("<ol class=\"rows\">")
+    for i in 0..5u64 {
+        let a = log_at(lows[i], lo, hi)
+        let b = log_at(highs[i], lo, hi)
+        h.raw("<li class=\"row\" tabindex=\"0\"><span class=\"name\">")
+        h.text(names[i])
+        h.raw("</span><span class=\"track\"><span class=\"range\" style=\"left:")
+        pct(mut h, a)
+        h.raw(";width:")
+        pct(mut h, b - a)
+        h.raw("\"></span></span><span class=\"value\">")
+        times(mut h, lows[i])
+        h.raw("–")
+        times(mut h, highs[i])
+        h.raw("</span><span class=\"tip\" role=\"tooltip\"><b>")
+        times(mut h, lows[i])
+        h.raw(" to ")
+        times(mut h, highs[i])
+        h.raw("</b> ")
+        h.text(names[i])
+        h.raw("</span></li>")
+    }
+    h.raw("</ol></div><details class=\"table-view\"><summary>table</summary><table><thead><tr><th>workloads</th><th>plasma / solid</th></tr></thead><tbody>")
+    for i in 0..5u64 {
+        h.raw("<tr><td>")
+        h.text(names[i])
+        h.raw("</td><td>")
+        times(mut h, lows[i])
+        h.raw("–")
+        times(mut h, highs[i])
+        h.raw("</td></tr>")
+    }
+    h.raw("</tbody></table></details></figure>")
+}
+
+// ----- tests -------------------------------------------------------------------------
+
+priv fn shown(milli: u64) -> str {
+    let h = plasma.web.Html.new(0)
+    times(mut h, milli)
+    h.finish()
+}
+
+test "a ratio shows to a thousandth below 1×, and to a hundredth from it" {
+    assert shown(37) == "0.037×"
+    assert shown(136) == "0.136×"
+    assert shown(560) == "0.56×"
+    assert shown(1310) == "1.31×"
+    assert shown(1485) == "1.49×"
+    assert shown(2004) == "2.00×"
+}
+
+test "the log scale puts 1× where its ends say, and holds a ratio inside its track" {
+    assert log_at(1000, -5.0, 1.0) == 833
+    assert log_at(2000, -5.0, 1.0) == 1000
+    assert log_at(1, -5.0, 1.0) == 0
+    assert log_at(1000000, -5.0, 1.0) == 1000
+}
