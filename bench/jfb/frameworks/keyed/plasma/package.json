@@ -1,0 +1,17 @@
+{
+  "name": "js-framework-benchmark-plasma",
+  "version": "1.0.0",
+  "description": "Plasma: Solid 2.0's reactive runtime in Blood, compiled to WebAssembly",
+  "type": "module",
+  "js-framework-benchmark": {
+    "frameworkVersion": "0.1.0",
+    "frameworkHomeURL": "https://github.com/davedbase/plasma",
+    "customURL": "/bundled-dist",
+    "language": "Blood",
+    "repoURL": "https://github.com/davedbase/plasma"
+  },
+  "scripts": {
+    "build-prod": "echo This is a no-op: the built page is in bundled-dist. To build it again from source, with the Blood toolchain: npm run build-prod-force",
+    "build-prod-force": "node build.mjs"
+  }
+}
