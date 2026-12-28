@@ -71,19 +71,19 @@ Where Plasma is closest to Solid:
 
 ## js-framework-benchmark
 
-[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), Solid 1 and the benchmark's vanillajs baseline, in headless Chrome 159. Each figure is the median of three full runs of the harness.
+[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), Solid 1 and the benchmark's vanillajs baseline, in headless Chrome 159. Each figure is the median of four full runs of the harness.
 
 | | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| Duration, weighted geometric mean of nine | 1.01 | 1.11 | 1.12 | 1.04 | 0.93× |
-| Partial update | 44.7 ms | 45.7 ms | 48.7 ms | 43.6 ms | 0.90× |
-| Clear rows | 27.2 ms | 35.0 ms | 30.1 ms | 29.3 ms | 0.97× |
+| Duration, weighted geometric mean of nine | 1.01 | 1.09 | 1.10 | 1.03 | 0.94× |
+| Partial update | 43.5 ms | 45.3 ms | 47.5 ms | 43.2 ms | 0.91× |
+| Clear rows | 27.0 ms | 33.6 ms | 30.1 ms | 29.1 ms | 0.97× |
 | Memory after 1,000 rows | 1.87 MB | 2.67 MB | 2.90 MB | 3.80 MB with Wasm memory | 1.31× |
 | Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.9 KB | 1.47× |
-| First paint | 61.8 ms | 57.8 ms | 132 ms | 189 ms | 1.43× |
+| First paint | 59.0 ms | 59.3 ms | 130 ms | 193 ms | 1.48× |
 
-- **Ahead of Solid 2 by 6–27%** at partial update, select, swap, remove and create many rows, and within 3% on the other four. Fastest of the four at partial update, select and remove row.
-- **Three runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm.
+- **Ahead of Solid 2 on all nine:** by 5–26% at partial update, select, swap, remove and create many rows, and by 1–3% at the other four. Fastest of the four at partial update, select and remove row.
+- **Four runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm. In the fourth, the machine slowed for four minutes, and the two benchmarks it hit were run again on all four entries.
 - **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 1.94 MB after 1,000 rows and the same after they are cleared. 1 MB of it is the stack the toolchain gives every Wasm module, which is reserved at load, not downloaded, and of which the app writes 7.5 KB ([The Wasm stack](#the-wasm-stack)); the rows' heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's. It was 1.6 MB until a list learned to reserve room for a batch of rows in one step, instead of doubling its arrays as it goes.
 - **First paint** waits for the Wasm module to compile and the app to render, but most of the gap is the harness's server compressing each response at brotli quality 11 as it sends it: 130 ms for Plasma's module, 69 ms for Solid 2's script. Cold and uncompressed, first paint is 80 ms against 64.
 
