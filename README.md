@@ -23,11 +23,11 @@ Plasma against Solid 2.0.4, in the same Node or Chrome on the same machine. Belo
 | Hackernews story page with its data 100 ms away, view painted | 328 ms | 144 ms | 0.44× |
 | That page's hydration data serialized: seroval against Transfusion | 4,926 µs | 624 µs | 0.13× |
 
-<details>
-<summary>js-framework-benchmark's own results table: Plasma beside vanillajs, Solid 1.9.3 and Solid 2.0.4 (one run, 2026-12-28)</summary>
+js-framework-benchmark's own results table, Plasma beside vanillajs, Solid 1.9.3 and Solid 2.0.4 (one run, 2026-12-28):
+
 <p><img src="docs/jfb-results.png" alt="js-framework-benchmark's results table: duration, memory, and size and first paint for vanillajs, Plasma, Solid 1.9.3 and Solid 2.0.4" width="484"></p>
-<p>The harness's memory rows leave out Wasm memory, which flatters Plasma: with it, Plasma's run memory is 3.80 MB against Solid 2's 2.90. The figures in the table above are the median of four runs (<a href="bench/jfb/README.md">bench/jfb</a>).</p>
-</details>
+
+The harness's memory rows leave out Wasm memory, which flatters Plasma: with it, Plasma's run memory is 3.80 MB against Solid 2's 2.90. The js-framework-benchmark figures in the key benchmarks are the median of four runs ([bench/jfb](bench/jfb/README.md)).
 
 The reactive core, by kind of workload:
 
