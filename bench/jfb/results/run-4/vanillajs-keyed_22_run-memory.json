@@ -1,0 +1,1 @@
+{"framework":"vanillajs-keyed","keyed":true,"benchmark":"22_run-memory","type":"memory","values":{"DEFAULT":{"min":1.8697118759155273,"max":1.8697118759155273,"median":1.8697118759155273,"mean":1.8697118759155273,"stddev":null,"values":[1.8697118759155273]}}}
