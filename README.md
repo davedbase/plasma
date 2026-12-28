@@ -92,7 +92,7 @@ impl plasma.App<i64, State> for Calc {
 
 ## The web host
 
-Wasm can't touch the DOM, so each update writes a frame of DOM operations into Wasm memory, and `plasma-web.js` applies it in one call. Templates are compiled from HTML with named holes by `tools/tpl.mjs`. Hydration claims the server's nodes by the templates' shapes, so the server's HTML needs no hydration keys. Forms, spreads, `<Dynamic>` and portals are checked against Solid's in Chrome, step by step.
+Wasm can't touch the DOM, so each update writes a frame of DOM operations into Wasm memory, and `plasma-web.js` applies it in one call. Templates are compiled from HTML with named holes by `tools/tpl.mjs`. Hydration claims the server's nodes by the templates' shapes, so the server's HTML needs no hydration keys. Forms, spreads, `<Dynamic>` and portals are checked against Solid's in Chrome, step by step. An app is one Wasm module; `tools/split.mjs` can split it in two by what its pages run as they load, as an opt-in step after the build.
 
 **[The web host in detail →](docs/web.md)**
 

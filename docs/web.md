@@ -12,7 +12,8 @@
 | `Swap` | `<Show>`, `<Switch>`, `<Dynamic>` |
 | `Transfusion`, `Json` | hydration data, with `Html.transfusion_begin` on the server (see [Transfusion](transfusion.md)) |
 | `web/stream.blood`, `Reveal` | streaming with loading boundaries (see [Streaming](streaming.md)) |
-| `web/js/plasma-web.js` | the JS half: applies frames, dispatches events |
+| `web/js/plasma-web.js` | the JS half: applies frames, dispatches events, and loads a split module (`splitModule`) |
+| `tools/split.mjs` | splits an app's module in two by what its pages run as they load, opt in (see [Splitting a module](#splitting-a-module)) |
 | `web/host/` | the DOM host's one import (`web_apply`) and `plasma.web.flush`, for apps that run in a browser; apart, so the rest of `web/` builds and tests on any target |
 
 ## How an update reaches the DOM
@@ -102,3 +103,42 @@ Solid's web runtime does more than templates, lists and clicks, and the host has
 ## TodoMVC
 
 `bench/web/todomvc` is TodoMVC on Solid 2.0.4 and on Plasma. Both follow the TodoMVC spec, use `todomvc-app-css` and route by the hash. `lab.mjs --check` drives both with real input through the spec's interactions, and they are the same after each of its 20 steps. Its timings are in [Benchmarks](benchmarks.md#the-web-host).
+
+## Splitting a module
+
+An app is one Wasm module, and nothing in Blood splits one. Binaryen's `wasm-split` can, after the build: [`tools/split.mjs`](../tools/split.mjs) profiles the module as given pages load in headless Chrome, keeps what ran in the main module, and moves the rest to a second module that the page loads later. It is opt in: no build, test or benchmark here uses it.
+
+```sh
+node tools/split.mjs bench/out/hn_client.wasm --page http://localhost:3006/ --ready "window.__hydrated"
+# -> bench/out/hn_client.main.wasm, served where hn_client.wasm was, and bench/out/hn_client.second.wasm
+```
+
+The app's own server must be running: the tool answers the page's request for the module (any `.wasm`, or `--module-url`) with a profiling build of it. Each `--page` adds what it runs to the main module. It needs `wasm-split` (`WASM_SPLIT`; tested with Binaryen 134) and Chrome (`CHROME`). A profile only fits the build it was made from, so split again after every build.
+
+In the page, `splitModule` from `plasma-web.js` instantiates the main module with a placeholder for each moved function. The first call into one instantiates the second module, which puts the real functions in the main module's table, so later calls go straight to them. The browser can't compile a module in the middle of a call, so the second module has to be compiled before code that may need it runs:
+
+```js
+const split = splitModule("/assets/client.second.wasm");
+const x = split.instantiate(module, host.imports).exports;
+if (!profiledPage) await split.prefetch();                      // before hydrating a page the split wasn't profiled on
+(self.requestIdleCallback || setTimeout)(() => split.prefetch()); // otherwise, when the page is idle
+// and before a navigation or a preload, if it isn't compiled yet:
+if (!split.ready) await split.prefetch();
+```
+
+A module that wasn't split goes through `splitModule` unchanged: no placeholders, `ready` is true, and `prefetch` fetches nothing. So an app can always load through it, and choose at build time whether to split.
+
+On the hackernews client, split by the feed page: 82 of its 221 functions run while the feed loads and hydrates. The other 139 (navigation, preloading on hover, fetching and reading new data, the story's and user's views) move.
+
+| | Uncompressed | Brotli q11 |
+|---|---:|---:|
+| The client, one module | 115.5 KB | 36.0 KB |
+| Main module: all the feed page loads | 72.1 KB | 24.8 KB (0.69×) |
+| Second module | 39.9 KB | 13.8 KB |
+
+The two together are 2.6 KB more than the one. A copy of the client that loads through `splitModule` showed the same page as the unsplit client at every step, in a scratch test:
+- landing on the feed, the story and the user page;
+- navigating between them, including a click before the second module had compiled, which waited for it;
+- going back.
+
+The split comes after the build's full LTO, so what the optimizer inlined stays inlined. A call from the main module into a moved function goes through the table. Load times with and without the split have not been measured.
