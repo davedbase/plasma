@@ -104,6 +104,32 @@ Wasm can't touch the DOM, so each update writes a frame of DOM operations into W
 
 **[The web host in detail →](docs/web.md)**
 
+## Server components
+
+These are Solid 2's server components, which Solid calls frames. A server function answers markup, and the browser never gets its code. On each new answer, the client updates the page's frame in place. What the client's own components put in its slots lives on. Going back to a screen puts back the one the client kept, with no request. The browser's half is a module of its own, so other apps load none of it.
+
+### Against Solid's hackernews example
+
+Solid's `examples/hackernews` makes every screen a server component. Plasma's twin serves the same data, and each page and each screen's answer is the same markup as Solid's. Measured on 2026-12-28:
+
+| Story page, 1,406 comments | Solid 2.0.4 | Plasma | Plasma / Solid |
+|---|---:|---:|---:|
+| The story's answer to a navigation, server render | 15.9 ms | 0.45 ms | 0.03× |
+| The page, server render | 17.8 ms | 0.46 ms | 0.03× |
+| The answer, sent (brotli) | 186.3 KB | 184.5 KB | 0.99× |
+| The client's scripts (brotli) | 45.4 KB | 3.0 KB | 0.07× |
+| Navigating to it, nothing cached | 238 ms | 197 ms | 0.83× |
+| Navigating to it, the answer in the HTTP cache | 218 ms | 211 ms | 0.97× |
+| Going back to it | 273 ms | 179 ms | 0.66× |
+| First paint, warm | 152 ms | 136 ms | 0.89× |
+| First paint, new profile | 148 ms | 160 ms | 1.08× |
+
+- **Going back** makes no request on Plasma, and a thread the reader collapsed stays collapsed. Solid's example asks again and builds the screen anew, so the thread opens again.
+- **The client** is Plasma's router and its half of the frames, with no Wasm, since the example has no client components. Solid's client loads another 3.8 KB at its first navigation.
+- **First paint in a new profile** is the one row where Plasma is behind. Solid's script runs while the page is still being read, which lets Chrome paint early.
+
+**[How it works →](docs/web.md#server-components)** · **[The method and every figure →](docs/benchmarks.md#server-components)**
+
 ## Transfusion
 
 Transfusion is Plasma's counterpart of seroval: it carries what the server's render read into the page for the client. Seroval sends a script that rebuilds JS objects. Transfusion sends inert JSON, which the client's Wasm reads straight into the app's types.
