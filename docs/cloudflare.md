@@ -79,6 +79,8 @@ npx wrangler login    # once
 npm run deploy        # builds, then deploys the Worker plasma
 ```
 
+It is served at `plasma.davedbase.com`, the custom domain in `site/wrangler.jsonc`. Cloudflare makes the DNS record and the certificate when it deploys, so the domain must be in the account it deploys to. To deploy a copy to another account, change or remove `routes`.
+
 **From Git, in Cloudflare's dashboard** (Workers Builds), with these build settings:
 
 | Setting | Value |

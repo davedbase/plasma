@@ -6,5 +6,8 @@
   "main": "worker.js",
   "compatibility_date": "2026-12-01",
   "assets": { "directory": "public" },
+  // Cloudflare makes its DNS record and certificate. The domain must be in the
+  // account this deploys to.
+  "routes": [{ "pattern": "plasma.davedbase.com", "custom_domain": true }],
   "observability": { "enabled": false }
 }
