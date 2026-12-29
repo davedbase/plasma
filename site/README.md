@@ -15,6 +15,8 @@ npx wrangler login  # once: signs in to a Cloudflare account, in a browser
 npm run deploy      # builds, then deploys the Worker and its assets
 ```
 
+To build and deploy from Git in Cloudflare's dashboard instead, set the root directory to `site`, the build command to `npm run build:cloudflare` and the deploy command to `npx wrangler deploy`: see [Deploying to Cloudflare](../docs/cloudflare.md#the-website).
+
 It needs Blood v0.0.24 on the `PATH` and Node 22 or later.
 
 ## What is on it
