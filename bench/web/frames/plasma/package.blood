@@ -1,0 +1,15 @@
+/// The frames check's client: a counter in each slot occurrence of a frame
+/// (web/frames.blood), in the browser.
+Package {
+    name: "bench-frames-client"
+    src: "."
+    entry: "bench.frames.root"
+    deps: [
+        Dep { name: "plasma", source: .Path { path: "../../../../plasma" } },
+        Dep { name: "plasma-web", source: .Path { path: "../../../../web" } },
+        Dep { name: "plasma-web-host", source: .Path { path: "../../../../web/host" }, allow_ffi: true },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["fc_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

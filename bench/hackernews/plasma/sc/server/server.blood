@@ -1,0 +1,156 @@
+namespace hn.sc
+
+// The server-components twin's server (Solid's examples/hackernews): every
+// screen is a server component, and so is the nav. The page is the nav's
+// frame and the route's, with the screen's markup in it and nothing else:
+// no payload, since no client component renders it. A navigation calls the
+// route's server function again (`hn_sc_frame`), which answers the screen's
+// markup alone, for the client to morph its frame toward
+// (web/js/plasma-frames.js). The markup is the SPA twin's, from the same
+// page writers (../../app/pages.blood).
+
+pub extern service Out {
+    fn emit(bytes: [u8]) = "hn_emit"
+}
+
+pub struct Server {
+    news: Vec<hn.Story>
+    story: hn.Story
+    user: hn.User
+    /// How big the last answer was: the next starts with that much room.
+    size: u64
+}
+
+@export("hn_sc_setup")
+pub fn hn_sc_setup() -> u64 {
+    std.hot.box_new<Server>(Server {
+        news: [], story: hn.Story { id: 0, title: "", time_ago: "", kind: "" }, user: hn.User { id: "" }, size: 4096,
+    })
+}
+
+/// Load fixture `which` (0: the top feed's first page, 1: the story, 2:
+/// the user) from its JSON; answers 1 if it decoded.
+@export("hn_sc_load")
+pub fn hn_sc_load(handle: u64, which: u32, json: [u8]) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let text = std.text.from_utf8_lossy(json)
+    let ok: u32 = 1
+    if which == 0 {
+        match hn.Story.parse_json_list(move text) { .Some(v) => s.news = move v, .None => ok = 0 }
+    } else if which == 1 {
+        match hn.Story.parse_json(move text) { .Some(v) => s.story = move v, .None => ok = 0 }
+    } else {
+        match hn.User.parse_json(move text) { .Some(v) => s.user = move v, .None => ok = 0 }
+    }
+    std.hot.box_put<Server>(handle, move s)
+    ok
+}
+
+// The client's script comes after the stylesheet, without `defer`, so the
+// parser waits for the stylesheet before it reads the body. Then Chrome
+// paints the story's first screen as it parses the rest. With `defer`,
+// the parser had read the whole 740 KB before the stylesheet came, and
+// Chrome painted nothing until it had laid all of it out: first paint in a
+// new profile at 224 ms, against 160 ms this way (bench/hackernews
+// `sc.mjs browser --cold 15`). The script is 2.7 KB (brotli), and adopts
+// the frames once the page is parsed.
+priv const HEAD: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><link rel=\"stylesheet\" href=\"/assets/app.css\"><script src=\"/assets/client.js\"></script></head><body>"
+priv const END: str = "</body></html>"
+
+/// The page for `path`: the nav's frame (static: it is never called
+/// again), then the route's frame in the page's `div`. Answers the status.
+@export("hn_sc_render")
+pub fn hn_sc_render(handle: u64, path: [u8]) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let p = std.text.from_utf8_lossy(path)
+    let r = hn.route(p)
+    let h = plasma.web.Html.new(s.size)
+    h.raw(HEAD)
+    let at = if p == "" { "/" } else { p[0..(std.text.len(p))] }
+    let q = std.text.len(at)
+    for i in 0..std.text.len(at) { if std.text.byte(at, i) == 63 { q = i; break } }
+    h.frame_begin("nav", "")
+    hn.nav(mut h, at[0..q])
+    h.frame_end()
+    h.raw("<div class=\"page\">")
+    let (fid, fa) = call(r)
+    h.frame_begin(fid, fa)
+    let status = view(mut h, s, r)
+    h.frame_end()
+    h.raw("</div>")
+    h.raw(END)
+    provide { hn.sc.Out } { hn.sc.Out.emit(h.bytes()) }
+    s.size = h.len()
+    std.hot.box_put<Server>(handle, move s)
+    status
+}
+
+/// The route's server function, called again: its name, its arguments and
+/// its markup, as three parts (the first two for the response's headers).
+/// Answers the status.
+@export("hn_sc_frame")
+pub fn hn_sc_frame(handle: u64, path: [u8]) -> u32 {
+    let s = std.hot.box_take<Server>(handle)
+    let r = hn.route(std.text.from_utf8_lossy(path))
+    let (fid, fa) = call(r)
+    let h = plasma.web.Html.new(s.size)
+    let status = view(mut h, s, r)
+    provide { hn.sc.Out } {
+        hn.sc.Out.emit(fid)
+        hn.sc.Out.emit(fa)
+        hn.sc.Out.emit(h.bytes())
+    }
+    std.hot.box_put<Server>(handle, move s)
+    status
+}
+
+/// The route's call: its server function (one a screen) and its arguments.
+priv fn call(r: hn.Route) -> (str, str) {
+    match r {
+        .Stories { kind, page } => {
+            let b = std.text.Builder.with_capacity(16)
+            b.push_str(kind)
+            b.push_str(":")
+            plasma.web.push_u64(mut b, page)
+            ("stories", b.finish())
+        }
+        .Story { id } => ("story", id.clone()),
+        .User { id } => ("user", id.clone()),
+        .NotFound => ("none", ""),
+    }
+}
+
+/// The stories of a feed's page (only the top feed's first has a capture).
+priv fn feed_of(s: Server, kind: str, page: u64) -> [hn.Story] {
+    if kind == "top" && page == 1 { s.news[0..s.news.len()] } else { s.news[0..0] }
+}
+
+priv fn story_found(s: Server, id: str) -> bool {
+    let want = std.text.Builder.new()
+    plasma.web.push_u64(mut want, s.story.id)
+    id == want.to_str()
+}
+
+/// The route's view: answers its status (404 with no view for a route
+/// without data).
+priv fn view(mut h: plasma.web.Html, s: Server, r: hn.Route) -> u32 {
+    match r {
+        .Stories { kind, page } => {
+            hn.stories_view(mut h, kind, page, feed_of(s, kind, page))
+            200
+        }
+        .Story { id } => {
+            if !story_found(s, id) { return 404 }
+            hn.story_view(mut h, s.story)
+            200
+        }
+        .User { id } => {
+            if id != s.user.id { return 404 }
+            hn.user_view(mut h, s.user)
+            200
+        }
+        .NotFound => 404,
+    }
+}
+
+pub fn root() {}

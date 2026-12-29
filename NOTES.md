@@ -529,3 +529,26 @@ Plasma against main, the same 30 workloads (Wasm A/B, 7 rounds, the runner pause
 - **Hydration.** 1.6 to 2.0 ms on a return visit, of which 1.2 to 1.6 ms is the host applying the frame: four templates parsed, one of them the graph's SVG, and nine nodes claimed. The inspector costs about 0.5 ms more, and is timed apart. A first visit takes 5 to 9 ms, as Chrome compiles the client on its first call.
 - **Size.** The client is 3.5 KB of JS and 34.3 KB of Wasm (brotli). The server module is 121.9 KB: 85.8 KB of code, 41 KB of it `write_page` with its writes inlined, and 38.5 KB of the page's text. The Worker uploads 125 KiB, 37 KiB gzipped.
 - **Not done:** a deploy. It needs the Cloudflare account's `wrangler login`.
+
+## Server components (2026-12-28)
+
+- **What.** Solid 2's server components (frames): a server function answers markup, and the client morphs its frame toward each new answer, with slots its own components fill.
+  - `web/frames.blood` writes a frame and its slot occurrences on the server, and gives a Wasm client an occurrence's place (`SlotRange`, `Dom.slot_claim`, `slot_insert`, `slot_release`; `plasma.web.slot_range` in web/host, the host's second import, `web_range`).
+  - `web/js/plasma-frames.js` is the browser's half: the morph, the slot occurrences' bookkeeping, and the content a swap took out, kept to put back. It is a module of its own, so other apps load none of it.
+  - `bench/hackernews/plasma/sc` is Solid's `examples/hackernews` (every screen a server component) on Plasma, against Solid's own (`solid-sc`).
+- **The morph is checked** (`bench/web/frames/check.mjs`, in Chrome):
+  - 13 cases: text and attributes on the same nodes, position, `_key`, another tag, a details' `open`, `data-preserve` and a frame inside, slot occurrences kept, moved and grafted, swaps, going back, content with occurrences not kept, the Wasm side's range, and svg.
+  - 1,000 random trees morphed by Plasma's and by Solid's own `morph`, both ending as the new markup; 1,000 with slot occurrences, each kept one keeping its nodes.
+  - A Wasm client (`plasma/client.blood`) with a counter in each occurrence: claimed with no DOM write, kept through a reorder and a move with its count, mounted into a new occurrence, disposed when its occurrence goes. With the claim broken on purpose (every counter stamped), it fails, from the claim on.
+- **The benchmarks are unaffected.** Every module the docs build (15 Wasm modules), the Hackernews client's script and js-framework-benchmark's `main.js` are byte for byte main's (sha256, built before and after). No module imports `web_range`: wasm-ld imports only what a module calls.
+- **Solid's baseline** is its example at `@solidjs/web@2.0.4`, with the SPA twin's data source. That source has no `import "server-only"` here: `@solidjs/vite-plugin` 3.0.1 (the latest) loads a server component's imports in the client build to find their stylesheets, and the marker fails the build. The client build still leaves the module out.
+- **Result** (runner paused; see [Benchmarks](docs/benchmarks.md#server-components)).
+  - The story's answer renders in 0.45 ms against 15.9 ms (0.03×). The story page renders in 0.46 ms; Solid's took 17.8 to 35.1 ms over four runs.
+  - The client is 3.0 KB of script against Solid's 45.4 KB, plus 3.8 KB at its first navigation.
+  - Going back to the story takes 179 ms against 273 ms, with no request. A thread the reader collapsed stays collapsed; Solid's asks again and opens it.
+  - Navigating to the story with nothing cached takes 197 ms against 238 ms; with the answer in the HTTP cache, 211 ms against 218 ms. Most of it is Chrome laying out 1,406 comments.
+- **First paint of a big page.** With the client's script `defer`red, Chrome parsed the story's whole 740 KB before the stylesheet came, and painted nothing until it had laid all of it out: 224 ms in a new profile, against Solid's 160. A parser-blocking script after the stylesheet makes the parser wait for it, and Chrome then paints the first screen as it parses the rest. The client's script is now that script, at 160 ms against Solid's 148; the parse ends 50 ms later for it.
+  - Inlining the stylesheet instead helps only warm loads (cold 212 ms). An inline script after it does as well as the external one.
+  - The SPA twin's head puts its inline script before the stylesheet, so its Wasm's fetch starts first, and has the same race: its story's cold first paint is 224 ms against Solid's 220 (docs/benchmarks.md). Moving a script after the stylesheet should help it too, and is left for its own change, with its numbers measured again.
+- **Tried and dropped.** Keeping a swapped-out screen in the document under `content-visibility: hidden`, so its rendering is kept, made showing it again about 30% faster (176 ms against 245, under load). The browser still lays out the 1,406 comments again, and the frame's DOM would no longer be the server's markup, so the kept content stays out of the document.
+- **Not done:** Solid's single-flight mutations and form actions (its `todos-server` example), and an answer that streams its boundaries in parts.

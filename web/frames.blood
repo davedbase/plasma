@@ -1,0 +1,158 @@
+namespace plasma.web
+
+// Server components: Solid 2's frames. A server component is a server
+// function that answers markup: its arguments are the server's inputs, and
+// the browser gets its markup and never its code. The client places its
+// own components in it through slots, positions the server marks and the
+// client fills. Calling the function again (a navigation, a refresh, other
+// arguments) answers new markup, and the client morphs the frame toward it
+// in place, so what the client put in its slots lives on (web/js/
+// plasma-frames.js).
+//
+// The server writes a frame's markup inside a `<plasma-frame data-fid="fn"
+// data-fa="args">` (`display: contents`), as Solid's `<solid-frame>`, and a
+// slot occurrence as a range between two comments:
+//
+//   <!--s:name:key props-->  what the client renders  <!--/s:name:key-->
+//
+// `name` is the slot's (the server component's prop); `key` names the
+// occurrence, so its client state follows its entity across responses and
+// reorders (Solid's `$key`), and is empty for a one-of-a-kind position.
+// `props` is the occurrence's props, JSON, for the client component; none
+// is no props. In the page (t = 0) the server writes the client
+// component's markup in the range too, and the client claims it as it
+// claims an island's; in a frame it answers later, the range is empty and
+// the client renders it, as Solid's server never renders a client
+// component after the page has loaded.
+//
+// An element's morph identity is its `_key` attribute, as Solid's `$key` on
+// an element compiles to: without one, elements match by position and tag.
+//
+// Nothing here is called by an app without server components, so such an
+// app's module is the same with or without it.
+
+// ----- the server -----------------------------------------------------------------
+
+/// Open a frame: the markup of a call of server function `fid` with
+/// arguments `fa` (as the app names them: its request's, for the client to
+/// call again), until `frame_end`. An empty `fa` is left out.
+pub fn Html.frame_begin(mut h: Html, fid: str, fa: str) {
+    h.out.push_str("<plasma-frame data-fid=\"")
+    h.attr_value(fid)
+    if std.text.len(fa) != 0 {
+        h.out.push_str("\" data-fa=\"")
+        h.attr_value(fa)
+    }
+    h.out.push_str("\" style=\"display:contents\">")
+}
+
+pub fn Html.frame_end(mut h: Html) {
+    h.out.push_str("</plasma-frame>")
+}
+
+/// Open slot `name`'s occurrence `key` (empty for a one-of-a-kind
+/// position), without props: what is written until `slot_end` is the
+/// client's (its component's markup in the page, nothing in a frame
+/// answered later).
+pub fn Html.slot_begin(mut h: Html, name: str, key: str) {
+    h.out.push_str("<!--s:")
+    slot_id(mut h, name, key)
+    h.out.push_str("-->")
+}
+
+/// Open slot `name`'s occurrence `key` with props: the caller writes them as
+/// one JSON value (`json_str`, `push_u64`...), then calls `slot_props_end`
+/// with what this answered. Then the client's markup, and `slot_end`.
+pub fn Html.slot_props_begin(mut h: Html, name: str, key: str) -> u64 {
+    h.out.push_str("<!--s:")
+    slot_id(mut h, name, key)
+    h.out.push_str(" ")
+    h.len()
+}
+
+/// The props are written: `at` is what `slot_props_begin` answered. JSON has
+/// a `>` only in a string, and a `>` could end the comment, so each is
+/// written `\u003e`.
+pub fn Html.slot_props_end(mut h: Html, at: u64) {
+    let end = h.len()
+    let i = at
+    while i < end {
+        if h.out.view_of()[i] == 62 { break }
+        i += 1
+    }
+    if i < end {
+        let props = std.text.from_utf8_lossy(h.out.view_of()[at..end])
+        h.out.truncate(at)
+        let from: u64 = 0
+        let n = end - at
+        for k in 0..n {
+            if std.text.byte(props, k) == 62 {
+                if from < k { h.out.push_str_range(props, from, k - from) }
+                h.out.push_str("\\u003e")
+                from = k + 1
+            }
+        }
+        if from < n { h.out.push_str_range(props, from, n - from) }
+    }
+    h.out.push_str("-->")
+}
+
+/// Close slot `name`'s occurrence `key`.
+pub fn Html.slot_end(mut h: Html, name: str, key: str) {
+    h.out.push_str("<!--/s:")
+    slot_id(mut h, name, key)
+    h.out.push_str("-->")
+}
+
+/// `name`, then `:key` for a key. A key is the app's (an entity's id, say),
+/// so the three bytes the marker needs are written escaped, as in a URL: a
+/// space (which ends the id), `>` (which could end the comment) and `%`.
+/// The client sees the key as it is written here.
+priv fn slot_id(mut h: Html, name: str, key: str) {
+    h.out.push_str(name)
+    let n = std.text.len(key)
+    if n == 0 { return }
+    h.out.push_str(":")
+    let from: u64 = 0
+    for i in 0..n {
+        let b = std.text.byte(key, i)
+        if b == 32 || b == 62 || b == 37 {
+            if from < i { h.out.push_str_range(key, from, i - from) }
+            h.out.push_str(if b == 32 { "%20" } else if b == 62 { "%3E" } else { "%25" })
+            from = i + 1
+        }
+    }
+    if from == 0 { h.out.push_str(key) } else if from < n { h.out.push_str_range(key, from, n - from) }
+}
+
+// ----- the client -----------------------------------------------------------------
+
+/// A slot occurrence's place in the DOM: its markers' parent, and the
+/// markers, each in a slot (`plasma.web.slot_range`, in web/host, asks the
+/// frames host for them). The host keeps `parent` right when a morph moves
+/// the occurrence.
+@derive(Copy, Default)
+pub struct SlotRange {
+    pub parent: u32 = 0
+    pub start: u32 = 0
+    pub end: u32 = 0
+}
+
+/// Start hydrating occurrence `r` (the page's, at t = 0): the stamps that
+/// follow claim the server's markup between its markers, until `hydrated`.
+pub fn Dom.slot_claim(mut d: Dom, r: SlotRange) {
+    d.hydrate(r.parent)
+    d.claim_after(r.parent, r.start)
+}
+
+/// Put `nodes` in occurrence `r`, at its end.
+pub fn Dom.slot_insert(mut d: Dom, r: SlotRange, nodes: [u32]) {
+    d.insert(r.parent, r.end, nodes)
+}
+
+/// Free `r`'s slots: the morph that dropped the occurrence took its nodes
+/// out. Its component's owner is the caller's to dispose, and its stamps'
+/// slots to release.
+pub fn Dom.slot_release(mut d: Dom, r: SlotRange) {
+    d.release(r.parent, 3)
+}

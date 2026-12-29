@@ -17,6 +17,7 @@ bench/web/hydrate/out/
 bench/web/stream/out/
 bench/web/islands/out/
 bench/hackernews/solid/dist/
+bench/hackernews/solid-sc/dist/
 bench/jfb/upstream/
 bench/jfb/frameworks/keyed/*/node_modules/
 bench/jfb/frameworks/keyed/*/dist/

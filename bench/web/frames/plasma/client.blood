@@ -1,0 +1,192 @@
+namespace bench.frames
+
+// The frames check's client (../wasm.js): a counter in each slot occurrence
+// of a frame, as a client component in a server component's slot. The
+// frames host (web/js/plasma-frames.js) tells it of each occurrence: one in
+// the page's markup is claimed (`fc_mount` with `claim`), one a later
+// answer brings is stamped into its empty range, and one that goes is
+// disposed (`fc_drop`). Each counter finds its occurrence's place with
+// `plasma.web.slot_range`, under an owner of its own, so it lives as long
+// as its occurrence, wherever a morph moves it.
+
+@derive(Eq, Default)
+pub enum Val {
+    @std.Default(default)
+    Nil
+    Num(i64)
+}
+
+pub enum Kind {
+    /// The count of the counter in occurrence `at`.
+    Count { at: u32 }
+    /// A cleanup: free a stamp's slots.
+    Release { first: u32, count: u32 }
+}
+
+@derive(Copy)
+struct Held {
+    live: bool
+    owner: plasma.Id
+    count: plasma.Id
+    pin: bench.frames.Pin
+    range: plasma.web.SlotRange
+    /// How often its props changed.
+    updates: i64
+}
+
+pub struct State {
+    dom: plasma.web.Dom
+    /// By the frames host's occurrence handle.
+    held: Vec<Held>
+    top: plasma.Id
+    tpl: plasma.web.Tpl
+    click: u32
+    live: u32
+}
+
+priv const INC: u32 = 1
+
+priv fn num(v: Val) -> i64 {
+    match v {
+        .Num(n) => n
+        _ => 0
+    }
+}
+
+impl plasma.App<Val, State> for Kind {
+    fn uses_async() -> bool { false }
+    fn run(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) -> Val {
+        match k {
+            .Count { at } => {
+                let s = rt.state.held[at.to_u64()].count
+                rt.get(s)
+            }
+            .Release { .. } => .Nil
+        }
+    }
+    fn apply(k: Self, mut rt: plasma.Runtime<Kind, Val, State>, value: Val) {
+        match k {
+            .Count { at } => {
+                let slot = rt.state.held[at.to_u64()].pin.count
+                rt.state.dom.set_text_i64(slot, num(value))
+            }
+            .Release { .. } => {}
+        }
+    }
+    fn clean(k: Self, mut rt: plasma.Runtime<Kind, Val, State>) {
+        match k {
+            .Release { first, count } => rt.state.dom.release(first, count)
+            _ => {}
+        }
+    }
+}
+
+pub struct App {
+    rt: plasma.Runtime<Kind, Val, State>
+}
+
+priv fn none() -> Held {
+    let id = plasma.Id { index: 0, generation: 0 }
+    Held { live: false, owner: id, count: id, pin: std.Default.default<bench.frames.Pin>(), range: std.Default.default<plasma.web.SlotRange>(), updates: 0 }
+}
+
+@export("fc_new")
+pub fn fc_new() -> u64 {
+    let id = plasma.Id { index: 0, generation: 0 }
+    let state = State { dom: plasma.web.Dom.new(), held: [], top: id, tpl: plasma.web.Tpl { id: 0, slots: 0 }, click: 0, live: 0 }
+    let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
+    rt.state.tpl = bench.frames.Pin.template(mut rt.state.dom)
+    rt.state.click = rt.state.dom.event("click")
+    rt.state.top = rt.root { _rt, move o => o }
+    provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
+    std.hot.box_new<App>(App { rt })
+}
+
+/// A counter in occurrence `at`, from its props `{"start"}`: the server's
+/// markup claimed (`claim`, the page's), or stamped into the empty range.
+@export("fc_mount")
+pub fn fc_mount(handle: u64, at: u32, claim: u32, props: [u8]) {
+    let app = std.hot.box_take<App>(handle)
+    let j = plasma.web.Json.new(plasma.web.from_js(props))
+    let start: i64 = 0
+    let more = j.object()
+    while more {
+        if j.key(["start"]) == 0 { start = j.int() } else { j.skip() }
+        more = j.more(125)
+    }
+    let r = std.Default.default<plasma.web.SlotRange>()
+    provide { plasma.web.WebHost } { r = plasma.web.slot_range(mut app.rt.state.dom, at) }
+    while app.rt.state.held.len() <= at.to_u64() { app.rt.state.held.push(none()) }
+    let s = app.rt.enter_root(app.rt.state.top)
+    let count = app.rt.signal(.Num(start))
+    if claim != 0 { app.rt.state.dom.slot_claim(r) }
+    let pin = bench.frames.Pin.stamp(mut app.rt.state.dom, app.rt.state.tpl)
+    app.rt.on_cleanup(Kind.Release { first: pin.root, count: app.rt.state.tpl.slots })
+    app.rt.state.held[at.to_u64()] = Held { live: true, owner: s.root, count, pin, range: r, updates: 0 }
+    app.rt.render_effect(Kind.Count { at })
+    let click = app.rt.state.click
+    app.rt.state.dom.handler(pin.root, click, INC, at)
+    app.rt.leave(s)
+    if claim != 0 { app.rt.state.dom.hydrated() } else { app.rt.state.dom.slot_insert(r, [pin.root]) }
+    app.rt.state.live += 1
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// Occurrence `at`'s props changed: counted, for the check.
+@export("fc_update")
+pub fn fc_update(handle: u64, at: u32) {
+    let app = std.hot.box_take<App>(handle)
+    app.rt.state.held[at.to_u64()].updates += 1
+    std.hot.box_put<App>(handle, move app)
+}
+
+/// Occurrence `at` went (the host took its nodes out): its counter and its
+/// slots go.
+@export("fc_drop")
+pub fn fc_drop(handle: u64, at: u32) {
+    let app = std.hot.box_take<App>(handle)
+    let h = app.rt.state.held[at.to_u64()]
+    app.rt.dispose(h.owner)
+    app.rt.state.dom.slot_release(h.range)
+    app.rt.state.held[at.to_u64()] = none()
+    app.rt.state.live -= 1
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+}
+
+@export("fc_event")
+pub fn fc_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    if handler == INC && app.rt.state.held[data.to_u64()].live {
+        let s = app.rt.state.held[data.to_u64()].count
+        let v = num(app.rt.get(s))
+        app.rt.set(s, .Num(v + 1))
+    }
+    app.rt.flush()
+    provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
+    std.hot.box_put<App>(handle, move app)
+    0
+}
+
+/// How many counters are live, and how many props changes they heard.
+@export("fc_live")
+pub fn fc_live(handle: u64) -> u32 {
+    let app = std.hot.box_take<App>(handle)
+    let n = app.rt.state.live
+    std.hot.box_put<App>(handle, move app)
+    n
+}
+
+@export("fc_updates")
+pub fn fc_updates(handle: u64) -> i64 {
+    let app = std.hot.box_take<App>(handle)
+    let n: i64 = 0
+    for k in 0..app.rt.state.held.len() { n += app.rt.state.held[k].updates }
+    std.hot.box_put<App>(handle, move app)
+    n
+}
+
+pub fn root() {}

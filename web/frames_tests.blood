@@ -1,0 +1,74 @@
+namespace plasma.web.tests
+
+// Server components: a frame's wrapper and its slots' markers, as the
+// server writes them and web/js/plasma-frames.js reads them, and the
+// client's claim of an occurrence's markup.
+
+test "a frame is its markup in a wrapper naming its call" {
+    let h = plasma.web.Html.new(0)
+    h.frame_begin("story", "30186326")
+    h.raw("<div class=\"item-view\"></div>")
+    h.frame_end()
+    h.frame_begin("nav", "")
+    h.frame_end()
+    h.frame_begin("a\"b", "<x&y>")
+    h.frame_end()
+    assert h.finish() == "<plasma-frame data-fid=\"story\" data-fa=\"30186326\" style=\"display:contents\"><div class=\"item-view\"></div></plasma-frame><plasma-frame data-fid=\"nav\" style=\"display:contents\"></plasma-frame><plasma-frame data-fid=\"a&quot;b\" data-fa=\"&lt;x&amp;y>\" style=\"display:contents\"></plasma-frame>"
+}
+
+test "a slot occurrence is a range between two markers naming it, its props in the first" {
+    let h = plasma.web.Html.new(0)
+    h.slot_begin("children", "")
+    h.slot_end("children", "")
+    let at = h.slot_props_begin("pin", "7")
+    h.raw("{\"id\":7,\"on\":true}")
+    h.slot_props_end(at)
+    h.raw("<button>pin</button>")
+    h.slot_end("pin", "7")
+    assert h.finish() == "<!--s:children--><!--/s:children--><!--s:pin:7 {\"id\":7,\"on\":true}--><button>pin</button><!--/s:pin:7-->"
+}
+
+test "nothing in a key or the props ends the marker early" {
+    let h = plasma.web.Html.new(0)
+    let at = h.slot_props_begin("row", "a b>c%d")
+    h.json_str("--> and >")
+    h.slot_props_end(at)
+    h.slot_end("row", "a b>c%d")
+    let s = h.finish()
+    assert s == "<!--s:row:a%20b%3Ec%25d \"--\\u003e and \\u003e\"--><!--/s:row:a%20b%3Ec%25d-->"
+    // The props still read as the string the server wrote.
+    let j = plasma.web.Json.new("\"--\\u003e and \\u003e\"")
+    assert j.string() == "--> and >"
+}
+
+test "props with nothing to escape are written as they are" {
+    let h = plasma.web.Html.new(0)
+    h.raw("<li>")
+    let at = h.slot_props_begin("pin", "")
+    h.json_u64(12)
+    h.slot_props_end(at)
+    h.slot_end("pin", "")
+    h.raw("</li>")
+    assert h.finish() == "<li><!--s:pin 12--><!--/s:pin--></li>"
+}
+
+test "an occurrence's client claims the server's markup between its markers" {
+    let d = plasma.web.Dom.new()
+    let t = d.template("<b> </b>", [[0]])
+    let _ = d.frame()
+    // What `plasma.web.slot_range` makes: three slots the host fills.
+    let first = d.slots(3)
+    let r = plasma.web.SlotRange { parent: first, start: first + 1, end: first + 2 }
+    d.slot_claim(r)
+    let b = d.stamp(t)
+    d.set_text(b + 1, "x")
+    d.hydrated()
+    let c = d.stamp(t)
+    d.slot_insert(r, [c])
+    d.slot_release(r)
+    let (ops, _) = d.frame()
+    // CLAIM_AT the parent from the start marker; CLAIM from the parent; the
+    // claim's write dropped; a STAMP inserted before the end marker; the
+    // range's three slots freed.
+    assert ops == [27, first, first + 1, 13, t.id, b, first, 2, t.id, c, 7, first, first + 2, 1, c, 12, first, 3]
+}

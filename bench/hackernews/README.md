@@ -40,3 +40,24 @@ Run either app's server on its own: `PORT=3105 node server.js` in `solid/`, `POR
   - Then come medians over loads with a warm cache (repeat visits) and, with `--cold N`, over loads in a new profile, with both apps' loads alternating. It reports the first and the largest contentful paint (streamed, the largest is the view's) and the bytes sent. It also reports hydration: Solid's `_$HY.done`, set a timer tick after it hydrates, streamed boundaries included; Plasma's `hn_hydrate` returning, or when streamed, `hn_fill`. `--latency MS` sets both servers' `HN_LATENCY`, and `--swap` streams Plasma's out of order. Last, client navigation: a click until the view is in the DOM and painted.
 
 Pause anything else that uses the CPU first.
+
+## Server components
+
+Solid's other hackernews example, `examples/hackernews` (`solid-sc/`, on Solid 2.0.4), makes every screen a server component: the nav and each route's view are `"use server"` functions answering markup. The browser gets the router and the frames runtime, and none of the screens' code. A navigation calls the route's function again and morphs the page's frame toward its answer. Plasma's twin is `plasma/sc`, on [Plasma's server components](../../docs/web.md#server-components). Both serve the same fixtures as the SPA twins.
+
+```sh
+cd bench/hackernews/solid-sc && npm ci && npm run build && cd ..
+(cd plasma && node build.mjs)     # also builds bench/out/hn_sc_server.wasm and hn_sc_client.js
+node sc.mjs check                 # each page's body, and each screen's answer, the same as Solid's
+node sc.mjs server                # each page and answer rendered in process (µs), and their bytes
+node sc.mjs browser --cold 5      # headless Chrome: checks, then paint, navigation, the client's bytes
+```
+
+Run either on its own: `PORT=3004 node server.js` in `solid-sc/`, `PORT=3007 node server.mjs` in `plasma/sc/`.
+
+- `solid-sc/` is Solid's example as it is at `@solidjs/web@2.0.4`, but for its data source, the SPA twin's `src/server/hn.ts`. That file has no `import "server-only"`: the example's vite plugin (3.0.1, the latest) loads a server component's imports in the client build to find their stylesheets, and the marker fails that build. The client build still leaves the module out.
+- `plasma/sc/server` writes the page and each answer in Wasm with the SPA twin's page code (`hn-app`): the nav's frame, then the route's, with `web/frames.blood`. `server.mjs` serves the page, and the route's function called again at `/_frame/<path>`. An answer is the screen's markup as `text/html`, its call in `x-plasma-fid` and `x-plasma-fa`, `public, max-age=60` as Solid's are.
+- `plasma/sc/client.js` is the router: Solid's link and history handling, its preload on intent (20 ms of hover, focus or touch), a minute's freshness for an answer, and the active link marked as the server marks it. There are no client components, so there is no Wasm. Another route's screen is swapped in whole, and the one it replaces is kept: going back within a minute puts it back with no request, and the threads a reader collapsed stay collapsed. Solid's example asks again, and its collapsed threads open.
+- The page's head has the client's script after the stylesheet, without `defer`, so the parser waits for the stylesheet before it reads the body. With `defer`, Chrome parsed the story's whole 740 KB before the stylesheet came, and painted nothing until it had laid all of it out: first paint in a new profile at 224 ms against Solid's 160. It is 160 ms against Solid's 148 now. The parse then ends later, as the browser paints while it parses: the client is ready at 270 ms instead of 220, against Solid's 317.
+- `sc.mjs check` compares each page's body and each answer's markup with Solid's: its answer is a stream of JSON records, whose markup is read out of them. Solid's hydration keys and markers, scripts, and each frame wrapper's name and attributes are left out.
+- `sc.mjs browser` first checks both in Chrome: each page as loaded, and as navigated to (to the story, to the feed, back), is the server's, with no error. It then measures warm loads (and, with `--cold N`, loads in a new profile), both apps alternating; navigation with the answers in the HTTP cache, as both send them, and with nothing cached; and the client's bytes.

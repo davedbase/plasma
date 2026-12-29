@@ -164,6 +164,10 @@ priv fn Dom.alloc(mut d: Dom, count: u32) -> u32 {
     first
 }
 
+/// `count` slots, together, for nodes a host puts in them itself (a slot
+/// occurrence's: web/frames.blood). Free them with `release`.
+pub fn Dom.slots(mut d: Dom, count: u32) -> u32 { d.alloc(count) }
+
 /// Free a block of slots (a stamp's): JS drops its nodes when this frame
 /// is applied.
 pub fn Dom.release(mut d: Dom, first: u32, count: u32) {

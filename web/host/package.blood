@@ -1,7 +1,7 @@
-/// The web host's import (`web_apply`), for apps that run in a browser.
+/// The web host's imports (`web_apply`, and `web_range` for server components), for apps that run in a browser.
 Package {
     name: "plasma-web-host"
     src: "."
     deps: [Dep { name: "plasma-web", source: .Path { path: ".." } }]
-    ffi: Ffi { symbols: ["web_apply"], common: Link { ld_flags: ["--allow-undefined"] } }
+    ffi: Ffi { symbols: ["web_apply", "web_range"], common: Link { ld_flags: ["--allow-undefined"] } }
 }
