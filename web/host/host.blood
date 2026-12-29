@@ -1,13 +1,25 @@
 namespace plasma.web
 
-// The DOM host's one import: JS applies a frame (web/js/plasma-web.js).
-// A package of its own, so that only an app that runs in a browser links
-// against it (Wasm with `--allow-undefined`); the rest of the web host
-// builds and tests on any target.
+// The DOM host's imports: JS applies a frame (web/js/plasma-web.js), and
+// the frames host (web/js/plasma-frames.js) puts a slot occurrence's nodes
+// where Wasm asks. A package of its own, so that only an app that runs in a
+// browser links against it (Wasm with `--allow-undefined`); the rest of the
+// web host builds and tests on any target. An app imports only what it
+// calls: one without server components has no `web_range`.
 
-/// The import that applies a frame.
+/// The imports that apply a frame, and that name a slot occurrence's nodes.
 pub extern service WebHost {
     fn apply(ops: [u32], text: [u8]) = "web_apply"
+    fn range(slot: u32, at: u32) = "web_range"
+}
+
+/// Slot occurrence `at`'s place (its handle, as the frames host gave it to
+/// the app): the host puts its markers' parent and its markers in three new
+/// slots at once, before this frame's ops, which may name them, are applied.
+pub fn plasma.web.slot_range(mut d: plasma.web.Dom, at: u32) -> plasma.web.SlotRange needs { plasma.web.WebHost } {
+    let first = d.slots(3)
+    plasma.web.WebHost.range(first, at)
+    plasma.web.SlotRange { parent: first, start: first + 1, end: first + 2 }
 }
 
 /// Hand `d`'s frame to JS and start the next.

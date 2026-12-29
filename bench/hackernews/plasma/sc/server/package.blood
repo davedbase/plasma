@@ -1,0 +1,15 @@
+/// The hackernews example's server-components twin (Solid's
+/// examples/hackernews): its pages and its frames, as Wasm exports for
+/// ../server.mjs.
+Package {
+    name: "hn-sc-server"
+    src: "."
+    entry: "hn.sc.root"
+    deps: [
+        Dep { name: "hn-app", source: .Path { path: "../../app" } },
+        Dep { name: "plasma-web", source: .Path { path: "../../../../../web" } },
+    ]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["hn_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

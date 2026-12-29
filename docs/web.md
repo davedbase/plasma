@@ -13,6 +13,7 @@
 | `Transfusion`, `Json` | hydration data, with `Html.transfusion_begin` on the server (see [Transfusion](transfusion.md)) |
 | `web/stream.blood`, `Reveal` | streaming with loading boundaries (see [Streaming](streaming.md)) |
 | `web/islands.blood`, `Dom.island` | islands: a page that is the server's markup, with parts that hydrate each on their own (see [Islands](#islands)) |
+| `web/frames.blood`, `web/js/plasma-frames.js` | server components: a frame of the server's markup that the client morphs toward each new answer, with slots the client fills (see [Server components](#server-components)) |
 | `web/js/plasma-web.js` | the JS half: applies frames, dispatches events, and loads a split module (`splitModule`) |
 | `web/js/plasma-server.js` | the server's JS half: runs a server module in a Cloudflare Worker, Node, Deno or Bun, and streams its parts (see [Deploying to Cloudflare](cloudflare.md)) |
 | `tools/split.mjs` | splits an app's module in two by what its pages run as they load, opt in (see [Splitting a module](#splitting-a-module)) |
@@ -47,6 +48,23 @@ A page can be the server's markup with parts that hydrate each on their own: Sol
 - **Against Solid.** Solid finds an island by its hydration keys: `<Hydration id>` on the server, `hydrate(fn, root, { renderId })` on the client. Plasma's markup has no keys, so an island is found by its number. Solid itself writes no wrapper and no props; a framework adds them. The example gives both sides the same ones.
 - `bench/web/islands` is the worked example: two counters and a picker in a page with a 200-row static table, checked against Solid's in Chrome.
 - [Plasma's website](../site/README.md) is a page of islands too: a reactive graph, keyed cells and a counter in a page the server writes, on Node or a Cloudflare Worker.
+
+## Server components
+
+Solid 2's server components ("frames"): a server function that answers markup. The browser gets the markup and never the function's code. Calling it again, for a navigation, a refresh or other arguments, answers new markup, and the client morphs the frame toward it in place. The client puts its own components in slots, positions the server marks. A slot's content is the client's, so it lives through every morph. Where islands are client parts in a server page, these are server parts in a client page.
+
+- **On the server,** `h.frame_begin(fid, fa)` and `h.frame_end()` put a call's markup in a `<plasma-frame data-fid="fn" data-fa="args" style="display:contents">`, as Solid's `<solid-frame>`. The app names its function (`fid`) and the call's arguments (`fa`) itself: Plasma has no compiler step to make them from a `"use server"` function.
+- **Slots.** `h.slot_begin(name, key)` and `h.slot_end(name, key)` mark an occurrence as a range between two comments, `<!--s:name:key props-->` and `<!--/s:name:key-->`. `h.slot_props_begin(name, key)` and `h.slot_props_end(at)` write its props, one JSON value. The key names the occurrence, as Solid's `$key` does, so its client state follows its entity through reorders; it is empty for a one-of-a-kind position. In the page, the server writes the client component's markup in the range, and the client claims it. In a later answer, the range is empty and the client renders it, as Solid's server never renders a client component after the page has loaded.
+- **A later answer** is the markup itself, as plain `text/html`. Solid's is a length-prefixed stream of JSON records, the markup escaped inside one; Plasma's needs no decoding, and the browser parses it as it would a page.
+- **On the client,** `createFrames(host, app)` in `web/js/plasma-frames.js` makes the frames host. It is a module of its own, so an app without server components loads none of it.
+  - `frames.adopt(document)` finds the page's frames and tells the app of each slot occurrence, to claim.
+  - `frames.render(frame, html, fid, fa)` applies an answer. The same function's is morphed in; another function's is swapped in whole; one the same as the frame's last is not applied again.
+  - `frames.show(frame, fid, fa)` puts back what a call showed before a swap, if that was within 60 s: going back needs no request and parses nothing, and the browser's state in the markup (a thread the reader collapsed) is still there. Up to 16 calls' content is kept, unless it holds slot occurrences, whose content is the client's.
+  - The app hears of each occurrence: `mount(handle, occurrence, claim)`, `update(handle, occurrence)` when its props change, and `drop(handle, occurrence)` when it goes. They come after the morph: the drops, then the updates, then the mounts, each in page order.
+- **The morph is Solid's.** An element matches by tag and its `_key` attribute; without one, by position and tag. `data-preserve` and a frame inside are left alone, and a `<details>` or `<dialog>`'s `open` is the browser's. A slot occurrence moves with what it holds: to a new position, to another parent, or into a subtree the new markup has nothing like. `bench/web/frames` checks it case by case, and on 1,000 random trees morphed by Plasma's and by Solid's own `morph`.
+- **Wasm in a slot.** `frames.imports(host.imports)` adds `web_range` to the host's imports. In `mount`, the app's module calls `plasma.web.slot_range(dom, handle)` for the occurrence's parent and markers, each in a slot the host keeps right through morphs. `dom.slot_claim(range)` claims the server's markup in it; `dom.slot_insert(range, nodes)` puts the app's nodes in; `dom.slot_release(range)` frees it after `drop`. `bench/web/frames/plasma` is the worked example: a counter in each occurrence, claimed with no DOM write, kept through a reorder and a move.
+- `bench/hackernews/plasma/sc` is Solid's server-components hackernews example on Plasma: every screen a server component, a router of 2.7 KB (brotli) in the browser and no Wasm. See [its README](../bench/hackernews/README.md#server-components).
+- **Not here yet:** Solid's single-flight mutations and form actions (its `todos-server` example), and an answer that streams its boundaries in parts.
 
 ## Templates
 

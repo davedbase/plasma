@@ -9,6 +9,7 @@ Every figure here is Plasma against Solid 2.0.4, on the same machine and in the 
 - [The Wasm stack](#the-wasm-stack): reserved at load, how much the apps use, and a smaller one opt in
 - [The web host](#the-web-host): server rendering, hydration, the DOM lab, TodoMVC
 - [Solid's hackernews example](#solids-hackernews-example): server, page size, browser, client size
+- [Server components](#server-components): Solid's server-components hackernews example
 - [Streaming](#streaming): the hackernews story with its data 100 ms away
 - [Transfusion against seroval](#transfusion-against-seroval): serializing and deserializing the same data
 
@@ -166,6 +167,33 @@ Each client's Wasm, brotli q11, built today with the one documented build:
 | Hackernews | 35.1 KB |
 
 An app that never uses async memos, boundaries, optimistic writes or thrown errors answers `uses_async() -> false`, and its build leaves the async layer out.
+
+## Server components
+
+Solid's other hackernews example, `examples/hackernews`, makes every screen a server component, against the same app on [Plasma's server components](web.md#server-components). Both serve the same fixtures, and each page and each screen's answer is the same markup as Solid's (see [its README](../bench/hackernews/README.md#server-components)). Measured on 2026-12-28.
+
+```sh
+cd bench/hackernews && node sc.mjs check && node sc.mjs server && node sc.mjs browser --cold 15
+```
+
+| | Solid 2.0.4 | Plasma | Plasma / Solid |
+|---|---:|---:|---:|
+| The story's answer to a navigation, server render | 15.9 ms | 0.45 ms | 0.03× |
+| The story page, server render | 17.8 ms | 0.46 ms | 0.03× |
+| The story's answer, sent (brotli q4) | 186.3 KB | 184.5 KB | 0.99× |
+| The client's scripts, brotli | 45.4 KB, and 3.8 KB at the first navigation | 3.0 KB | 0.07× |
+| Navigating to the story, nothing cached | 238 ms | 197 ms | 0.83× |
+| Navigating to the story, its answer in the HTTP cache | 218 ms | 211 ms | 0.97× |
+| Going back to the story | 273 ms | 179 ms | 0.66× |
+| The story page's first paint, warm | 152 ms | 136 ms | 0.89× |
+| The story page's first paint, cold | 148 ms | 160 ms | 1.08× |
+| The client ready on the story page, cold | 317 ms | 270 ms | 0.85× |
+
+- **The renders.** Each app runs in its own Node process, pinned to one core. Solid's figure is `handleRequest` with its whole body read. Over four runs, Solid's story page took 17.8 to 35.1 ms, and Plasma's 0.43 to 0.46 ms. In the run in the table, the feed's answer took 37 µs against Solid's 753 µs, and the user's 2.4 µs against 413 µs.
+- **The answers.** Solid's is a stream of JSON records with the markup escaped in one, 799.5 KB raw for the story. Plasma's is the markup, 738.9 KB raw. Brotli makes them about the same size.
+- **The client** is the router and the frames host, with no Wasm, since the example has no client components. Solid's is its router, its runtime and seroval, and its frames runtime loads at the first navigation.
+- **Navigation** is a click until the new screen is in the DOM and painted, with both apps alternating. Most of it is the browser laying out 1,406 comments. Going back, Plasma puts back the screen it kept, with no request and nothing parsed. Solid asks for the story again, from the HTTP cache, and builds it anew.
+- **First paint.** Plasma's page reaches the browser about 40 ms before Solid's, but in a new profile its story paints 12 ms later. Solid's async module script runs while the page parses, which gives Chrome a chance to paint, and Plasma's page has no such script. Warm, Plasma's story paints first. The user page and the feed paint at 0.86 to 1.00× Solid's time, warm and cold.
 
 ## Streaming
 
