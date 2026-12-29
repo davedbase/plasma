@@ -15,7 +15,7 @@ Plasma against Solid 2.0.4, in the same Node or Chrome on the same machine. Belo
 | **Reactive core**, 30 workloads (geometric mean) | | | **0.136×** |
 | Server render, a 1,000-row table | 288 µs | 81 µs | 0.28× |
 | Hydrating that page | 11.7 ms | 2.0 ms | 0.17× |
-| js-framework-benchmark, its own harness: weighted geometric mean | 1.10 | 1.03 | 0.94× |
+| js-framework-benchmark, its own harness: weighted geometric mean | 1.10 | 1.06 | 0.96× |
 | js-framework-benchmark: memory after 1,000 rows, with Wasm memory | 2.90 MB | 3.80 MB | 1.31× |
 | TodoMVC, 100 items, warm | 20.4 ms | 9.7 ms | 0.48× |
 | Hackernews story page, server render | 26.0 ms | 0.97 ms | 0.04× |
@@ -25,11 +25,11 @@ Plasma against Solid 2.0.4, in the same Node or Chrome on the same machine. Belo
 | Hackernews with server components: the client's scripts (brotli) | 45.4 KB | 3.0 KB | 0.07× |
 | That page's hydration data serialized: seroval against Transfusion | 4,926 µs | 624 µs | 0.13× |
 
-js-framework-benchmark's own results table, Plasma beside vanillajs, Solid 1.9.3 and Solid 2.0.4 (one run, 2026-12-28; Plasma's memory, size and first paint measured again after its module got smaller):
+js-framework-benchmark's own results table, with Plasma beside Solid 2.0.4, four of the most popular frameworks and vanillajs, the benchmark's hand-written baseline (2026-12-29, each cell the middle of three runs):
 
-<p><img src="docs/jfb-results.png" alt="js-framework-benchmark's results table: duration, memory, and size and first paint for vanillajs, Plasma, Solid 1.9.3 and Solid 2.0.4" width="484"></p>
+<p><img src="docs/jfb-results.png" alt="js-framework-benchmark's results table: duration, memory, and size and first paint for vanillajs, Plasma, Solid 2.0.4, Svelte, Vue, Angular and React" width="694"></p>
 
-The harness's memory rows leave out Wasm memory, which flatters Plasma: with it, Plasma's run memory is 3.80 MB against Solid 2's 2.90. The js-framework-benchmark figures in the key benchmarks are the median of four runs ([bench/jfb](bench/jfb/README.md)).
+Overall, Plasma is the fastest of the six frameworks, 5% behind vanillajs. It downloads more than Solid 2, Svelte and Vue, and paints later than they do. The table's memory rows leave out Wasm memory, which flatters Plasma: with it, Plasma's run memory is 3.80 MB, against 2.90 for Solid 2, 2.87 for Svelte, 3.90 for Vue, 4.41 for React and 4.56 for Angular. Every figure and the method: [bench/jfb](bench/jfb/README.md).
 
 The reactive core, by kind of workload:
 
@@ -55,7 +55,7 @@ Every core workload's checksum matches Solid's, and the server-rendered table is
 | `tools/` | `tpl.mjs`, the template compiler, and `json.mjs`, which writes Transfusion readers and writers from an app's types |
 | `bench/` | The core's workloads, and `bench/js`, which runs them on Solid and on Plasma |
 | `bench/web/` | The web host against Solid's: server rendering, the keyed app, hydration, forms and portals, TodoMVC, templates, streaming and islands |
-| `bench/jfb/` | js-framework-benchmark's own harness, with Plasma's entry beside Solid 1, Solid 2 and vanillajs |
+| `bench/jfb/` | js-framework-benchmark's own harness, with Plasma's entry beside Solid 2, Svelte, Vue, Angular, React and vanillajs |
 | `bench/hackernews/` | Solid's hackernews examples, the SPA and the server-components one, against the same apps on Plasma |
 | `bench/transfusion/` | Transfusion against seroval |
 | `bench/oracle/` | Random programs run on Solid and on Plasma, their effect logs compared line by line |

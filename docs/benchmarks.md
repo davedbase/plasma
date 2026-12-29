@@ -2,10 +2,10 @@
 
 [Back to the README](../README.md)
 
-Every figure here is Plasma against Solid 2.0.4, on the same machine and in the same engine: Node 24.22.0 or headless Chrome, on an i7-8700K under WSL2, with nothing else running. All were measured on 2026-12-27. Lower ratios are better for Plasma.
+Every figure here is Plasma against Solid 2.0.4, on the same machine and in the same engine: Node 24.22.0 or headless Chrome, on an i7-8700K under WSL2, with nothing else running. All were measured on 2026-12-27, unless a section gives another date. Lower ratios are better for Plasma.
 
 - [The reactive core](#the-reactive-core): 30 workloads against `@solidjs/signals`
-- [js-framework-benchmark](#js-framework-benchmark): its own harness, with Plasma beside Solid 1, Solid 2 and vanillajs
+- [js-framework-benchmark](#js-framework-benchmark): its own harness, with Plasma beside Solid 2, Svelte, Vue, Angular, React and vanillajs
 - [The Wasm stack](#the-wasm-stack): reserved at load, how much the apps use, and a smaller one opt in
 - [The web host](#the-web-host): server rendering, hydration, the DOM lab, TodoMVC
 - [Solid's hackernews example](#solids-hackernews-example): server, page size, browser, client size
@@ -72,21 +72,22 @@ Where Plasma is closest to Solid:
 
 ## js-framework-benchmark
 
-[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), Solid 1 and the benchmark's vanillajs baseline, in headless Chrome 159. Each figure is the median of four full runs of the harness.
+[`bench/jfb`](../bench/jfb/README.md) runs [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark)'s own harness, at a pinned commit. Plasma's entry runs beside Solid 2.0.4 (Solid's own entry, pinned to that version), upstream's entries for Svelte 5, Vue 3, Angular 22 and React 19, and the benchmark's vanillajs baseline, in headless Chrome 159. Each figure is the median of three full runs of the harness on 2026-12-29.
 
-| | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
-|---|---:|---:|---:|---:|---:|
-| Duration, weighted geometric mean of nine | 1.01 | 1.09 | 1.10 | 1.03 | 0.94× |
-| Partial update | 43.5 ms | 45.3 ms | 47.5 ms | 43.2 ms | 0.91× |
-| Clear rows | 27.0 ms | 33.6 ms | 30.1 ms | 29.1 ms | 0.97× |
-| Memory after 1,000 rows | 1.87 MB | 2.67 MB | 2.90 MB | 3.80 MB with Wasm memory | 1.31× |
-| Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 27.3 KB | 1.34× |
-| First paint | 59.0 ms | 59.3 ms | 130 ms | 177 ms | 1.36× |
+| | vanillajs | Plasma | Solid 2.0.4 | Svelte | Vue | Angular | React | Plasma / Solid 2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Duration, weighted geometric mean of nine | 1.01 | 1.06 | 1.10 | 1.14 | 1.25 | 1.42 | 1.46 | 0.96× |
+| Partial update | 40.6 ms | 43.6 ms | 46.3 ms | 46.1 ms | 51.3 ms | 44.1 ms | 56.7 ms | 0.94× |
+| Clear rows | 25.4 ms | 28.3 ms | 29.4 ms | 31.9 ms | 39.5 ms | 47.4 ms | 52.6 ms | 0.96× |
+| Memory after 1,000 rows (Plasma's with Wasm memory) | 1.86 MB | 3.80 MB | 2.90 MB | 2.87 MB | 3.90 MB | 4.56 MB | 4.41 MB | 1.31× |
+| Compressed size | 2.5 KB | 27.3 KB | 20.3 KB | 9.7 KB | 23.3 KB | 44.7 KB | 51.4 KB | 1.34× |
+| First paint | 58.8 ms | 173 ms | 123 ms | 74.4 ms | 138 ms | 257 ms | 345 ms | 1.41× |
 
-- **Ahead of Solid 2 on all nine:** by 5–26% at partial update, select, swap, remove and create many rows, and by 1–3% at the other four. Fastest of the four at partial update, select and remove row.
-- **Four runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm. In the fourth, the machine slowed for four minutes, and the two benchmarks it hit were run again on all four entries.
+- **Against Solid 2:** ahead by 18% at select row, by 3–6% at replace, partial update, swap, remove and clear, and level (within 1%) at create, create many and append.
+- **Against the others:** the lowest mean of the six frameworks, 5% behind vanillajs. Angular is faster at remove row (36.8 ms against 39.3).
+- **Three runs, not one.** A single run can move by more than the gaps between entries: the second had create rows at 121 ms on vanillajs and 145 on Solid 2, against 72 and 77 in the other two.
 - **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 1.94 MB after 1,000 rows and the same after they are cleared. 1 MB of it is the stack the toolchain gives every Wasm module, which is reserved at load, not downloaded, and of which the app writes 7.5 KB ([The Wasm stack](#the-wasm-stack)); the rows' heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's. It was 1.6 MB until a list learned to reserve room for a batch of rows in one step, instead of doubling its arrays as it goes.
-- **First paint** waits for the Wasm module to compile and the app to render, but most of the gap is the harness's server compressing each response at brotli quality 11 as it sends it: 108 ms for Plasma's module, 69 ms for Solid 2's script. Cold and uncompressed, first paint is 80 ms against 64.
+- **First paint** waits for the Wasm module to compile and the app to render, but most of the gap to Solid 2 is the harness's server compressing each response at brotli quality 11 as it sends it: 108 ms for Plasma's module, 69 ms for Solid 2's script. Cold and uncompressed, first paint is 80 ms against 64.
 
 Every benchmark, memory and size row, and how to run it: [bench/jfb/README.md](../bench/jfb/README.md).
 
@@ -112,7 +113,7 @@ BLOOD_WASM_LD="$PWD/tools/wasm-ld-stack" PLASMA_WASM_STACK=131072 \
 
 `PLASMA_WASM_LD` names another `wasm-ld`. The script refuses a link without `--stack-first`, since without it a stack that ran out would write over the module's data. It is a POSIX shell script, so not for Windows. The benchmarks here all keep the toolchain's 1 MB.
 
-At 128 KB, every module here builds and passes its checks: the core's 30 workloads against Solid's checksums, the DOM lab, hydration, the features page, TodoMVC, templates, streaming, Transfusion, and Hackernews's pages, hydration and navigation. The module asks for 3 pages at load instead of 17. js-framework-benchmark's app then has 0.875 MB less Wasm memory at every step: 0.25 MB when ready, 1.06 MB after 1,000 rows. Subtracted from the harness's figures, not measured in it, that would make memory after 1,000 rows 2.92 MB against Solid 2's 2.90 (1.01×), 0.90 MB when ready (1.22×), and 1.80 MB after five create/clear rounds (1.53×). It changes nothing else: the module is the same size, give or take a byte of encoding.
+At 128 KB, every module here builds and passes its checks: the core's 30 workloads against Solid's checksums, the DOM lab, hydration, the features page, TodoMVC, templates, streaming, Transfusion, and Hackernews's pages, hydration and navigation. The module asks for 3 pages at load instead of 17. js-framework-benchmark's app then has 0.875 MB less Wasm memory at every step: 0.25 MB when ready, 1.06 MB after 1,000 rows. Subtracted from the harness's figures, not measured in it, that would make memory after 1,000 rows 2.92 MB against Solid 2's 2.90 (1.01×), 0.90 MB when ready (1.22×), and 1.80 MB after five create/clear rounds (1.56×). It changes nothing else: the module is the same size, give or take a byte of encoding.
 
 **What happens when it runs out.** A call that goes deeper than the stack takes the stack pointer below address 0, and the module traps with `RuntimeError: memory access out of bounds`. With the stack below the data, it cannot write over anything first. The call ends partway, so the instance's state is not to be trusted after it, at either size. Plasma's JSON reader refuses input nested more than 64 levels (`web/transfusion.blood`), which for Hackernews is 31 levels of replies, so real data stops there first. With that limit lifted, in a scratch build, the Hackernews server reads and renders a chain of 300 replies at 128 KB and traps at 400. At 1 MB it handles 2,000 and traps at 3,000.
 
