@@ -91,7 +91,7 @@ npm run deploy        # builds, then deploys the Worker plasma-site
   - Blood 0.0.24 comes from its installer at the release's tag, which checks the release's checksums.
   - clang and wasm-ld come from wasi-sdk 30 (LLVM 21.1.4), one 119 MB archive, checked against its SHA-256.
   - Anything already on the `PATH` is used instead.
-- **The same bytes as a local build.** In an Ubuntu 24.04 container with Cloudflare's listed packages and Node 22, as a user with no sudo, the build took 66 s with its downloads. Its `public/` and `dist/` were byte for byte those of `node build.mjs` on a machine with Blood 0.0.24 and LLVM 21.1.8, and `wrangler deploy --dry-run` read them. wasi-sdk 35 (a later LLVM) also builds, but different bytes: the client 0.6 KB smaller in brotli, and the server module 3.2 KB larger.
+- **The same bytes as a local build.** In an Ubuntu 24.04 container with Cloudflare's listed packages (all but libvips-dev) and Node 22, as a user with no sudo, the build took about a minute with its downloads. Its `public/` and `dist/` were byte for byte those of `node build.mjs` on a machine with Blood 0.0.24 and LLVM 21.1.8, and `wrangler deploy --dry-run` read them. wasi-sdk 35 (a later LLVM) also builds, but different bytes: the client 0.6 KB smaller in brotli, and the server module 3.2 KB larger.
 - **The deploy command** is wrangler's own. `npm run deploy` would build a second time.
 - **Not tried on Cloudflare itself,** only in that container. Blood's compiler needs an Intel Haswell or AMD Zen CPU or newer.
 
