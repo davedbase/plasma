@@ -76,16 +76,20 @@ cd site && npm install
 npm run dev:worker    # builds, then serves it locally in workerd
 npm run check         # on Node, then on a local Worker: the same bytes, and the islands in Chrome
 npx wrangler login    # once
-npm run deploy        # builds, then deploys the Worker plasma-site
+npm run deploy        # builds, then deploys the Worker plasma
 ```
 
 **From Git, in Cloudflare's dashboard** (Workers Builds), with these build settings:
 
 | Setting | Value |
 |---|---|
+| Worker name | `plasma`, the `name` in `site/wrangler.jsonc` |
+| Production branch | `main` |
 | Root directory | `site` |
 | Build command | `npm run build:cloudflare` |
 | Deploy command | `npx wrangler deploy` (the default) |
+
+Once connected, each push to `main` builds and deploys. `npx wrangler rollback`, in `site/`, goes back to the version before.
 
 - **Why its own build command.** Cloudflare's build image (Ubuntu 24.04) has Node, but not Blood, or the clang and wasm-ld that Blood compiles with, and a build has no root to install them. `site/cloudflare-build.sh` puts them under `$HOME`, then runs `node build.mjs`.
   - Blood 0.0.24 comes from its installer at the release's tag, which checks the release's checksums.
