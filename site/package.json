@@ -5,6 +5,7 @@
   "description": "Plasma's website: server-rendered by Plasma, with islands",
   "scripts": {
     "build": "node build.mjs",
+    "build:cloudflare": "sh cloudflare-build.sh",
     "start": "node build.mjs && node server.mjs",
     "check": "node check.mjs",
     "dev:worker": "node build.mjs && wrangler dev",

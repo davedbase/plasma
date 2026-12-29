@@ -79,6 +79,22 @@ npx wrangler login    # once
 npm run deploy        # builds, then deploys the Worker plasma-site
 ```
 
+**From Git, in Cloudflare's dashboard** (Workers Builds), with these build settings:
+
+| Setting | Value |
+|---|---|
+| Root directory | `site` |
+| Build command | `npm run build:cloudflare` |
+| Deploy command | `npx wrangler deploy` (the default) |
+
+- **Why its own build command.** Cloudflare's build image (Ubuntu 24.04) has Node, but not Blood, or the clang and wasm-ld that Blood compiles with, and a build has no root to install them. `site/cloudflare-build.sh` puts them under `$HOME`, then runs `node build.mjs`.
+  - Blood 0.0.24 comes from its installer at the release's tag, which checks the release's checksums.
+  - clang and wasm-ld come from wasi-sdk 30 (LLVM 21.1.4), one 119 MB archive, checked against its SHA-256.
+  - Anything already on the `PATH` is used instead.
+- **The same bytes as a local build.** In an Ubuntu 24.04 container with Cloudflare's listed packages (all but libvips-dev) and Node 22, as a user with no sudo, the build took about a minute with its downloads. Its `public/` and `dist/` were byte for byte those of `node build.mjs` on a machine with Blood 0.0.24 and LLVM 21.1.8, and `wrangler deploy --dry-run` read them. wasi-sdk 35 (a later LLVM) also builds, but different bytes: the client 0.6 KB smaller in brotli, and the server module 3.2 KB larger.
+- **The deploy command** is wrangler's own. `npm run deploy` would build a second time.
+- **Not tried on Cloudflare itself,** only in that container. Blood's compiler needs an Intel Haswell or AMD Zen CPU or newer.
+
 - **Startup.** `createSite` instantiates the module and writes the page once, to measure it (the footer states its size). That is about 20 ms in Node with compiling, and a Worker gets the module compiled; it runs in the global scope, under the 1 s limit.
 - **A request** pays one render: 0.6 to 1.2 ms warm, in Node.
 - **Size.** 125 KiB to upload, 37 KiB gzipped (`wrangler deploy --dry-run`).
