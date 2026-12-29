@@ -76,14 +76,14 @@ cd site && npm install
 npm run dev:worker    # builds, then serves it locally in workerd
 npm run check         # on Node, then on a local Worker: the same bytes, and the islands in Chrome
 npx wrangler login    # once
-npm run deploy        # builds, then deploys the Worker plasma-site
+npm run deploy        # builds, then deploys the Worker plasma
 ```
 
 **From Git, in Cloudflare's dashboard** (Workers Builds), with these build settings:
 
 | Setting | Value |
 |---|---|
-| Worker name | `plasma-site`, the `name` in `site/wrangler.jsonc` |
+| Worker name | `plasma`, the `name` in `site/wrangler.jsonc` |
 | Production branch | `main` |
 | Root directory | `site` |
 | Build command | `npm run build:cloudflare` |
