@@ -1,6 +1,7 @@
 // js-framework-benchmark (https://github.com/krausest/js-framework-benchmark)
 // with Plasma in it: its own harness, at a pinned commit, runs Plasma's
-// entry beside Solid's and the benchmark's vanillajs baseline.
+// entry beside Solid 2's, four of the most popular frameworks' and the
+// benchmark's vanillajs baseline.
 //
 //   node run.mjs                 setup, build, bench (3 runs), table
 //   node run.mjs setup           fetch the harness into upstream/ and install it
@@ -31,10 +32,13 @@ const results = join(here, "results");
 // is checked out; of those, only the ones run here.
 const REPO = "https://github.com/krausest/js-framework-benchmark";
 const COMMIT = "b1b9f732a174c03f5bc9ecc8b1aeec89ff04b144";
-const FROM_UPSTREAM = ["vanillajs", "solid"];
+// Upstream's main entries for four of the most popular front-end frameworks
+// (by GitHub stars and npm downloads, 2026-12-29), each unchanged.
+const POPULAR = ["react-hooks", "vue", "angular-cf", "svelte"];
+const FROM_UPSTREAM = ["vanillajs", ...POPULAR];
 // Ours: Plasma, and upstream's solid-next on Solid 2.0.4 (frameworks/keyed).
 const OURS = readdirSync(join(here, "frameworks", "keyed"));
-const FRAMEWORKS = ["vanillajs", "solid", "solid-next", "plasma"];
+const FRAMEWORKS = ["vanillajs", "solid-next", "plasma", ...POPULAR];
 
 const run = (cmd, args, cwd, env = {}) =>
   execFileSync(cmd, args, { cwd, stdio: "inherit", env: { ...process.env, ...env } });

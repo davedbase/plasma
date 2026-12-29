@@ -1,1 +1,1 @@
-{"framework":"solid-next-v2.0.4-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":199.4,"max":199.4,"median":199.4,"mean":199.4,"stddev":null,"values":[199.4]}}}
+{"framework":"solid-next-v2.0.4-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":127.4,"max":127.4,"median":127.4,"mean":127.4,"stddev":null,"values":[127.4]}}}

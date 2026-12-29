@@ -26,10 +26,10 @@ priv fn ratios() -> Vec<Ratio> {
         Ratio { name: "todomvc, 100 items, warm", solid: "20.4 ms", plasma: "9.7 ms", milli: 475 },
         Ratio { name: "hydrating three islands", solid: "1.6 ms", plasma: "0.9 ms", milli: 560 },
         Ratio { name: "hackernews story page, bytes sent (brotli)", solid: "238.2 KB", plasma: "205.3 KB", milli: 862 },
-        Ratio { name: "js-framework-benchmark, weighted mean", solid: "1.10", plasma: "1.03", milli: 936 },
+        Ratio { name: "js-framework-benchmark, weighted mean", solid: "1.10", plasma: "1.06", milli: 964 },
         Ratio { name: "js-framework-benchmark, memory with wasm", solid: "2.90 MB", plasma: "3.80 MB", milli: 1310 },
         Ratio { name: "js-framework-benchmark, compressed size", solid: "20.3 KB", plasma: "27.3 KB", milli: 1345 },
-        Ratio { name: "js-framework-benchmark, first paint", solid: "130 ms", plasma: "177 ms", milli: 1362 },
+        Ratio { name: "js-framework-benchmark, first paint", solid: "123 ms", plasma: "173 ms", milli: 1411 },
         Ratio { name: "islands page, client (brotli)", solid: "23.1 KB", plasma: "32.6 KB", milli: 1411 },
     ]
 }
@@ -148,11 +148,11 @@ pub fn ratio_chart(mut h: plasma.web.Html) {
 
 /// js-framework-benchmark's weighted mean: each entry a dot on one axis.
 pub fn jfb_chart(mut h: plasma.web.Html) {
-    let names: [str; 4] = ["vanillajs", "plasma", "solid 1.9.3", "solid 2.0.4"]
-    let values: [u64; 4] = [101, 103, 109, 110]
+    let names: [str; 7] = ["vanillajs", "plasma", "solid 2.0.4", "svelte 5", "vue 3.5", "angular 22", "react 19"]
+    let values: [u64; 7] = [101, 106, 110, 114, 125, 142, 146]
     let from: u64 = 100
-    let to: u64 = 112
-    h.raw("<figure class=\"chart\"><figcaption>js-framework-benchmark's own harness: the weighted geometric mean of nine durations, each over the fastest entry's. <span class=\"dim\">lower is faster. median of four runs, in headless chrome 159.</span></figcaption>")
+    let to: u64 = 150
+    h.raw("<figure class=\"chart\"><figcaption>js-framework-benchmark's own harness: the weighted geometric mean of nine durations, each over the fastest entry's. <span class=\"dim\">lower is faster. median of three runs, in headless chrome 159.</span></figcaption>")
     h.raw("<div class=\"plot dots\"><div class=\"axis\" aria-hidden=\"true\">")
     let t: u64 = from
     while t <= to {
@@ -162,10 +162,10 @@ pub fn jfb_chart(mut h: plasma.web.Html) {
         if t - 100 < 10 { h.raw("0") }
         plasma.web.push_u64(mut h.out, t - 100)
         h.raw("</span>")
-        t += 4
+        t += 10
     }
     h.raw("</div><ol class=\"rows\">")
-    for i in 0..4u64 {
+    for i in 0..7u64 {
         let me = names[i] == "plasma"
         h.raw("<li class=\"row")
         if me { h.raw(" me") }
@@ -184,7 +184,7 @@ pub fn jfb_chart(mut h: plasma.web.Html) {
         h.raw("</span></li>")
     }
     h.raw("</ol></div><details class=\"table-view\"><summary>table</summary><table><thead><tr><th>entry</th><th>weighted geometric mean</th></tr></thead><tbody>")
-    for i in 0..4u64 {
+    for i in 0..7u64 {
         h.raw("<tr><td>")
         h.text(names[i])
         h.raw("</td><td>1.")

@@ -1,0 +1,1 @@
+{"framework":"angular-cf-v22.2.2-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":252.4,"max":252.4,"median":252.4,"mean":252.4,"stddev":null,"values":[252.4]}}}

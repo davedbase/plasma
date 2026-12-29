@@ -1,0 +1,1 @@
+{"framework":"angular-cf-v22.2.2-keyed","keyed":true,"benchmark":"22_run-memory","type":"memory","values":{"DEFAULT":{"min":4.578729629516602,"max":4.578729629516602,"median":4.578729629516602,"mean":4.578729629516602,"stddev":null,"values":[4.578729629516602]}}}

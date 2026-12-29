@@ -594,3 +594,11 @@ Plasma against main, the same 30 workloads (Wasm A/B, 7 rounds, the runner pause
   - `-Oz`: 2.9 KB less, and slower. The build stays the one documented full-LTO build.
   - Moving `Runtime.set`, `insert_subs_here`, `push_bucket` or `Dom.put` out of line: 0.1 to 0.3 KB less each, and slower.
 - **What is left,** largest first: `List.update` with what it inlines (8.6 KB), the event export with the flush (8.3), `Runtime.recompute` (4.5), `Dom.reconcile` (4.5) and `app_start` (4.5). Then std's string growth (2.4) and `dispose_node` (2.2).
+
+## js-framework-benchmark beside the popular frameworks (2026-12-29)
+
+- **Entries.** `run.mjs` now runs seven: vanillajs, Plasma, Solid 2.0.4, and upstream's `svelte`, `vue`, `angular-cf` and `react-hooks`, unchanged. Solid 1 is out. The four new ones, with Solid, are among the most popular front-end frameworks by GitHub stars and npm downloads.
+- **What ran.** Three full runs, the CI runner paused and no other heavy work running. The first run also had Solid 1, Preact and Qwik in it, whose results were not kept. The four runs before these moved to `results/earlier`, so the sections above that name `results/run-1` to `run-4` mean those.
+- **Result.** Weighted geometric mean 1.06 against Solid 2's 1.10 (0.96×), Svelte 1.14, Vue 1.25, Angular 1.42, React 1.46, vanillajs 1.01. The four-run figure was 1.03 against 1.10 (0.94×), but Plasma had been measured on a different day from the others in three of those runs. The factors are also against a new fastest at remove row, Angular's 36.8 ms, which raises every other entry's mean a little.
+- **Noise.** Create rows in the second run was slow on vanillajs, Solid 2, Vue and Svelte (121, 145, 112 and 92 ms), and Plasma's swap rows in the first (64.6 ms). Neither repeated, and the median of three leaves both out.
+- **Screenshot.** `docs/jfb-results.png` is the harness's own results app again. Each result file given to it is the one from the run with the middle median of the three, so the app shows the same figures as `results.md`.

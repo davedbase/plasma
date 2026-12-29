@@ -1,0 +1,1 @@
+{"framework":"vanillajs-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":192.3,"max":192.3,"median":192.3,"mean":192.3,"stddev":null,"values":[192.3]}}}
