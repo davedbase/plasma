@@ -67,6 +67,6 @@ Measured on the build in this repo (Node 24, headless Chrome 159):
 
 - **The page:** 66.6 KB of HTML, written in 0.6 to 1.2 ms (warm, in Node). The module is 121.9 KB: 85.8 KB of code, half of it `write_page` with its few hundred writes inlined by full LTO, and 38.5 KB of data, the page's text.
 - **Startup:** about 20 ms in Node, compiling included: instantiating, and one render to measure the page, whose size the footer states. A Worker gets the module compiled, and does this in its global scope, under its 1 s startup limit; a request then pays one render, well under the Free plan's 10 ms.
-- **The client:** 3.5 KB of JS and 34.3 KB of Wasm, brotli.
+- **The client:** 3.5 KB of JS and 33.4 KB of Wasm, brotli.
 - **Hydrating the three islands:** 1.6 to 2.0 ms on a return visit, of which 1.2 to 1.6 ms is the host applying the frame (four templates parsed, one of them the graph's SVG, and nine nodes claimed). A first visit takes 5 to 9 ms, as Chrome compiles the client's code on its first call.
 - **The Worker:** 125 KiB to upload, 37 KiB gzipped (`wrangler deploy --dry-run`).

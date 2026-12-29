@@ -205,6 +205,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 /// Hydrate the page's islands, from its payloads (plasma-web.js's
 /// `transfusion()`, gathered): answers the app's handle.
 @export("isl_hydrate")
@@ -228,14 +230,14 @@ pub fn isl_hydrate(transfusion: [u8]) -> u64 {
     }
     rt.state.dom.hydrated()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 /// A click: `data` is the counter, the picker, or the picker and item
 /// (`p << 16 | item`).
 @export("isl_event")
 pub fn isl_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     if handler == DEC || handler == INC {
         let s = app.rt.state.counters[data.to_u64()].count
         let v = num(app.rt.get(s))
@@ -257,7 +259,7 @@ pub fn isl_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
     }
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     0
 }
 

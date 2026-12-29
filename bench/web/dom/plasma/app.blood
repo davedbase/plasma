@@ -255,6 +255,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 @export("app_start")
 pub fn app_start() -> u64 {
     let state = State {
@@ -265,17 +267,17 @@ pub fn app_start() -> u64 {
     let rt: plasma.Runtime<Kind, Val, State> = plasma.Runtime.new(move state)
     start(mut rt)
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 /// A delegated event: run its handler, flush, and apply the frame.
 @export("app_event")
 pub fn app_event(handle: u64, handler: u32, data: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (held, app) = plasma.take(handle, BOX)
     on_event(mut app.rt, handler, data)
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move held, move app)
 }
 
 pub fn root() {}

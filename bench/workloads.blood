@@ -310,6 +310,8 @@ pub enum Bench {
     Stores(Stores)
 }
 
+priv const BOX: std.hot.BoxKey<Bench> = std.hot.box_key<Bench>()
+
 priv fn fresh() -> plasma.Runtime<Calc, i64, State> { plasma.Runtime.new<Calc, i64, State>(State { lists: [], effects: 0 }) }
 
 priv const NONE: plasma.Id = plasma.Id { index: 0, generation: 0 }
@@ -613,21 +615,22 @@ pub fn bench_has(index: u32) -> u32 { if index < 30 { 1 } else { 0 } }
 /// Build workload `index`; answers the handle the other exports take.
 @export("bench_setup")
 pub fn bench_setup(index: u32) -> u64 {
-    std.hot.box_new<Bench>(build(index.to_u64()))
+    plasma.keep(build(index.to_u64()), BOX)
 }
 
 /// Run `n` operations inside Wasm: one call per batch, as app code runs there.
 @export("bench_run")
 pub fn bench_run(handle: u64, n: u32) {
-    let b = std.hot.box_take<Bench>(handle)
+    let (lease, b) = plasma.take(handle, BOX)
     b = Bench.run_n(move b, n.to_u64())
-    std.hot.box_put<Bench>(handle, move b)
+    plasma.put(move lease, move b)
 }
 
 @export("bench_checksum")
 pub fn bench_checksum(handle: u64) -> f64 {
-    let (c, b) = Bench.checksum(std.hot.box_take<Bench>(handle))
-    std.hot.box_put<Bench>(handle, move b)
+    let (lease, held) = plasma.take(handle, BOX)
+    let (c, b) = Bench.checksum(move held)
+    plasma.put(move lease, move b)
     c
 }
 

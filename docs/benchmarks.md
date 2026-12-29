@@ -80,13 +80,13 @@ Where Plasma is closest to Solid:
 | Partial update | 43.5 ms | 45.3 ms | 47.5 ms | 43.2 ms | 0.91× |
 | Clear rows | 27.0 ms | 33.6 ms | 30.1 ms | 29.1 ms | 0.97× |
 | Memory after 1,000 rows | 1.87 MB | 2.67 MB | 2.90 MB | 3.80 MB with Wasm memory | 1.31× |
-| Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.9 KB | 1.47× |
-| First paint | 59.0 ms | 59.3 ms | 130 ms | 193 ms | 1.48× |
+| Compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 27.3 KB | 1.34× |
+| First paint | 59.0 ms | 59.3 ms | 130 ms | 177 ms | 1.36× |
 
 - **Ahead of Solid 2 on all nine:** by 5–26% at partial update, select, swap, remove and create many rows, and by 1–3% at the other four. Fastest of the four at partial update, select and remove row.
 - **Four runs, not one.** A single run moves by more than the gaps between entries: the first had Plasma's clear rows at 45.9 ms (1.48× Solid 2), which did not repeat (30.3 and 28.9 ms after that), and the time went to Chrome removing the rows, not to Plasma's Wasm. In the fourth, the machine slowed for four minutes, and the two benchmarks it hit were run again on all four entries.
 - **Memory.** The harness's own figure leaves out Wasm linear memory, so Plasma's is shown with it added. Wasm memory never shrinks: 1.94 MB after 1,000 rows and the same after they are cleared. 1 MB of it is the stack the toolchain gives every Wasm module, which is reserved at load, not downloaded, and of which the app writes 7.5 KB ([The Wasm stack](#the-wasm-stack)); the rows' heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's. It was 1.6 MB until a list learned to reserve room for a batch of rows in one step, instead of doubling its arrays as it goes.
-- **First paint** waits for the Wasm module to compile and the app to render, but most of the gap is the harness's server compressing each response at brotli quality 11 as it sends it: 130 ms for Plasma's module, 69 ms for Solid 2's script. Cold and uncompressed, first paint is 80 ms against 64.
+- **First paint** waits for the Wasm module to compile and the app to render, but most of the gap is the harness's server compressing each response at brotli quality 11 as it sends it: 108 ms for Plasma's module, 69 ms for Solid 2's script. Cold and uncompressed, first paint is 80 ms against 64.
 
 Every benchmark, memory and size row, and how to run it: [bench/jfb/README.md](../bench/jfb/README.md).
 
@@ -133,7 +133,7 @@ How to build and run each of these is in [`bench/web/README.md`](../bench/web/RE
 - **Hydration** (`bench/web/hydrate`). Each app hydrates its own server's page in a fresh page load: Solid's with hydration keys, Plasma's without. Both write nothing to the DOM (a MutationObserver checks). End to end, painted and hydrated comes to 68 ms for Plasma against 72 ms for Solid. Plasma's Wasm compile result arrives as a task, which the browser runs only after rendering the parsed page.
 - **The DOM lab** (`bench/web/dom`). This is Plasma's own driver for js-framework-benchmark's keyed app, without the CPU slowdown or the benchmark's CSS: [js-framework-benchmark](#js-framework-benchmark) above is the benchmark's own harness. It measures click to last paint, with medians of 30. A/A copies of both apps measure the harness's noise: Plasma's copy comes out at 0.89× and Solid's at 0.98×. Script time is at or below Solid's on every operation: create 1k 5.3 against 5.6 ms, create 10k 52.6 against 53.4 ms. Style, layout and paint are the browser's, and they are the same for the same DOM.
 - **TodoMVC** (`bench/web/todomvc`). This is Speedometer's three steps (add, complete and delete 100 items), counting script, render, style and layout, with medians of 20 and a fresh browser each time. Cold is the first round on a page, as Speedometer runs it, and warm is rounds 2 to 4. Delete is where Plasma gains most: Solid's handlers find and splice each todo through the store's proxy.
-- **Islands** (`bench/web/islands`). A page with a 200-row static table and three islands (two counters and a picker), each hydrated on its own: Solid's by hydration key (`<Hydration>`, then `hydrate` with its `renderId`), Plasma's by number. Over two runs of 20 fresh loads, the hydrate call takes 0.9 ms against 1.6 to 1.7 ms. First contentful paint is 32 to 36 ms against 40 to 44 ms: Solid's script runs before the first paint, while Plasma's Wasm compiles as the page parses and hydrates after it. Plasma's client is larger, 2.8 KB of JS and 32.1 KB of Wasm against Solid's 23.1 KB (brotli). Neither client holds the page's static part.
+- **Islands** (`bench/web/islands`). A page with a 200-row static table and three islands (two counters and a picker), each hydrated on its own: Solid's by hydration key (`<Hydration>`, then `hydrate` with its `renderId`), Plasma's by number. Over two runs of 20 fresh loads, the hydrate call takes 0.9 ms against 1.6 to 1.7 ms. First contentful paint is 32 to 36 ms against 40 to 44 ms: Solid's script runs before the first paint, while Plasma's Wasm compiles as the page parses and hydrates after it. Plasma's client is larger, 2.8 KB of JS and 29.8 KB of Wasm against Solid's 23.1 KB (brotli). Neither client holds the page's static part.
 
 ## Solid's hackernews example
 
@@ -152,7 +152,7 @@ How to build and run each of these is in [`bench/web/README.md`](../bench/web/RE
 - **The hydrate call** takes 3.6 ms in Chrome, from the client's module being ready, instantiation included. Reading the payload into the app's types is about 0.6 ms of that; the rest is claiming every row. The comments' content, 6.6 ms, comes after, in idle time.
 - **The user page** sends 0.6 KB against Solid's 47.1 KB. That page shows four fields; Solid's query returns the API's whole record, 15,000 submitted-item ids included, and seroval sends all of it.
 - **Cold first paint** is about even: 224 ms against Solid's 220 ms.
-- **The client** is 35.1 KB of Wasm plus 3.5 KB of JS (brotli q11). Solid's is a 35.0 KB entry plus a 7.4 KB chunk loaded on navigation.
+- **The client** is 33.0 KB of Wasm plus 3.5 KB of JS (brotli q11). Solid's is a 35.0 KB entry plus a 7.4 KB chunk loaded on navigation.
 
 ### Client size
 
@@ -160,11 +160,11 @@ Each client's Wasm, brotli q11, built today with the one documented build:
 
 | Client | Wasm, brotli |
 |---|---:|
-| Hydration page | 23.1 KB |
-| js-framework-benchmark's keyed app | 27.2 KB |
-| TodoMVC | 32.7 KB |
-| Features page | 37.2 KB |
-| Hackernews | 35.1 KB |
+| Hydration page | 21.6 KB |
+| js-framework-benchmark's keyed app | 24.6 KB |
+| TodoMVC | 29.8 KB |
+| Features page | 34.9 KB |
+| Hackernews | 33.0 KB |
 
 An app that never uses async memos, boundaries, optimistic writes or thrown errors answers `uses_async() -> false`, and its build leaves the async layer out.
 

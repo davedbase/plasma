@@ -574,6 +574,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 priv fn none() -> plasma.Id { plasma.Id { index: 0, generation: 0 } }
 
 @export("app_start")
@@ -593,18 +595,18 @@ pub fn app_start() -> u64 {
     start(mut rt)
     rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 /// An event: run its handler with the fields its event asked for, flush,
 /// apply the frame. Answers the handler's flags.
 @export("app_event")
 pub fn app_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let r = provide { bench.features.Log } { on_event(mut app.rt, handler, plasma.web.from_js(fields)) }
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     r
 }
 

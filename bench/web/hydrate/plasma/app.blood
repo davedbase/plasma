@@ -84,6 +84,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 /// Hydrate the server's page in the mount root: answers the app's handle.
 @export("app_hydrate")
 pub fn app_hydrate(count: u32, selected: u32) -> u64 {
@@ -107,17 +109,17 @@ pub fn app_hydrate(count: u32, selected: u32) -> u64 {
     rt.render_effect(Kind.Rows)
     rt.state.dom.hydrated()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 @export("app_select")
 pub fn app_select(handle: u64, id: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let s = app.rt.state.selected
     app.rt.set(s, .Num(id.to_u64()))
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 pub fn root() {}

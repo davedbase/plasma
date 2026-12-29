@@ -17,14 +17,14 @@ Memory, median MB (the harness's figure leaves out Wasm memory; the last column 
 
 | Benchmark | vanillajs | solid-v1.9.3 | solid-next-v2.0.4 | plasma-v0.1.0 | plasma with Wasm memory | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|---:|
-| ready memory | 0.57 | 0.60 | 0.74 | 0.65 | 1.77 | 2.40× |
+| ready memory | 0.57 | 0.60 | 0.74 | 0.65 | 1.78 | 2.41× |
 | run memory | 1.87 | 2.67 | 2.90 | 1.86 | 3.80 | 1.31× |
-| creating/clearing 1k rows (5 cycles) | 0.66 | 0.78 | 1.17 | 0.74 | 2.67 | 2.28× |
+| creating/clearing 1k rows (5 cycles) | 0.66 | 0.78 | 1.17 | 0.73 | 2.67 | 2.28× |
 
 Size and first paint:
 
 | Benchmark | vanillajs | solid-v1.9.3 | solid-next-v2.0.4 | plasma-v0.1.0 | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| uncompressed size (KB) | 11.3 | 11.5 | 58.3 | 93.4 | 1.60× |
-| compressed size (KB) | 2.5 | 4.5 | 20.3 | 29.9 | 1.47× |
-| first paint (ms) | 59.0 | 59.3 | 130 | 193 | 1.48× |
+| uncompressed size (KB) | 11.3 | 11.5 | 58.3 | 82.2 | 1.41× |
+| compressed size (KB) | 2.5 | 4.5 | 20.3 | 27.3 | 1.34× |
+| first paint (ms) | 59.0 | 59.3 | 130 | 177 | 1.36× |

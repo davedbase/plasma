@@ -53,6 +53,8 @@ pub struct Page {
     fill_css: Vec<str>
 }
 
+priv const BOX: std.hot.BoxKey<Page> = std.hot.box_key<Page>()
+
 // ----- the scenario -------------------------------------------------------------------
 
 priv fn parse_list(s: str, mut at: u64, mut nodes: Vec<Node>) -> Vec<u32> {
@@ -166,13 +168,13 @@ pub fn st_start(spec: [u8]) -> u64 {
     write_list(mut p, mut h, top, NONE)
     h.raw("<footer>end</footer></main>")
     provide { bench.stream.Out } { bench.stream.Out.emit(h.bytes()) }
-    std.hot.box_new<Page>(p)
+    plasma.keep(p, BOX)
 }
 
 /// Source `name`'s data has come: what it shows, written.
 @export("st_resolve")
 pub fn st_resolve(handle: u64, name: [u8]) {
-    let p = std.hot.box_take<Page>(handle)
+    let (lease, p) = plasma.take(handle, BOX)
     let id = std.text.from_utf8_lossy(name)
     p.resolved.push(id.clone())
     let h = plasma.web.Html.new(256)
@@ -195,7 +197,7 @@ pub fn st_resolve(handle: u64, name: [u8]) {
         }
     }
     provide { bench.stream.Out } { bench.stream.Out.emit(h.bytes()) }
-    std.hot.box_put<Page>(handle, move p)
+    plasma.put(move lease, move p)
 }
 
 pub fn root() {}

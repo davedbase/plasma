@@ -283,6 +283,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 /// Hydrate the page's islands from their payloads (plasma-web.js's
 /// `transfusion()`, gathered): answers the app's handle.
 @export("site_hydrate")
@@ -315,7 +317,7 @@ pub fn site_hydrate(transfusion: [u8]) -> u64 {
     }
     rt.state.dom.hydrated()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 priv fn bump_cells(mut rt: plasma.Runtime<Kind, Val, State>) {
@@ -326,7 +328,7 @@ priv fn bump_cells(mut rt: plasma.Runtime<Kind, Val, State>) {
 
 @export("site_event")
 pub fn site_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     if handler == A_INC || handler == B_INC || handler == BOTH {
         let g = app.rt.state.graph
         {
@@ -389,7 +391,7 @@ pub fn site_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
     }
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     0
 }
 

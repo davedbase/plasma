@@ -28,9 +28,9 @@ priv fn ratios() -> Vec<Ratio> {
         Ratio { name: "hackernews story page, bytes sent (brotli)", solid: "238.2 KB", plasma: "205.3 KB", milli: 862 },
         Ratio { name: "js-framework-benchmark, weighted mean", solid: "1.10", plasma: "1.03", milli: 936 },
         Ratio { name: "js-framework-benchmark, memory with wasm", solid: "2.90 MB", plasma: "3.80 MB", milli: 1310 },
-        Ratio { name: "js-framework-benchmark, compressed size", solid: "20.3 KB", plasma: "29.9 KB", milli: 1473 },
-        Ratio { name: "js-framework-benchmark, first paint", solid: "130 ms", plasma: "193 ms", milli: 1485 },
-        Ratio { name: "islands page, client (brotli)", solid: "23.1 KB", plasma: "34.9 KB", milli: 1511 },
+        Ratio { name: "js-framework-benchmark, compressed size", solid: "20.3 KB", plasma: "27.3 KB", milli: 1345 },
+        Ratio { name: "js-framework-benchmark, first paint", solid: "130 ms", plasma: "177 ms", milli: 1362 },
+        Ratio { name: "islands page, client (brotli)", solid: "23.1 KB", plasma: "32.6 KB", milli: 1411 },
     ]
 }
 

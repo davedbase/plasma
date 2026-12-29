@@ -25,7 +25,7 @@ Plasma against Solid 2.0.4, in the same Node or Chrome on the same machine. Belo
 | Hackernews with server components: the client's scripts (brotli) | 45.4 KB | 3.0 KB | 0.07× |
 | That page's hydration data serialized: seroval against Transfusion | 4,926 µs | 624 µs | 0.13× |
 
-js-framework-benchmark's own results table, Plasma beside vanillajs, Solid 1.9.3 and Solid 2.0.4 (one run, 2026-12-28):
+js-framework-benchmark's own results table, Plasma beside vanillajs, Solid 1.9.3 and Solid 2.0.4 (one run, 2026-12-28; Plasma's memory, size and first paint measured again after its module got smaller):
 
 <p><img src="docs/jfb-results.png" alt="js-framework-benchmark's results table: duration, memory, and size and first paint for vanillajs, Plasma, Solid 1.9.3 and Solid 2.0.4" width="484"></p>
 
