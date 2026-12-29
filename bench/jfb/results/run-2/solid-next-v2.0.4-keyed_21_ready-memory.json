@@ -1,1 +1,1 @@
-{"framework":"solid-next-v2.0.4-keyed","keyed":true,"benchmark":"21_ready-memory","type":"memory","values":{"DEFAULT":{"min":0.7389583587646484,"max":0.7389583587646484,"median":0.7389583587646484,"mean":0.7389583587646484,"stddev":null,"values":[0.7389583587646484]}}}
+{"framework":"solid-next-v2.0.4-keyed","keyed":true,"benchmark":"21_ready-memory","type":"memory","values":{"DEFAULT":{"min":0.7370758056640625,"max":0.7370758056640625,"median":0.7370758056640625,"mean":0.7370758056640625,"stddev":null,"values":[0.7370758056640625]}}}

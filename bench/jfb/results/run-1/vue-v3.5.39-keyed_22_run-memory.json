@@ -1,0 +1,1 @@
+{"framework":"vue-v3.5.39-keyed","keyed":true,"benchmark":"22_run-memory","type":"memory","values":{"DEFAULT":{"min":3.9048032760620117,"max":3.9048032760620117,"median":3.9048032760620117,"mean":3.9048032760620117,"stddev":null,"values":[3.9048032760620117]}}}

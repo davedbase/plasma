@@ -1,0 +1,1 @@
+{"framework":"svelte-v5.42.1-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":73.8,"max":73.8,"median":73.8,"mean":73.8,"stddev":null,"values":[73.8]}}}

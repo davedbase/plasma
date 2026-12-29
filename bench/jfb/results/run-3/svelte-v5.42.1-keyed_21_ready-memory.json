@@ -1,0 +1,1 @@
+{"framework":"svelte-v5.42.1-keyed","keyed":true,"benchmark":"21_ready-memory","type":"memory","values":{"DEFAULT":{"min":0.6697053909301758,"max":0.6697053909301758,"median":0.6697053909301758,"mean":0.6697053909301758,"stddev":null,"values":[0.6697053909301758]}}}

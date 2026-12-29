@@ -1,0 +1,1 @@
+{"framework":"react-hooks-v19.2.0-keyed","keyed":true,"benchmark":"43_first-paint","type":"size","values":{"DEFAULT":{"min":344.9,"max":344.9,"median":344.9,"mean":344.9,"stddev":null,"values":[344.9]}}}

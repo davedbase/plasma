@@ -1,1 +1,1 @@
-{"framework":"vanillajs-keyed","keyed":true,"benchmark":"25_run-clear-memory","type":"memory","values":{"DEFAULT":{"min":0.6279487609863281,"max":0.6279487609863281,"median":0.6279487609863281,"mean":0.6279487609863281,"stddev":null,"values":[0.6279487609863281]}}}
+{"framework":"vanillajs-keyed","keyed":true,"benchmark":"25_run-clear-memory","type":"memory","values":{"DEFAULT":{"min":0.6323432922363281,"max":0.6323432922363281,"median":0.6323432922363281,"mean":0.6323432922363281,"stddev":null,"values":[0.6323432922363281]}}}
