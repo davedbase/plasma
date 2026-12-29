@@ -85,6 +85,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 priv fn none() -> Held {
     let id = plasma.Id { index: 0, generation: 0 }
     Held { live: false, owner: id, count: id, pin: std.Default.default<bench.frames.Pin>(), range: std.Default.default<plasma.web.SlotRange>(), updates: 0 }
@@ -99,14 +101,14 @@ pub fn fc_new() -> u64 {
     rt.state.click = rt.state.dom.event("click")
     rt.state.top = rt.root { _rt, move o => o }
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 /// A counter in occurrence `at`, from its props `{"start"}`: the server's
 /// markup claimed (`claim`, the page's), or stamped into the empty range.
 @export("fc_mount")
 pub fn fc_mount(handle: u64, at: u32, claim: u32, props: [u8]) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let j = plasma.web.Json.new(plasma.web.from_js(props))
     let start: i64 = 0
     let more = j.object()
@@ -131,22 +133,22 @@ pub fn fc_mount(handle: u64, at: u32, claim: u32, props: [u8]) {
     app.rt.state.live += 1
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// Occurrence `at`'s props changed: counted, for the check.
 @export("fc_update")
 pub fn fc_update(handle: u64, at: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     app.rt.state.held[at.to_u64()].updates += 1
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// Occurrence `at` went (the host took its nodes out): its counter and its
 /// slots go.
 @export("fc_drop")
 pub fn fc_drop(handle: u64, at: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let h = app.rt.state.held[at.to_u64()]
     app.rt.dispose(h.owner)
     app.rt.state.dom.slot_release(h.range)
@@ -154,12 +156,12 @@ pub fn fc_drop(handle: u64, at: u32) {
     app.rt.state.live -= 1
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 @export("fc_event")
 pub fn fc_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     if handler == INC && app.rt.state.held[data.to_u64()].live {
         let s = app.rt.state.held[data.to_u64()].count
         let v = num(app.rt.get(s))
@@ -167,25 +169,25 @@ pub fn fc_event(handle: u64, handler: u32, data: u32, fields: [u8]) -> u32 {
     }
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     0
 }
 
 /// How many counters are live, and how many props changes they heard.
 @export("fc_live")
 pub fn fc_live(handle: u64) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let n = app.rt.state.live
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     n
 }
 
 @export("fc_updates")
 pub fn fc_updates(handle: u64) -> i64 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let n: i64 = 0
     for k in 0..app.rt.state.held.len() { n += app.rt.state.held[k].updates }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     n
 }
 

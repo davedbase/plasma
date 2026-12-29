@@ -110,6 +110,17 @@ priv fn build_one<K, V: std.Eq + std.Clone + std.Default, S>(mut rt: plasma.Runt
     (scope.root, node)
 }
 
+/// A row just built onto a list's three columns, out of line: inlined in
+/// each of the loops that build rows, the three pushes were much of
+/// `update`'s code, and beside a row's build a call costs nothing. (The
+/// loops that only copy rows keep theirs inlined: there it does cost.)
+@inline(never)
+priv fn push_row(mut keys: Vec<u64>, mut rows: Vec<plasma.Id>, mut nodes: Vec<u32>, key: u64, row: plasma.Id, node: u32) {
+    keys.push(key)
+    rows.push(row)
+    nodes.push(node)
+}
+
 /// An empty list whose rows belong to the running owner.
 pub fn List.new<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut rt: plasma.Runtime<K, V, S>) -> List {
     let owner = rt.root { _rt, move o => o }
@@ -136,7 +147,7 @@ pub fn List.len(l: List) -> u64 { l.keys.len() }
 /// caller.
 pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + std.Default + std.Storable, S>(mut l: List, mut rt: plasma.Runtime<K, V, S>, keys: [u64], build: (mut plasma.Runtime<K, V, S>, u64, u64) -> u32) {
     l.last.clear()
-    for k in 0..l.nodes.len() { l.last.push(l.nodes[k]) }
+    l.last.append_copy(l.nodes)
     l.dead.clear()
     let n = keys.len()
     let old = l.keys.len()
@@ -154,9 +165,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
         let before = Counts.of(rt)
         for i in 0..n {
             let (row, node) = build_one(mut rt, l.owner, keys[i], i, build)
-            l.keys.push(keys[i])
-            l.rows.push(row)
-            l.nodes.push(node)
+            push_row(mut l.keys, mut l.rows, mut l.nodes, keys[i], row, node)
             if i == 0 { before.reserve_rest(mut rt, n - 1) }
         }
         return
@@ -192,9 +201,7 @@ pub fn List.update<K: plasma.App<V, S> + std.Storable, V: std.Eq + std.Clone + s
         let before = Counts.of(rt)
         for i in start..en {
             let (row, node) = build_one(mut rt, l.owner, keys[i], i, build)
-            l.next_keys.push(keys[i])
-            l.next_rows.push(row)
-            l.next_nodes.push(node)
+            push_row(mut l.next_keys, mut l.next_rows, mut l.next_nodes, keys[i], row, node)
             if i == start { before.reserve_rest(mut rt, en - start - 1) }
         }
     } else {

@@ -1,0 +1,64 @@
+namespace plasma
+
+// An app's state between the host's calls into its module: `keep` puts it
+// in a std.hot box and answers the handle the host holds, `take` claims it
+// for one call, and `put` gives it back.
+//
+// std.hot's own `box_new`, `box_take` and `box_put` work out the box's type
+// tag, a BLAKE3 hash, on every call: about 3.4 KB of code in each module,
+// and a hash each time the host calls in. A key made when the module is
+// built, a `const` of the app's, carries the tag instead:
+//
+//   priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+//
+//   @export("app_start")
+//   pub fn app_start() -> u64 { plasma.keep(App { .. }, BOX) }
+//
+//   @export("app_event")
+//   pub fn app_event(handle: u64, handler: u32, data: u32) {
+//       let (lease, app) = plasma.take(handle, BOX)
+//       ...
+//       plasma.put(move lease, move app)
+//   }
+//
+// The box is std.hot's shared kind, the one a key can make; a Wasm module
+// has one thread, so that changes nothing there. A handle that is not a
+// live box of the key's type, or one already taken, traps, as with
+// `box_take`.
+
+/// `value` in a box, and the handle that claims it.
+pub fn keep<T: std.Portable + std.Storable>(move value: T, key: std.hot.BoxKey<T>) -> u64 {
+    match std.hot.try_box_new_shared_with_key<T>(move value, key) {
+        .Ok(h) => h,
+        .Err(v) => {
+            // Traps here. The value goes on to a call that never comes,
+            // rather than be dropped, so a module has no code to drop
+            // its app.
+            kept(false)
+            keep(move v, key)
+        }
+    }
+}
+
+/// The value `handle` holds, out of its box until `put` gives it back.
+pub fn take<T: std.Storable>(handle: u64, key: std.hot.BoxKey<T>) -> (std.hot.BoxLease<T>, T) {
+    match std.hot.try_box_ticket<T>(handle, key) {
+        .Claimed { value } => std.hot.box_open(move value),
+        .Invalid => refused<T>(false),
+        .Busy => refused<T>(false),
+    }
+}
+
+/// Back into the box `take` claimed it from.
+pub fn put<T: std.Storable>(move held: std.hot.BoxLease<T>, move value: T) {
+    std.hot.box_restore(move held, move value)
+}
+
+/// Traps when the box could not be made.
+priv fn kept(ok: bool) requires ok {}
+
+/// Traps: the handle is not a live, idle box of `T`. (Its body never runs.)
+@cold
+priv fn refused<T: std.Storable>(ok: bool) -> (std.hot.BoxLease<T>, T) requires ok {
+    refused<T>(ok)
+}

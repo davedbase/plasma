@@ -180,6 +180,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 // ----- the cache ---------------------------------------------------------------------
 
 /// The shown data's entry, tracked (the cache's length for none).
@@ -470,7 +472,7 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 
     rt.render_effect(Kind.Page)
     rt.state.dom.hydrated()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 /// A streamed page's view has come: the server's fill put it in the page,
@@ -480,7 +482,7 @@ pub fn hn_hydrate(path: [u8], transfusion: [u8], pending: u32, now: u32) -> u64 
 /// so no page holds its comments' content.
 @export("hn_fill")
 pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let key = std.mem.take(mut app.rt.state.streaming)
     if key != "" {
         let tf = plasma.web.Transfusion.read(plasma.web.from_js(transfusion))
@@ -505,7 +507,7 @@ pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
             let _ = store(mut app.rt.state, move key, now, move data)
         }
     }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// The shown story's comments' content, from its markup (`held`: each
@@ -517,7 +519,7 @@ pub fn hn_fill(handle: u64, transfusion: [u8], now: u32) {
 /// the story's next visit fetches it.
 @export("hn_held")
 pub fn hn_held(handle: u64, held: [u8]) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let g = app.rt.state.held
     app.rt.state.held = 0
     let i = entry_of(app.rt.state, g)
@@ -533,7 +535,7 @@ pub fn hn_held(handle: u64, held: [u8]) -> u32 {
             other => { app.rt.state.cache[i].data = other; 0 }
         }
     }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     r
 }
 
@@ -542,7 +544,7 @@ pub fn hn_held(handle: u64, held: [u8]) -> u32 {
 /// 1 if it is shown, 2 if its data is on the way.
 @export("hn_go")
 pub fn hn_go(handle: u64, path: [u8], native: u32, now: u32) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let p = plasma.web.from_js(path)
     let r = hn.route(p)
     let ok: u32 = match r { .NotFound => 0, _ => 1 }
@@ -562,28 +564,28 @@ pub fn hn_go(handle: u64, path: [u8], native: u32, now: u32) -> u32 {
             app.rt.state.pending = move key
         }
     }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     ok
 }
 
 /// Fetch `path`'s data ahead of a click, unless the cache has it fresh.
 @export("hn_preload")
 pub fn hn_preload(handle: u64, path: [u8], now: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let r = hn.route(plasma.web.from_js(path))
     let key = hn.api(r)
     if key != "" && fresh(app.rt.state, key, false, now) == app.rt.state.cache.len() {
         provide { hn.client.Net } { let b = std.bytes.of_str(key)
             hn.client.Net.fetch(b.view_of()) }
     }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// `url`'s data (`status`, its JSON), asked for at `stamp`: into the cache,
 /// and shown if the navigation waiting is for it (answers 1 then).
 @export("hn_loaded")
 pub fn hn_loaded(handle: u64, url: [u8], status: u32, json: [u8], stamp: u32) -> u32 {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let key = plasma.web.from_js(url)
     let shape = shape_of(key)
     let data: Data = if status == 200 {
@@ -603,7 +605,7 @@ pub fn hn_loaded(handle: u64, url: [u8], status: u32, json: [u8], stamp: u32) ->
         provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
         shown = 1
     }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
     shown
 }
 

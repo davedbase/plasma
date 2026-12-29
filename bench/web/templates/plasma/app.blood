@@ -130,6 +130,8 @@ pub struct App {
     s: State
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 @export("app_start")
 pub fn app_start() -> u64 {
     let d = plasma.web.Dom.new()
@@ -143,13 +145,13 @@ pub fn app_start() -> u64 {
     s.b = d.find("#b")
     s.dom = move d
     provide { plasma.web.WebHost } { plasma.web.flush(mut s.dom) }
-    std.hot.box_new<App>(App { s })
+    plasma.keep(App { s }, BOX)
 }
 
 /// Case `c`: #a written as the server writes it and claimed, #b stamped.
 @export("app_case")
 pub fn app_case(handle: u64, c: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let s = std.mem.replace(mut app.s.dom, plasma.web.Dom.new())
     let at = s.text_len()
     let h = s.html_begin()
@@ -164,14 +166,14 @@ pub fn app_case(handle: u64, c: u32) {
     app.s.dom.hydrated()
     app.s.fresh = build(mut app.s, b, c.to_u64())
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.s.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// New values, and one more child in each children hole, through both
 /// sides' slots.
 @export("app_update")
 pub fn app_update(handle: u64, c: u32) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let next = c.to_u64() + 1
     for k in 0..2u64 {
         let side = if k == 0 { app.s.claimed } else { app.s.fresh }
@@ -188,7 +190,7 @@ pub fn app_update(handle: u64, c: u32) {
         app.s.dom.insert(l.tail_parent, l.tail, [t.root])
     }
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.s.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 pub fn root() {}

@@ -34,17 +34,17 @@ Memory, median MB:
 
 | Benchmark | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma, the harness's figure | Plasma with its Wasm memory | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|---:|
-| ready memory | 0.57 | 0.60 | 0.74 | 0.65 | 1.77 | 2.40× |
+| ready memory | 0.57 | 0.60 | 0.74 | 0.65 | 1.78 | 2.41× |
 | run memory | 1.87 | 2.67 | 2.90 | 1.86 | 3.80 | 1.31× |
-| creating/clearing 1k rows (5 cycles) | 0.66 | 0.78 | 1.17 | 0.74 | 2.67 | 2.28× |
+| creating/clearing 1k rows (5 cycles) | 0.66 | 0.78 | 1.17 | 0.73 | 2.67 | 2.28× |
 
 Size and first paint:
 
 | Benchmark | vanillajs | Solid 1.9.3 | Solid 2.0.4 | Plasma | Plasma / Solid 2 |
 |---|---:|---:|---:|---:|---:|
-| uncompressed size | 11.3 KB | 11.5 KB | 58.3 KB | 93.4 KB | 1.60× |
-| compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 29.9 KB | 1.47× |
-| first paint | 59.0 ms | 59.3 ms | 130 ms | 193 ms | 1.48× |
+| uncompressed size | 11.3 KB | 11.5 KB | 58.3 KB | 82.2 KB | 1.41× |
+| compressed size | 2.5 KB | 4.5 KB | 20.3 KB | 27.3 KB | 1.34× |
+| first paint | 59.0 ms | 59.3 ms | 130 ms | 177 ms | 1.36× |
 
 What the numbers say:
 
@@ -52,10 +52,11 @@ What the numbers say:
 - **One run is not enough.** Between runs, a benchmark moves by more than the gaps between the entries. The first run had Plasma's clear rows at 45.9 ms (1.48× Solid 2) and Solid 2's remove row at 85.2 ms; neither repeated (Plasma's clear was 30.3 and 28.9 ms in the next two runs, Solid 2's remove 46.4 and 40.8). In the slowest of those clears, nearly all the time (133 of 140 trace samples) was Chrome removing the rows (`textContent = ""`), not Plasma's Wasm. Solid 1's clear was slow in the same run, at 45.1 ms. The second run had create rows at 114 ms for Plasma and 120 for Solid 1, against about 78 in the other two. In the fourth, the whole machine slowed for four minutes (nothing in Linux showed why; WSL2 shares the CPU with Windows): replace all rows came out at 165–190 ms on vanillajs, Solid 1 and Plasma and 97 on Solid 2, and Plasma's partial update, which ran next, at 151 ms, of which Plasma's own script was 5.8. Those two benchmarks were run again on all four entries, and the run keeps the second measurement (77.6–84.8 ms and 40.6–45.5 ms). Hence several runs.
 - **Memory.** The harness reads `performance.measureUserAgentSpecificMemory()`, which leaves out Wasm linear memory, so its figure undercounts Plasma, as it does upstream's other Wasm entries. `run.mjs` also reads the page's Wasm memory after the same steps (1.125, 1.94 and 1.94 MB), and the ratio uses the total. Plasma's memory starts at 1.125 MB and never shrinks, as Wasm memory can't; it grows to 1.94 MB for 1,000 rows and stays there after they are cleared. Of the 1.125 MB, 1 MB is the stack the Blood toolchain gives every Wasm module, and 64 KB is its standard library's first arena. The stack is reserved when the module starts and is not in the file, and the app writes at most 7.5 KB of it. A build can opt into a smaller stack ([The Wasm stack](../../docs/benchmarks.md#the-wasm-stack)); at 128 KB, memory after 1,000 rows would be about even with Solid 2's. This entry keeps the toolchain's 1 MB.
 - **What the 1,000 rows cost in Wasm memory.** Their heap is 0.95 MB, about what Solid 2's run memory adds over vanillajs's (2.90 against 1.87 MB). It was 1.6 MB: the runtime's per-node arrays (5,003 nodes, 108 bytes each) doubled to 8,192 entries as the rows were built, and each doubling left the arrays before it as holes that the next, twice as large, could not reuse. Now `List.update` builds a batch's first row, counts the nodes and edges it made, and reserves room for the rest in one step (`Runtime.reserve`). This costs about 1 KB of compressed Wasm, which is most of the size change against the first measurement.
-- **Size and first paint.** Plasma's page is its 89 KB Wasm module plus the loader, and nothing shows until the module has compiled and the app has rendered. Most of the first-paint gap is the harness's server: with compression on, it brotli-compresses each response at quality 11 as it sends it, which takes 130 ms for Plasma's module against 69 ms for Solid 2's script, so this row follows the bytes sent. Loaded cold without compression, Plasma's first paint is 80 ms against Solid 2's 64; the module compiles and instantiates in 7 ms, and `app_start` builds the page in 4. In the third run of the first day, first paint was slower on all four (Solid 2 199 ms, Plasma 409).
+- **Size and first paint.** Plasma's page is its 77 KB Wasm module plus the loader, and nothing shows until the module has compiled and the app has rendered. Most of the first-paint gap is the harness's server: with compression on, it brotli-compresses each response at quality 11 as it sends it, which takes 108 ms for Plasma's module against 69 ms for Solid 2's script, so this row follows the bytes sent. Loaded cold without compression (measured when the module was 89 KB), Plasma's first paint is 80 ms against Solid 2's 64; the module compiles and instantiates in 7 ms, and `app_start` builds the page in 4. In the third run of the first day, first paint was slower on all four (Solid 2 199 ms, Plasma 409).
+- **A smaller module.** Until 2026-12-28 the module was 89 KB, and the page 93.4 KB (29.9 KB compressed) with a first paint of 193 ms. Every export took the app out of its box through a BLAKE3 hash of the box's type, the frame's writers each inlined their own copy of a `Vec` push, and a module carried the code to drop its app on a trap. Without those it is 77 KB, with select and remove row 22% and 27% faster in Wasm, and the rest within 4% ([NOTES](../../NOTES.md#a-smaller-module-2026-12-28)).
 - **Append rows to large table** failed in the first run on all four entries: the harness could not read Chrome's trace back (`IO.read`). Run again on its own, it passed on all four. `run.mjs` now runs again whatever a run is missing; the later runs needed nothing.
 
-js-framework-benchmark's own results table for the fourth run (that run's medians, so not quite the figures above, which are over four runs):
+js-framework-benchmark's own results table for the fourth run (that run's medians, so not quite the figures above, which are over four runs; Plasma's memory, size and first paint are from measuring them again after its module got smaller):
 
 <p><img src="../../docs/jfb-results.png" alt="js-framework-benchmark's results table for the fourth run: duration, memory, and size and first paint for vanillajs, Plasma, Solid 1.9.3 and Solid 2.0.4" width="484"></p>
 

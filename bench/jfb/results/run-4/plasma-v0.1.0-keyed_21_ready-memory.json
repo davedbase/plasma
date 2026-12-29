@@ -1,1 +1,1 @@
-{"framework":"plasma-v0.1.0-keyed","keyed":true,"benchmark":"21_ready-memory","type":"memory","values":{"DEFAULT":{"min":0.6528940200805664,"max":0.6528940200805664,"median":0.6528940200805664,"mean":0.6528940200805664,"stddev":null,"values":[0.6528940200805664]}}}
+{"framework":"plasma-v0.1.0-keyed","keyed":true,"benchmark":"21_ready-memory","type":"memory","values":{"DEFAULT":{"min":0.6375303268432617,"max":0.6375303268432617,"median":0.6375303268432617,"mean":0.6375303268432617,"stddev":null,"values":[0.6375303268432617]}}}

@@ -27,7 +27,31 @@ impl plasma.App<i64, State> for Calc {
 ```
 
 - Each runtime has one value type (`V`, often an enum) and the app's own state (`S`), which effects' apply halves and cleanups may change.
-- `uses_async` says whether the app uses the async layer (async memos, optimistic writes, actions, boundaries, thrown errors). An app that answers `false` can't make any of those (it asserts), and in return its build leaves the layer out. The DOM benchmark app's Wasm is 92 KB with that answer, against 130 KB with `true`.
+- `uses_async` says whether the app uses the async layer (async memos, optimistic writes, actions, boundaries, thrown errors). An app that answers `false` can't make any of those (it asserts), and in return its build leaves the layer out. The DOM benchmark app's Wasm is 77 KB with that answer, against 177 KB with `true`.
+
+## An app between calls
+
+In JS, an app's closures keep it alive. A Wasm module is called into by its host, export by export, and Blood has no module-level state, so an app lives in a box whose handle the host holds. `plasma.keep` makes the box, and each export takes the app out with `plasma.take` and gives it back with `plasma.put`:
+
+```blood
+pub struct App { rt: plasma.Runtime<Kind, Val, State> }
+
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
+@export("app_start")
+pub fn app_start() -> u64 { plasma.keep(App { rt: start() }, BOX) }
+
+@export("app_event")
+pub fn app_event(handle: u64, handler: u32, data: u32) {
+    let (lease, app) = plasma.take(handle, BOX)
+    on_event(mut app.rt, handler, data)
+    app.rt.flush()
+    plasma.put(move lease, move app)
+}
+```
+
+- The box is `std.hot`'s. Its own `box_take` and `box_put` work out the box's type tag, a BLAKE3 hash, on every call; the key, a `const`, is worked out when the module is built. That is about 3.4 KB less Wasm and a hash less per call.
+- A handle that isn't a live box of the key's type traps, and so does one already taken: a call into the app from inside one of its own calls.
 
 ## Async memos
 

@@ -496,6 +496,8 @@ pub struct App {
     rt: plasma.Runtime<Kind, Val, State>
 }
 
+priv const BOX: std.hot.BoxKey<App> = std.hot.box_key<App>()
+
 @export("app_start")
 pub fn app_start(hash: [u8]) -> u64 {
     let t = plasma.web.Tpl { id: 0, slots: 0 }
@@ -510,7 +512,7 @@ pub fn app_start(hash: [u8]) -> u64 {
     start(mut rt, plasma.web.from_js(hash))
     rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut rt.state.dom) }
-    std.hot.box_new<App>(App { rt })
+    plasma.keep(App { rt }, BOX)
 }
 
 /// An event: run its handler. Its writes, and the DOM's, land at the next
@@ -518,29 +520,29 @@ pub fn app_start(hash: [u8]) -> u64 {
 /// events of one task are rendered once.
 @export("app_event")
 pub fn app_event(handle: u64, handler: u32, data: u32, fields: [u8]) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     on_event(mut app.rt, handler, data, plasma.web.from_js(fields))
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// Run what the events since the last flush changed, and apply the frame.
 @export("app_flush")
 pub fn app_flush(handle: u64) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 /// The location's hash changed: the filter follows it.
 @export("app_hash")
 pub fn app_hash(handle: u64, hash: [u8]) {
-    let app = std.hot.box_take<App>(handle)
+    let (lease, app) = plasma.take(handle, BOX)
     let m = app.rt.state.mode
     app.rt.set(m, .Num(mode_of(plasma.web.from_js(hash))))
     app.rt.flush()
     provide { plasma.web.WebHost } { plasma.web.flush(mut app.rt.state.dom) }
-    std.hot.box_put<App>(handle, move app)
+    plasma.put(move lease, move app)
 }
 
 pub fn root() {}

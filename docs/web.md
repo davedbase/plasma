@@ -159,13 +159,13 @@ if (!split.ready) await split.prefetch();
 
 A module that wasn't split goes through `splitModule` unchanged: no placeholders, `ready` is true, and `prefetch` fetches nothing. So an app can always load through it, and choose at build time whether to split.
 
-On the hackernews client, split by the feed page: 82 of its 221 functions run while the feed loads and hydrates. The other 139 (navigation, preloading on hover, fetching and reading new data, the story's and user's views) move.
+On the hackernews client, split by the feed page: 81 of its 189 functions run while the feed loads and hydrates. The other 108 (navigation, preloading on hover, fetching and reading new data, the story's and user's views) move.
 
 | | Uncompressed | Brotli q11 |
 |---|---:|---:|
-| The client, one module | 115.5 KB | 36.0 KB |
-| Main module: all the feed page loads | 72.1 KB | 24.8 KB (0.69×) |
-| Second module | 39.9 KB | 13.8 KB |
+| The client, one module | 105.8 KB | 33.8 KB |
+| Main module: all the feed page loads | 67.3 KB | 23.5 KB (0.70×) |
+| Second module | 35.2 KB | 12.9 KB |
 
 The two together are 2.6 KB more than the one. A copy of the client that loads through `splitModule` showed the same page as the unsplit client at every step, in a scratch test:
 - landing on the feed, the story and the user page;

@@ -37,16 +37,18 @@ pub struct Probe {
     size: u64
 }
 
+priv const BOX: std.hot.BoxKey<Probe> = std.hot.box_key<Probe>()
+
 @export("ssr_setup")
 pub fn ssr_setup(count: u32) -> u64 {
-    std.hot.box_new<Probe>(Probe { rows: rows(count.to_u64()), html: "", size: 1024 })
+    plasma.keep(Probe { rows: rows(count.to_u64()), html: "", size: 1024 }, BOX)
 }
 
 /// Render the page `n` times (each into a new string, as Solid's
 /// `renderToString` makes one); answers the last one's length.
 @export("ssr_render")
 pub fn ssr_render(handle: u64, n: u32) -> u32 {
-    let p = std.hot.box_take<Probe>(handle)
+    let (lease, p) = plasma.take(handle, BOX)
     for _ in 0..n.to_u64() {
         let h = plasma.web.Html.new(p.size)
         page(mut h, p.rows, 5)
@@ -54,16 +56,16 @@ pub fn ssr_render(handle: u64, n: u32) -> u32 {
         p.html = h.finish()
     }
     let len = p.size.to_u32()
-    std.hot.box_put<Probe>(handle, move p)
+    plasma.put(move lease, move p)
     len
 }
 
 /// Byte `i` of the last page (to check it against Solid's).
 @export("ssr_byte")
 pub fn ssr_byte(handle: u64, i: u32) -> u32 {
-    let p = std.hot.box_take<Probe>(handle)
+    let (lease, p) = plasma.take(handle, BOX)
     let b = std.text.byte(p.html, i.to_u64()).to_u32()
-    std.hot.box_put<Probe>(handle, move p)
+    plasma.put(move lease, move p)
     b
 }
 

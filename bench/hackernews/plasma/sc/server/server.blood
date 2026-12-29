@@ -21,18 +21,20 @@ pub struct Server {
     size: u64
 }
 
+priv const BOX: std.hot.BoxKey<Server> = std.hot.box_key<Server>()
+
 @export("hn_sc_setup")
 pub fn hn_sc_setup() -> u64 {
-    std.hot.box_new<Server>(Server {
+    plasma.keep(Server {
         news: [], story: hn.Story { id: 0, title: "", time_ago: "", kind: "" }, user: hn.User { id: "" }, size: 4096,
-    })
+    }, BOX)
 }
 
 /// Load fixture `which` (0: the top feed's first page, 1: the story, 2:
 /// the user) from its JSON; answers 1 if it decoded.
 @export("hn_sc_load")
 pub fn hn_sc_load(handle: u64, which: u32, json: [u8]) -> u32 {
-    let s = std.hot.box_take<Server>(handle)
+    let (lease, s) = plasma.take(handle, BOX)
     let text = std.text.from_utf8_lossy(json)
     let ok: u32 = 1
     if which == 0 {
@@ -42,7 +44,7 @@ pub fn hn_sc_load(handle: u64, which: u32, json: [u8]) -> u32 {
     } else {
         match hn.User.parse_json(move text) { .Some(v) => s.user = move v, .None => ok = 0 }
     }
-    std.hot.box_put<Server>(handle, move s)
+    plasma.put(move lease, move s)
     ok
 }
 
@@ -61,7 +63,7 @@ priv const END: str = "</body></html>"
 /// again), then the route's frame in the page's `div`. Answers the status.
 @export("hn_sc_render")
 pub fn hn_sc_render(handle: u64, path: [u8]) -> u32 {
-    let s = std.hot.box_take<Server>(handle)
+    let (lease, s) = plasma.take(handle, BOX)
     let p = std.text.from_utf8_lossy(path)
     let r = hn.route(p)
     let h = plasma.web.Html.new(s.size)
@@ -81,7 +83,7 @@ pub fn hn_sc_render(handle: u64, path: [u8]) -> u32 {
     h.raw(END)
     provide { hn.sc.Out } { hn.sc.Out.emit(h.bytes()) }
     s.size = h.len()
-    std.hot.box_put<Server>(handle, move s)
+    plasma.put(move lease, move s)
     status
 }
 
@@ -90,7 +92,7 @@ pub fn hn_sc_render(handle: u64, path: [u8]) -> u32 {
 /// Answers the status.
 @export("hn_sc_frame")
 pub fn hn_sc_frame(handle: u64, path: [u8]) -> u32 {
-    let s = std.hot.box_take<Server>(handle)
+    let (lease, s) = plasma.take(handle, BOX)
     let r = hn.route(std.text.from_utf8_lossy(path))
     let (fid, fa) = call(r)
     let h = plasma.web.Html.new(s.size)
@@ -100,7 +102,7 @@ pub fn hn_sc_frame(handle: u64, path: [u8]) -> u32 {
         hn.sc.Out.emit(fa)
         hn.sc.Out.emit(h.bytes())
     }
-    std.hot.box_put<Server>(handle, move s)
+    plasma.put(move lease, move s)
     status
 }
 

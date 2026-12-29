@@ -552,3 +552,45 @@ Plasma against main, the same 30 workloads (Wasm A/B, 7 rounds, the runner pause
   - The SPA twin's head puts its inline script before the stylesheet, so its Wasm's fetch starts first, and has the same race: its story's cold first paint is 224 ms against Solid's 220 (docs/benchmarks.md). Moving a script after the stylesheet should help it too, and is left for its own change, with its numbers measured again.
 - **Tried and dropped.** Keeping a swapped-out screen in the document under `content-visibility: hidden`, so its rendering is kept, made showing it again about 30% faster (176 ms against 245, under load). The browser still lays out the 1,406 comments again, and the frame's DOM would no longer be the server's markup, so the kept content stays out of the document.
 - **Not done:** Solid's single-flight mutations and form actions (its `todos-server` example), and an answer that streams its boundaries in parts.
+
+## A smaller module (2026-12-28)
+
+- **Where the bytes were.** js-framework-benchmark's keyed app was 88,608 bytes of Wasm (27,832 brotli q11). By function, and by what calls what:
+  - `std.hot`'s `box_new`, `box_take` and `box_put`, which keep the app between the host's calls, work out the box's type tag with BLAKE3 on every call: `std.hash.mix_rows_scalar`, 3.4 KB, and a hash for each event.
+  - Each export held the code to drop the app, reached only from a trap: Blood drops a function's owned arguments when it traps.
+  - The frame's writers put their op words one `Vec.push` at a time, and each push inlined its own check and growth: 103 runs of pushes in `web/dom.blood`, inlined into much of an app.
+  - `List.update`'s loops that build rows each inlined three pushes.
+- **What changed.**
+  - `plasma.keep`, `plasma.take` and `plasma.put` (`plasma/keep.blood`) keep the app in the box std.hot makes with a key: a `const` of the app's (`std.hot.box_key<App>()`), so the tag is worked out when the module is built. A handle that isn't a live box of the key's type, or one already taken, still traps (checked with a bad handle and a call from inside a call, as on main). Every app here uses them, and [docs/api.md](docs/api.md#an-app-between-calls) shows how.
+  - When the box can't be made, `keep` traps and hands the value on to a call that never comes, rather than dropping it. No module has code to drop its app now: about 3.7 KB raw in the keyed app.
+  - The frame's writers go through five out-of-line helpers, `Dom.word` to `Dom.words5`: the 103 runs of pushes are 44 calls.
+  - `List.update`'s two loops that build rows push a row's key, id and node through one out-of-line `push_row`. The loops that copy rows keep their pushes inlined: through the call, swap was 8% slower and append 7.5%. Its copy of the last frame's nodes is `append_copy`.
+- **Sizes**, every module built with the one documented build (bytes):
+
+| Module | Before | After | Brotli before | Brotli after |
+|---|---:|---:|---:|---:|
+| js-framework-benchmark's keyed app (`plasma_dom`) | 88,608 | 77,153 | 27,832 | 25,212 (−2,620) |
+| TodoMVC (`todomvc`) | 108,756 | 94,851 | 33,463 | 30,561 (−2,902) |
+| Transfusion (`transfusion`) | 76,372 | 58,181 | 22,013 | 19,547 (−2,466) |
+| Islands client (`islands_client`) | 105,511 | 94,114 | 32,846 | 30,467 (−2,379) |
+| Features page (`features`) | 130,953 | 118,346 | 38,077 | 35,725 (−2,352) |
+| Reactive core workloads (`plasma_bench`) | 669,658 | 655,643 | 111,612 | 109,394 (−2,218) |
+| Hackernews client (`hn_client`) | 115,471 | 105,835 | 35,985 | 33,788 (−2,197) |
+| Templates (`templates`) | 48,623 | 42,101 | 15,582 | 13,786 (−1,796) |
+| Hackernews server components, server (`hn_sc_server`) | 70,376 | 63,317 | 21,858 | 20,169 (−1,689) |
+| Hydration page (`plasma_hydrate`) | 73,579 | 66,183 | 23,690 | 22,089 (−1,601) |
+| Hackernews server (`hn_server`) | 90,417 | 84,587 | 25,348 | 24,007 (−1,341) |
+| Streaming (`stream`) | 77,196 | 72,525 | 22,397 | 21,128 (−1,269) |
+| Server render page (`plasma_ssr`) | 35,670 | 30,689 | 11,260 | 10,040 (−1,220) |
+
+  The islands server is unchanged; the frames client is 60,030 bytes against 71,730, and the site's client 33.4 KB brotli against 34.3. Built with the async layer (`uses_async() -> true`), the keyed app is 176,702 bytes against 187,218.
+- **js-framework-benchmark,** Plasma's memory, size and first paint run again four times, the runner paused: the page is 82.2 KB against 93.4 (27.3 KB compressed against 29.9, 1.34× Solid 2's), and first paint 177 ms against 193 (1.36×). The harness's server compresses the module at quality 11 in 108 ms, against 127. Memory is unchanged (Wasm memory 1.125 and 1.94 MB). The results are in `results/run-1` to `run-4`, beside the durations of those runs.
+- **Time in Wasm** (the keyed app's operations, the builds alternating in fresh instances, the frame not applied, a quiet machine):
+  - Against main, before the change to lists: select row 22% faster and remove row 27%, with no hash on each event; create 1,000 rows 3.8% slower and 10,000 2.7%; geometric mean 0.958.
+  - The change to lists against the build before it: swap 3.5% faster and append 3.8%, from `append_copy`; geometric mean 0.991.
+- **Checks.** Every check passes as on main: the apps' checks in Chrome (the DOM lab, TodoMVC, features, templates, streaming, islands, frames, hydration, hackernews, its server components), `blood test` (243 passed, 7 refused by the VM, as before), and the site's checks on Node and on a local Worker.
+- **Tried and dropped.**
+  - `wasm-opt -O3` after the build: 0.5 KB less brotli. Compressed relocations: 0.34 KB. Merging identical functions: nothing.
+  - `-Oz`: 2.9 KB less, and slower. The build stays the one documented full-LTO build.
+  - Moving `Runtime.set`, `insert_subs_here`, `push_bucket` or `Dom.put` out of line: 0.1 to 0.3 KB less each, and slower.
+- **What is left,** largest first: `List.update` with what it inlines (8.6 KB), the event export with the flush (8.3), `Runtime.recompute` (4.5), `Dom.reconcile` (4.5) and `app_start` (4.5). Then std's string growth (2.4) and `dispose_node` (2.2).

@@ -136,20 +136,56 @@ pub fn Dom.new() -> Dom {
 /// The mount root's slot.
 pub const ROOT: u32 = 0
 
+// ----- op words ------------------------------------------------------------------
+
+// The frame's writers put their op words through these, out of line: a
+// `push` inlined is its own copy of the check and the growth, and the
+// writers are inlined into much of an app.
+@inline(never)
+priv fn Dom.word(mut d: Dom, a: u32) { d.ops.push(a) }
+
+@inline(never)
+priv fn Dom.words2(mut d: Dom, a: u32, b: u32) {
+    d.ops.push(a)
+    d.ops.push(b)
+}
+
+@inline(never)
+priv fn Dom.words3(mut d: Dom, a: u32, b: u32, c: u32) {
+    d.ops.push(a)
+    d.ops.push(b)
+    d.ops.push(c)
+}
+
+@inline(never)
+priv fn Dom.words4(mut d: Dom, a: u32, b: u32, c: u32, e: u32) {
+    d.ops.push(a)
+    d.ops.push(b)
+    d.ops.push(c)
+    d.ops.push(e)
+}
+
+@inline(never)
+priv fn Dom.words5(mut d: Dom, a: u32, b: u32, c: u32, e: u32, f: u32) {
+    d.ops.push(a)
+    d.ops.push(b)
+    d.ops.push(c)
+    d.ops.push(e)
+    d.ops.push(f)
+}
+
 // ----- text ------------------------------------------------------------------
 
 @inline(always)
 priv fn Dom.put(mut d: Dom, s: str) {
-    d.ops.push(d.text.len().to_u32())
-    d.ops.push(std.text.len(s).to_u32())
+    d.words2(d.text.len().to_u32(), std.text.len(s).to_u32())
     d.text.push_str(s)
 }
 
 priv fn Dom.put_u64(mut d: Dom, n: u64) {
     let at = d.text.len()
     plasma.web.push_u64(mut d.text, n)
-    d.ops.push(at.to_u32())
-    d.ops.push((d.text.len() - at).to_u32())
+    d.words2(at.to_u32(), (d.text.len() - at).to_u32())
 }
 
 // ----- slots and templates -----------------------------------------------------
@@ -180,12 +216,11 @@ pub fn Dom.release(mut d: Dom, first: u32, count: u32) {
 pub fn Dom.template(mut d: Dom, html: str, holes: Vec<Vec<u32>>) -> Tpl {
     let id = d.templates
     d.templates += 1
-    d.ops.push(OP_TEMPLATE)
-    d.ops.push(id)
+    d.words2(OP_TEMPLATE, id)
     d.put(html)
-    d.ops.push(holes.len().to_u32())
+    d.word(holes.len().to_u32())
     for h in 0..holes.len() {
-        d.ops.push(holes[h].len().to_u32())
+        d.word(holes[h].len().to_u32())
         for k in 0..holes[h].len() { d.ops.push(holes[h][k]) }
     }
     Tpl { id, slots: 1 + holes.len().to_u32() }
@@ -209,9 +244,7 @@ pub fn Dom.claim_from(mut d: Dom, parent: u32) {
 pub fn Dom.claim_after(mut d: Dom, parent: u32, start: u32) {
     if !d.claiming { return }
     d.claim_parent = parent
-    d.ops.push(OP_CLAIM_AT)
-    d.ops.push(parent)
-    d.ops.push(start)
+    d.words3(OP_CLAIM_AT, parent, start)
 }
 
 /// Hydration is over: stamps clone, writes go on.
@@ -224,15 +257,10 @@ pub fn Dom.hydrated(mut d: Dom) {
 pub fn Dom.stamp(mut d: Dom, t: Tpl) -> u32 {
     let first = d.alloc(t.slots)
     if d.claiming {
-        d.ops.push(OP_CLAIM)
-        d.ops.push(t.id)
-        d.ops.push(first)
-        d.ops.push(d.claim_parent)
+        d.words4(OP_CLAIM, t.id, first, d.claim_parent)
         return first
     }
-    d.ops.push(OP_STAMP)
-    d.ops.push(t.id)
-    d.ops.push(first)
+    d.words3(OP_STAMP, t.id, first)
     first
 }
 
@@ -241,42 +269,36 @@ pub fn Dom.stamp(mut d: Dom, t: Tpl) -> u32 {
 /// A text node's text.
 pub fn Dom.set_text(mut d: Dom, slot: u32, s: str) {
     if d.claiming { return }
-    d.ops.push(OP_TEXT)
-    d.ops.push(slot)
+    d.words2(OP_TEXT, slot)
     d.put(s)
 }
 
 /// A text node's text: a number.
 pub fn Dom.set_text_u64(mut d: Dom, slot: u32, n: u64) {
     if d.claiming { return }
-    d.ops.push(OP_TEXT)
-    d.ops.push(slot)
+    d.words2(OP_TEXT, slot)
     d.put_u64(n)
 }
 
 /// A text node's text: a number that may be negative.
 pub fn Dom.set_text_i64(mut d: Dom, slot: u32, n: i64) {
     if d.claiming { return }
-    d.ops.push(OP_TEXT)
-    d.ops.push(slot)
+    d.words2(OP_TEXT, slot)
     let at = d.text.len()
     plasma.web.push_i64(mut d.text, n)
-    d.ops.push(at.to_u32())
-    d.ops.push((d.text.len() - at).to_u32())
+    d.words2(at.to_u32(), (d.text.len() - at).to_u32())
 }
 
 /// An element's class (Solid's `className` with a string: `setAttribute("class")`).
 pub fn Dom.set_class(mut d: Dom, slot: u32, s: str) {
     if d.claiming { return }
-    d.ops.push(OP_CLASS)
-    d.ops.push(slot)
+    d.words2(OP_CLASS, slot)
     d.put(s)
 }
 
 pub fn Dom.set_attr(mut d: Dom, slot: u32, name: str, value: str) {
     if d.claiming { return }
-    d.ops.push(OP_ATTR)
-    d.ops.push(slot)
+    d.words2(OP_ATTR, slot)
     d.put(name)
     d.put(value)
 }
@@ -285,9 +307,7 @@ pub fn Dom.set_attr(mut d: Dom, slot: u32, name: str, value: str) {
 /// `ns` is `NS_XLINK` or `NS_XML`, and `name` keeps its prefix.
 pub fn Dom.set_attr_ns(mut d: Dom, slot: u32, ns: u32, name: str, value: str) {
     if d.claiming { return }
-    d.ops.push(OP_ATTR_NS)
-    d.ops.push(slot)
-    d.ops.push(ns)
+    d.words3(OP_ATTR_NS, slot, ns)
     d.put(name)
     d.put(value)
 }
@@ -295,9 +315,7 @@ pub fn Dom.set_attr_ns(mut d: Dom, slot: u32, ns: u32, name: str, value: str) {
 /// Take off a namespaced attribute (`name` with its prefix).
 pub fn Dom.remove_attr_ns(mut d: Dom, slot: u32, ns: u32, name: str) {
     if d.claiming { return }
-    d.ops.push(OP_DEL_ATTR_NS)
-    d.ops.push(slot)
-    d.ops.push(ns)
+    d.words3(OP_DEL_ATTR_NS, slot, ns)
     d.put(name)
 }
 
@@ -308,16 +326,13 @@ pub fn Dom.remove_attr_ns(mut d: Dom, slot: u32, ns: u32, name: str) {
 /// `set_prop(slot, "value", v)`, which waits for its option the same way.)
 pub fn Dom.set_select_values(mut d: Dom, slot: u32, values: [str]) {
     if d.claiming { return }
-    d.ops.push(OP_SELECT_VALUES)
-    d.ops.push(slot)
-    d.ops.push(values.len().to_u32())
+    d.words3(OP_SELECT_VALUES, slot, values.len().to_u32())
     for i in 0..values.len() { d.put(values[i]) }
 }
 
 pub fn Dom.remove_attr(mut d: Dom, slot: u32, name: str) {
     if d.claiming { return }
-    d.ops.push(OP_DEL_ATTR)
-    d.ops.push(slot)
+    d.words2(OP_DEL_ATTR, slot)
     d.put(name)
 }
 
@@ -332,10 +347,7 @@ pub fn Dom.html_end(mut d: Dom, slot: u32, at: u64, move h: plasma.web.Html) {
     let out = plasma.web.Html.into_out(move h)
     d.text = move out
     if d.claiming { return }
-    d.ops.push(OP_HTML)
-    d.ops.push(slot)
-    d.ops.push(at.to_u32())
-    d.ops.push((d.text.len() - at).to_u32())
+    d.words4(OP_HTML, slot, at.to_u32(), (d.text.len() - at).to_u32())
 }
 
 /// Where `html_begin`'s HTML starts.
@@ -344,24 +356,19 @@ pub fn Dom.text_len(d: Dom) -> u64 { d.text.len() }
 /// Insert `nodes`, in order, before `before` (or at the end: `NONE`).
 pub fn Dom.insert(mut d: Dom, parent: u32, before: u32, nodes: [u32]) {
     if nodes.len() == 0 || d.claiming { return }
-    d.ops.push(OP_INSERTS)
-    d.ops.push(parent)
-    d.ops.push(before)
-    d.ops.push(nodes.len().to_u32())
+    d.words4(OP_INSERTS, parent, before, nodes.len().to_u32())
     for k in 0..nodes.len() { d.ops.push(nodes[k]) }
 }
 
 pub fn Dom.remove(mut d: Dom, slot: u32) {
     if d.claiming { return }
-    d.ops.push(OP_REMOVE)
-    d.ops.push(slot)
+    d.words2(OP_REMOVE, slot)
 }
 
 /// Empty an element (`textContent = ""`).
 pub fn Dom.clear(mut d: Dom, slot: u32) {
     if d.claiming { return }
-    d.ops.push(OP_CLEAR)
-    d.ops.push(slot)
+    d.words2(OP_CLEAR, slot)
 }
 
 /// Delegate event `name` (once per name): answers its number for `handler`.
@@ -378,11 +385,9 @@ pub fn Dom.event_direct(mut d: Dom, name: str, fields: [u32]) -> u32 { d.event_a
 priv fn Dom.event_as(mut d: Dom, name: str, direct: bool, fields: [u32]) -> u32 {
     let id = d.events
     d.events += 1
-    d.ops.push(OP_EVENT)
-    d.ops.push(id)
+    d.words2(OP_EVENT, id)
     d.put(name)
-    d.ops.push(if direct { 1 } else { 0 })
-    d.ops.push(fields.len().to_u32())
+    d.words2(if direct { 1 } else { 0 }, fields.len().to_u32())
     for k in 0..fields.len() { d.ops.push(fields[k]) }
     id
 }
@@ -391,11 +396,7 @@ priv fn Dom.event_as(mut d: Dom, name: str, direct: bool, fields: [u32]) -> u32 
 /// dispatch export with `handler` and `data` (Solid's `$$click` and
 /// `$$clickData`).
 pub fn Dom.handler(mut d: Dom, slot: u32, event: u32, handler: u32, data: u32) {
-    d.ops.push(OP_HANDLER)
-    d.ops.push(slot)
-    d.ops.push(event)
-    d.ops.push(handler)
-    d.ops.push(data)
+    d.words5(OP_HANDLER, slot, event, handler, data)
 }
 
 /// `slot` no longer handles `event`.
@@ -407,8 +408,7 @@ pub fn Dom.unhandle(mut d: Dom, slot: u32, event: u32) { d.handler(slot, event, 
 /// a select, which set it as Solid's `setProperty` does).
 pub fn Dom.set_prop(mut d: Dom, slot: u32, name: str, value: str) {
     if d.claiming { return }
-    d.ops.push(OP_PROP)
-    d.ops.push(slot)
+    d.words2(OP_PROP, slot)
     d.put(name)
     d.put(value)
 }
@@ -416,34 +416,30 @@ pub fn Dom.set_prop(mut d: Dom, slot: u32, name: str, value: str) {
 /// A boolean property (`checked`, `selected`, `disabled`, `hidden`...).
 pub fn Dom.set_flag(mut d: Dom, slot: u32, name: str, on: bool) {
     if d.claiming { return }
-    d.ops.push(OP_PROP_FLAG)
-    d.ops.push(slot)
+    d.words2(OP_PROP_FLAG, slot)
     d.put(name)
-    d.ops.push(if on { 1 } else { 0 })
+    d.word(if on { 1 } else { 0 })
 }
 
 /// One class on or off (Solid's `class={{ name: on }}`, `classList.toggle`).
 pub fn Dom.toggle_class(mut d: Dom, slot: u32, name: str, on: bool) {
     if d.claiming { return }
-    d.ops.push(OP_TOGGLE)
-    d.ops.push(slot)
+    d.words2(OP_TOGGLE, slot)
     d.put(name)
-    d.ops.push(if on { 1 } else { 0 })
+    d.word(if on { 1 } else { 0 })
 }
 
 /// One style property (Solid's `style={{ name: value }}`: `setProperty`).
 pub fn Dom.set_style(mut d: Dom, slot: u32, name: str, value: str) {
     if d.claiming { return }
-    d.ops.push(OP_STYLE)
-    d.ops.push(slot)
+    d.words2(OP_STYLE, slot)
     d.put(name)
     d.put(value)
 }
 
 pub fn Dom.remove_style(mut d: Dom, slot: u32, name: str) {
     if d.claiming { return }
-    d.ops.push(OP_DEL_STYLE)
-    d.ops.push(slot)
+    d.words2(OP_DEL_STYLE, slot)
     d.put(name)
 }
 
@@ -451,8 +447,7 @@ pub fn Dom.remove_style(mut d: Dom, slot: u32, name: str) {
 /// `click`, `showModal`...), as a ref's code would. Not dropped while
 /// hydrating: a ref runs then too.
 pub fn Dom.call(mut d: Dom, slot: u32, method: str) {
-    d.ops.push(OP_CALL)
-    d.ops.push(slot)
+    d.words2(OP_CALL, slot)
     d.put(method)
 }
 
@@ -464,15 +459,12 @@ pub fn Dom.call(mut d: Dom, slot: u32, method: str) {
 pub fn Dom.element(mut d: Dom, tag: str, ns: u32) -> u32 {
     let slot = d.alloc(1)
     if d.claiming {
-        d.ops.push(OP_CLAIM_NODE)
-        d.ops.push(slot)
-        d.ops.push(d.claim_parent)
+        d.words3(OP_CLAIM_NODE, slot, d.claim_parent)
         return slot
     }
-    d.ops.push(OP_ELEMENT)
-    d.ops.push(slot)
+    d.words2(OP_ELEMENT, slot)
     d.put(tag)
-    d.ops.push(ns)
+    d.word(ns)
     slot
 }
 
@@ -480,13 +472,10 @@ pub fn Dom.element(mut d: Dom, tag: str, ns: u32) -> u32 {
 pub fn Dom.text_node(mut d: Dom, s: str) -> u32 {
     let slot = d.alloc(1)
     if d.claiming {
-        d.ops.push(OP_CLAIM_NODE)
-        d.ops.push(slot)
-        d.ops.push(d.claim_parent)
+        d.words3(OP_CLAIM_NODE, slot, d.claim_parent)
         return slot
     }
-    d.ops.push(OP_TEXT_NODE)
-    d.ops.push(slot)
+    d.words2(OP_TEXT_NODE, slot)
     d.put(s)
     slot
 }
@@ -496,8 +485,7 @@ pub fn Dom.text_node(mut d: Dom, s: str) -> u32 {
 /// with `release(slot, 1)`.
 pub fn Dom.find(mut d: Dom, selector: str) -> u32 {
     let slot = d.alloc(1)
-    d.ops.push(OP_FIND)
-    d.ops.push(slot)
+    d.words2(OP_FIND, slot)
     d.put(selector)
     slot
 }
@@ -508,14 +496,12 @@ pub fn Dom.find(mut d: Dom, selector: str) -> u32 {
 pub fn Dom.island(mut d: Dom, n: u32) -> u32 {
     // `find`, with the selector written straight into the frame's text.
     let root = d.alloc(1)
-    d.ops.push(OP_FIND)
-    d.ops.push(root)
+    d.words2(OP_FIND, root)
     let at = d.text.len()
     d.text.push_str("plasma-island[data-island=\"")
     plasma.web.push_u64(mut d.text, n.to_u64())
     d.text.push_str("\"]")
-    d.ops.push(at.to_u32())
-    d.ops.push((d.text.len() - at).to_u32())
+    d.words2(at.to_u32(), (d.text.len() - at).to_u32())
     d.hydrate(root)
     root
 }
@@ -538,10 +524,7 @@ pub struct Portal {
 /// its content is made, with claiming paused (`pause_claim`).
 pub fn Dom.portal(mut d: Dom, mount: u32, host: u32) -> Portal {
     let start = d.alloc(2)
-    d.ops.push(OP_PORTAL)
-    d.ops.push(start)
-    d.ops.push(mount)
-    d.ops.push(host)
+    d.words4(OP_PORTAL, start, mount, host)
     Portal { mount, start, end: start + 1 }
 }
 
@@ -549,9 +532,7 @@ pub fn Dom.portal(mut d: Dom, mount: u32, host: u32) -> Portal {
 /// mount, and the markers' slots are freed. The content's owner is the
 /// caller's to dispose, and its slots to release.
 pub fn Dom.portal_close(mut d: Dom, p: Portal) {
-    d.ops.push(OP_REMOVE_RANGE)
-    d.ops.push(p.start)
-    d.ops.push(p.end)
+    d.words3(OP_REMOVE_RANGE, p.start, p.end)
     d.release(p.start, 2)
 }
 
@@ -573,9 +554,7 @@ pub fn Dom.close(mut d: Dom) {
     let n = d.dead.len()
     let k: u64 = 0
     while k < n {
-        d.ops.push(OP_RELEASE)
-        d.ops.push(d.dead[k])
-        d.ops.push(d.dead[k + 1])
+        d.words3(OP_RELEASE, d.dead[k], d.dead[k + 1])
         k += 2
     }
 }
